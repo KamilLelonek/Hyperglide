@@ -4,7 +4,13 @@
 
 ## Instalacja
 
-1. Przygotuj instalator beta `Hyperglide-<wersja>-arm64.dmg` lub [zbuduj aplikację ze źródeł](../README.md#build-and-open). Wymagany jest Mac z Apple Silicon i macOS 14 lub nowszym. Jeśli budujesz ze źródeł, pomiń krok 2.
+**[Pobierz Hyperglide 0.6.0 Preview 2 (DMG)](https://drive.google.com/uc?id=1zIV8yW52UebmHcCRwNRttDPbwnZ48sGN&export=download)** · build 16 · Apple Silicon · macOS 14 lub nowszy
+
+To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada wersji 0.5.1. Preview 2 nie zawiera jeszcze logowania do Codexa przez przeglądarkę.
+
+Dysk Google może wyświetlić informację, że nie może przeskanować pliku. Suma SHA-256 instalatora wynosi `c2a3e7e7ca7486e21680a03ff7107876d32cd8dcc9e064297930ee7e5c00472f`.
+
+1. Pobierz DMG z linku powyżej i zamknij działającą kopię Hyperglide. Jeśli [budujesz wersję 0.5.1 ze źródeł](../README.md#build-and-open), pomiń krok 2.
 2. Otwórz obraz DMG i przeciągnij `Hyperglide.app` na skrót folderu `Applications`. Jeśli masz uruchomione starsze `Glide.app`, zamknij je wcześniej; przy pierwszym starcie Hyperglide przeniesie automatycznie Twoje ustawienia, klucze z Pęku kluczy, notatki i pobrane modele mowy (bez usuwania starych ustawień Glide).
 3. Pierwsze uruchomienie: otwórz **Hyperglide** z folderu Aplikacje. Aplikacja nie ma ikony w Docku - na pasku menu pojawi się ikona fali, a pasek poleceń otworzysz domyślnym skrótem **⌃⌥Space** (Control + Option + spacja).
 4. Uprawnienia macOS: przy pierwszym starcie Hyperglide i system macOS poproszą o nadanie uprawnień w **Ustawienia systemowe → Prywatność i ochrona**:
@@ -12,6 +18,10 @@
    - **Nagrywanie ekranu (Screen Recording)** - wykonywanie zrzutów ekranu i klipów Astry;
    - **Mikrofon** i **Rozpoznawanie mowy** - przy pierwszym użyciu poleceń głosowych lub trybu rozmowy.
    Po przejściu z `Glide.app` trzeba nadać powyższe uprawnienia ponownie oraz ponownie włączyć **Uruchamiaj przy starcie systemu**, jeśli z niego korzystasz.
+
+### Pasek w nagraniach i transmisjach (Preview 2)
+
+W **Ustawienia → Zachowanie → Nagrywanie i transmisje** włącz **Pokaż pasek Hyperglide w nagraniach i transmisjach**. Widzowie mogą zobaczyć wpisywane polecenia, transkrypcję i odpowiedzi. Zgoda wygasa po zamknięciu aplikacji. Sprawdź podgląd w nagrywarce także po wyłączeniu opcji, bo macOS nie gwarantuje ukrycia paska.
 
 ## Pierwsze 30 sekund
 

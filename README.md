@@ -1,6 +1,12 @@
 # Hyperglide
 
-[Instrukcja po polsku](docs/INSTRUKCJA.md) · [Upstream Glide](https://github.com/kendrekaran/glide)
+**[Download Hyperglide 0.6.0 Preview 2 for Mac (DMG)](https://drive.google.com/uc?id=1zIV8yW52UebmHcCRwNRttDPbwnZ48sGN&export=download)**
+
+Apple Silicon · macOS 14+ · Build 16 · Signed with Developer ID and notarized by Apple
+
+This test build includes an option to show the command bar in recordings and streams. The public source on `main` is still version 0.5.1. Browser sign-in for Codex is not included in this preview.
+
+[Installation and SHA-256](#install) · [Instrukcja po polsku](docs/INSTRUKCJA.md) · [Upstream Glide](https://github.com/kendrekaran/glide)
 
 Hyperglide is a fork of [Glide](https://github.com/kendrekaran/glide). It adds a dark command bar, push-to-talk, a local notebook, Polish voice shortcuts for Screen Studio and T3 Code, and opt-in screen and audio analysis through Codex.
 
@@ -92,7 +98,11 @@ The dark Hyperglide capsule opens into a composer. Pick a model, click the reaso
 
 ### Install
 
-1. If you have the beta installer, use `Hyperglide-<version>-arm64.dmg`. Otherwise, follow [Build and open](#build-and-open) below.
+Google Drive may say it can't scan the disk image. You can compare the downloaded file with this SHA-256 checksum.
+
+`c2a3e7e7ca7486e21680a03ff7107876d32cd8dcc9e064297930ee7e5c00472f`
+
+1. [Download the signed Preview 2 DMG](https://drive.google.com/uc?id=1zIV8yW52UebmHcCRwNRttDPbwnZ48sGN&export=download) and quit any running copy of Hyperglide. To build version 0.5.1 instead, follow [Build and open](#build-and-open).
 2. Open the DMG and drag `Hyperglide.app` onto the `Applications` shortcut. If an older `Glide.app` is running, quit it first; on first launch Hyperglide migrates your settings, Keychain keys, notes, and voice models automatically without deleting the old `Glide` preferences domain.
 3. Open **Hyperglide** from Applications. Hyperglide has no Dock icon - it lives in the menu bar, and **⌃⌥Space** (Control-Option-Space) opens the command bar.
 4. On first launch, follow the setup prompt to grant **Accessibility**, **Screen Recording**, and (for voice) **Microphone** and **Speech Recognition** in **System Settings → Privacy & Security** (see [Grant permissions](#grant-permissions)). Because Hyperglide uses its own bundle identifier (`app.hyperglide.mac`), re-grant permissions and re-enable **Launch at login** if you are upgrading from `Glide.app`.
