@@ -4,11 +4,11 @@
 
 ## Instalacja
 
-**[Pobierz Hyperglide 0.6.0 Preview 2 (DMG)](https://drive.google.com/uc?id=1zIV8yW52UebmHcCRwNRttDPbwnZ48sGN&export=download)** · build 16 · Apple Silicon · macOS 14 lub nowszy
+**[Pobierz Hyperglide 0.6.0 Preview 3 (DMG)](https://drive.google.com/uc?id=1K3EwgcLnaILQSg5jGupehFAzsw5HhGD_&export=download)** · build 17 · Apple Silicon · macOS 14 lub nowszy
 
-To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada wersji 0.5.1. Preview 2 nie zawiera jeszcze logowania do Codexa przez przeglądarkę.
+To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada wersji 0.5.1. Preview 3 nie zawiera jeszcze logowania do Codexa przez przeglądarkę.
 
-Dysk Google może wyświetlić informację, że nie może przeskanować pliku. Suma SHA-256 instalatora wynosi `c2a3e7e7ca7486e21680a03ff7107876d32cd8dcc9e064297930ee7e5c00472f`.
+Dysk Google może wyświetlić informację, że nie może przeskanować pliku. Suma SHA-256 instalatora wynosi `2e39e23953988670f14dd3b82d4e17d0130d76e413ae4f32fdf49be0287aa8c2`.
 
 1. Pobierz DMG z linku powyżej i zamknij działającą kopię Hyperglide. Jeśli [budujesz wersję 0.5.1 ze źródeł](../README.md#build-and-open), pomiń krok 2.
 2. Otwórz obraz DMG i przeciągnij `Hyperglide.app` na skrót folderu `Applications`. Jeśli masz uruchomione starsze `Glide.app`, zamknij je wcześniej; przy pierwszym starcie Hyperglide przeniesie automatycznie Twoje ustawienia, klucze z Pęku kluczy, notatki i pobrane modele mowy (bez usuwania starych ustawień Glide).
@@ -19,9 +19,14 @@ Dysk Google może wyświetlić informację, że nie może przeskanować pliku. S
    - **Mikrofon** i **Rozpoznawanie mowy** - przy pierwszym użyciu poleceń głosowych lub trybu rozmowy.
    Po przejściu z `Glide.app` trzeba nadać powyższe uprawnienia ponownie oraz ponownie włączyć **Uruchamiaj przy starcie systemu**, jeśli z niego korzystasz.
 
-### Pasek w nagraniach i transmisjach (Preview 2)
+### Pasek i schowek w nagraniach i transmisjach (Preview 3)
 
-W **Ustawienia → Zachowanie → Nagrywanie i transmisje** włącz **Pokaż pasek Hyperglide w nagraniach i transmisjach**. Widzowie mogą zobaczyć wpisywane polecenia, transkrypcję i odpowiedzi. Zgoda wygasa po zamknięciu aplikacji. Sprawdź podgląd w nagrywarce także po wyłączeniu opcji, bo macOS nie gwarantuje ukrycia paska.
+W sekcji **Ustawienia → Zachowanie → Nagrywanie i transmisje** znajdziesz dwie niezależne opcje.
+
+- **Pokaż pasek Hyperglide w nagraniach i transmisjach** pozwala widzom zobaczyć polecenia, transkrypcję i odpowiedzi.
+- **Pokaż schowek z notatkami w nagraniach i transmisjach** pozwala pokazać zapisany tekst i zrzuty ekranu. Jeśli okno jest już otwarte, zmiana działa od razu. Aby je otworzyć, powiedz „Pokaż notatki” lub kliknij zakładkę obok mikrofonu.
+
+Po zamknięciu aplikacji obie zgody wygasają. Przed transmisją sprawdź podgląd na przykładowej notatce. Nawet przy wyłączonej opcji macOS może pokazać okno w nagraniu.
 
 ## Pierwsze 30 sekund
 
