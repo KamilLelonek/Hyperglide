@@ -46,6 +46,7 @@ final class SettingsCommandsTests: XCTestCase {
 
     /// A click copies the text and shows a short note; nothing else happens and the note clears itself.
     func testCopyWritesTextShowsToastAndClearsIt() async throws {
+        usePolishInterface()
         var written: [String] = []
         let clipboard = SettingsCommandClipboard(toastDuration: .milliseconds(50)) { written.append($0) }
         let marker = try XCTUnwrap(SettingsCommandCatalog.allEntries.first { $0.id == "marker" })

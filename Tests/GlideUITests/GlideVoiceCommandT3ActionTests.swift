@@ -5,6 +5,10 @@ import XCTest
 @MainActor
 final class GlideVoiceCommandT3ActionTests: XCTestCase {
 
+    override func setUp() async throws {
+        usePolishInterface()
+    }
+
     // MARK: - Classifier Tests
 
     func testClassifierConfirmsEmptyPromptField() {

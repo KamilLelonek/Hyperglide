@@ -172,8 +172,9 @@ final class LoginItemTests: XCTestCase {
     }
 
     func testRegistrationErrorShowsMessageAndRevertsToSystemStatus() async throws {
+        usePolishInterface()
         let (_, defaults) = makeDefaults()
-        let settings = AppSettings(defaults: defaults)
+        let settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
         let service = MockLoginItemService(initialStatus: .notRegistered)
         service.registerError = NSError(domain: "TestError", code: 1, userInfo: [
             NSLocalizedDescriptionKey: "Brak uprawnień testowych",
@@ -196,8 +197,9 @@ final class LoginItemTests: XCTestCase {
     }
 
     func testRequiresApprovalShowsPolishExplanationAndSystemSettingsButton() async throws {
+        usePolishInterface()
         let (_, defaults) = makeDefaults()
-        let settings = AppSettings(defaults: defaults)
+        let settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
         let service = MockLoginItemService(initialStatus: .notRegistered)
         service.statusAfterRegister = .requiresApproval
         let loginItem = LoginItemController(service: service)
@@ -242,8 +244,9 @@ final class LoginItemTests: XCTestCase {
     }
 
     func testStatusMenuItemReflectsStateTogglesAndRefreshesOnMenuOpen() throws {
+        usePolishInterface()
         let (suite, defaults) = makeDefaults()
-        let settings = AppSettings(defaults: defaults)
+        let settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
         let studio = GlideStudioMode(defaults: defaults)
         let service = MockLoginItemService(initialStatus: .notRegistered)
         let loginItem = LoginItemController(service: service)

@@ -25,7 +25,8 @@ final class VoiceCommitSettingTests: XCTestCase {
     }
 
     func testTheBarNamesThePauseThatReallyApplies() async {
-        let settings = AppSettings(defaults: defaults)
+        usePolishInterface()
+        let settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
         settings.voiceLocale = "pl-PL"
         settings.voiceAccuracy = .parakeetV3
         settings.voiceCommitPause = 1.5

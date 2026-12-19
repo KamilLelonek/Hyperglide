@@ -8,6 +8,11 @@ final class LicensesTests: XCTestCase {
     private var suites: [String] = []
     private var tempDirs: [URL] = []
 
+    override func setUp() {
+        super.setUp()
+        usePolishInterface()
+    }
+
     override func tearDown() {
         for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
         suites = []
@@ -57,7 +62,7 @@ final class LicensesTests: XCTestCase {
 
     func testStatusItemMenuHasLicencjeItemAndTriggersHandler() throws {
         let defaults = makeDefaults()
-        let settings = AppSettings(defaults: defaults)
+        let settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
         var licensesTapped = 0
 
         let controller = StatusItemController(
@@ -88,7 +93,7 @@ final class LicensesTests: XCTestCase {
     func testSettingsWindowHasLicencjeButtonAndSharesHandlerWithStatusMenu() async throws {
         APIKeyStore.shared.usesKeychain = false
         let defaults = makeDefaults()
-        let settings = AppSettings(defaults: defaults)
+        let settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
         var openCount = 0
         let openLicenses: () -> Void = { openCount += 1 }
 

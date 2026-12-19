@@ -110,7 +110,8 @@ final class LocalSpeechModelTests: XCTestCase {
     }
 
     func testMicrophoneTestNeverRunsARecognizedCommand() {
-        let settings = AppSettings(defaults: defaults)
+        usePolishInterface()
+        let settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
         settings.model = "sonnet"
         settings.effort = "low"
         let result = MicrophoneCheck.summary(.text("Ustaw poziom rozumowania na wysoki"), settings: settings)

@@ -26,13 +26,15 @@ final class AnnotationLayoutTests: XCTestCase {
     }
 
     func testRealCommandsBecomeOneCaptionedLayerWithoutUsingFieldValues() async throws {
+        usePolishInterface()
         let suite = "app.glide.tests.drawings-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let mode = GlideStudioMode(defaults: defaults)
         let overlay = OverlayController(studioMode: mode, offscreen: true)
         let controls = Controls()
-        let executor = ActionExecutor(resolver: controls, overlay: overlay, settings: AppSettings(defaults: defaults))
+        let executor = ActionExecutor(resolver: controls, overlay: overlay,
+                                      settings: AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"]))
         func run(_ line: String) async throws -> String {
             guard case let .action(action) = ActionParser.parse(line: line) else {
                 XCTFail(line)

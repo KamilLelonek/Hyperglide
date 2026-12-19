@@ -188,6 +188,7 @@ final class ScreenStudioMCPClientTests: XCTestCase {
     }
 
     func testDecodeToolResultErrors() {
+        usePolishInterface()
         let permission: [String: Any] = ["result": ["content": [["type": "text", "text": "Screen Recording permission is required"]],
                                                     "isError": true]]
         XCTAssertThrowsError(try ScreenStudioMCPClient.decodeToolResult(permission, action: "rozpocznij nagrywanie")) { error in
@@ -211,6 +212,7 @@ final class ScreenStudioMCPClientTests: XCTestCase {
     }
 
     func testErrorMessagesArePolish() {
+        usePolishInterface()
         let cases: [ScreenStudioError] = [.notInstalled, .appNotRunning, .mcpUnavailable, .busy, .invalidArea,
                                           .noResponse(action: "dodaj marker", seconds: 10)]
         for error in cases {

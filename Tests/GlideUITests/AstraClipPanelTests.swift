@@ -24,8 +24,9 @@ final class AstraClipPanelTests: XCTestCase {
 
     private func makePanel() -> (CommandPanelController, Delegate) {
         APIKeyStore.shared.usesKeychain = false
+        usePolishInterface()
         suite = "app.glide.tests.clip-panel-\(UUID().uuidString)"
-        let settings = AppSettings(defaults: UserDefaults(suiteName: suite)!)
+        let settings = AppSettings(defaults: UserDefaults(suiteName: suite)!, preferredLanguages: ["pl-PL"])
         settings.hybridBar = false
         let panel = CommandPanelController(settings: settings, offscreen: true)
         let delegate = Delegate()

@@ -10,6 +10,7 @@ final class ScreenStudioControlTests: XCTestCase {
     private var control: ScreenStudioControl!
 
     override func setUp() async throws {
+        usePolishInterface()
         server = FakeScreenStudioServer()
         launcher = FakeScreenStudioLauncher()
         control = ScreenStudioControl(transport: server, launcher: launcher, timeouts: .fast)

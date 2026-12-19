@@ -6,6 +6,7 @@ import GlideCore
 @MainActor
 final class AstraClipPolicyTests: XCTestCase {
     func testRefusalExplainsSettingsFirstThenBusyAgentThenDictation() {
+        usePolishInterface()
         XCTAssertNil(AstraClipPolicy.refusal(settingsBlocker: nil, agentBusy: false, voiceActive: false))
         XCTAssertEqual(AstraClipPolicy.refusal(settingsBlocker: "off", agentBusy: true, voiceActive: true), "off")
         let busy = AstraClipPolicy.refusal(settingsBlocker: nil, agentBusy: true, voiceActive: true)
@@ -15,6 +16,7 @@ final class AstraClipPolicyTests: XCTestCase {
     }
 
     func testPanelStatusIsShortAndSaysHowEachStageEnds() {
+        usePolishInterface()
         XCTAssertNil(AstraClipPolicy.panelStatus(.idle, shortcut: "⌃⌥V"))
         let started = Date()
         let preparing = AstraClipPolicy.panelStatus(.starting, shortcut: "⌃⌥V")
@@ -48,6 +50,7 @@ final class AstraClipPolicyTests: XCTestCase {
     }
 
     func testPromptAsksForAPolishDescriptionWithoutCommands() {
+        usePolishInterface()
         XCTAssertTrue(AstraClipPolicy.prompt.contains("po polsku"))
         XCTAssertTrue(AstraClipPolicy.prompt.contains("nie pisz poleceń"))
         XCTAssertTrue(AstraClipPolicy.prompt.contains("bez Markdown"))
