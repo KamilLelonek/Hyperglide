@@ -583,8 +583,9 @@ final class AstraCaptureTests: XCTestCase {
             recorder.handleVideoPixelBuffer(frame1, timestamp: 0.0)
         }
 
-        // Wait past the hard limit without calling finish().
-        try await Task.sleep(for: .milliseconds(180))
+        // Wait for the automatic stop without calling finish().
+        let stream = try XCTUnwrap(backend.lastStream)
+        try await waitUntil("automatic stop at the hard limit") { stream.stopCallCount > 0 }
         XCTAssertEqual(backend.lastStream?.stopCallCount, 1, "stream must auto-stop at limit")
 
         // Frames arriving after the limit must be ignored.
@@ -1033,6 +1034,18 @@ final class AstraCaptureTests: XCTestCase {
 // MARK: - Fake backend for deterministic unit tests
 
 @MainActor
+private func waitUntil(_ label: String, timeout: Duration = .seconds(3), condition: @escaping @MainActor () -> Bool) async throws {
+    let deadline = ContinuousClock.now + timeout
+    while !condition() {
+        if ContinuousClock.now >= deadline {
+            XCTFail("Timed out waiting for: \(label)")
+            return
+        }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+}
+
+@MainActor
 private final class FakeAstraCaptureBackend: AstraCaptureBackend {
     var permissionGranted = true
     var suspendCreateStream = false
@@ -1167,7 +1180,8 @@ private final class FakeAstraCaptureStream: AstraCaptureStream, @unchecked Senda
     private let lock = NSLock()
     private weak var backend: FakeAstraCaptureBackend?
     private(set) var startCallCount = 0
-    private(set) var stopCallCount = 0
+    private var stopCalls = 0
+    var stopCallCount: Int { lock.withLock { stopCalls } }
 
     init(backend: FakeAstraCaptureBackend) {
         self.backend = backend
@@ -1179,7 +1193,7 @@ private final class FakeAstraCaptureStream: AstraCaptureStream, @unchecked Senda
     }
 
     func stopCapture() async throws {
-        lock.withLock { stopCallCount += 1 }
+        lock.withLock { stopCalls += 1 }
         await backend?.handleStopCapture()
     }
 }
