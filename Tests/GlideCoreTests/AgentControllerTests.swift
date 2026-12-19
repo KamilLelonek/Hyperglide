@@ -363,10 +363,15 @@ final class AgentControllerTests: XCTestCase {
     func testSettleDelayAfterUIActions() async {
         settings.settleDelayMs = 150
         await startTask()
+        let looksBefore = perception.callTimes.count
         session.reply("click #1\n")
-        await settle(40)
-        XCTAssertEqual(session.sent.count, 1, "still settling")
         await waitUntil { session.sent.count == 2 }
+        XCTAssertEqual(executor.performed.count, 1)
+        guard let clicked = executor.performedTimes.first, perception.callTimes.count > looksBefore else {
+            return XCTFail("no click, or no look after it")
+        }
+        XCTAssertGreaterThanOrEqual(clicked.duration(to: perception.callTimes[looksBefore]), .milliseconds(150),
+                                    "the first look waits for the UI to settle")
     }
 
     // MARK: Settling after a batch

@@ -12,6 +12,10 @@ final class ConversationFixedPauseTests: XCTestCase {
     private var recognizer: ConversationRecognizer!
     private var microphone: ConversationMicrophone!
     private var heard: [(text: String, at: TimeInterval)] = []
+    /// When each text of `play` really reached the listener (a busy machine plays late).
+    private var recognized: [TimeInterval] = []
+    /// The listener's waits that ended later than it asked for.
+    private var oversleeps: [(began: TimeInterval, late: TimeInterval)] = []
 
     override func setUp() async throws {
         suite = "app.glide.tests.fixed-pause-\(UUID())"
@@ -31,7 +35,13 @@ final class ConversationFixedPauseTests: XCTestCase {
             openMicrophone: { _, sink, _ in opened.open(sink) },
             makeRecognizer: { _ in recognizer },
             makeRecorder: { UtteranceRecorder() },
-            perf: PerfTrace(file: FileManager.default.temporaryDirectory.appendingPathComponent(suite), isEnabled: { false })))
+            perf: PerfTrace(file: FileManager.default.temporaryDirectory.appendingPathComponent(suite), isEnabled: { false }),
+            sleep: { [weak self] seconds in
+                let began = ProcessInfo.processInfo.systemUptime
+                try? await Task.sleep(for: .seconds(seconds))
+                let late = ProcessInfo.processInfo.systemUptime - began - seconds
+                if late > 0 { self?.oversleeps.append((began, late)) }
+            }))
         speech.onUtterance = { [weak self] in self?.heard.append(($0, ProcessInfo.processInfo.systemUptime)) }
         try await speech.start(mode: .continuous)
         microphone = try XCTUnwrap(opened.microphone)
@@ -50,6 +60,7 @@ final class ConversationFixedPauseTests: XCTestCase {
         for index in 0..<Int((total * 10).rounded()) {
             let time = Double(index) / 10
             while let next = pending.first, next.at <= time + 0.001 {
+                recognized.append(ProcessInfo.processInfo.systemUptime)
                 recognizer.onText?(next.words)
                 pending.removeFirst()
             }
@@ -65,7 +76,11 @@ final class ConversationFixedPauseTests: XCTestCase {
             (0.5, "otwórz"), (1.0, "otwórz safari"), (1.6, "Otwórz Safari."), // Punctuation is not a new word.
         ])
         XCTAssertEqual(heard.map(\.text), ["Otwórz Safari."])
-        XCTAssertEqual(try XCTUnwrap(times.first), 2.5, accuracy: 0.25)
+        // From when "safari" really arrived, less only what the system's timer overslept.
+        let sent = try XCTUnwrap(heard.first).at
+        let lastNewWord = recognized[1]
+        let overslept = oversleeps.filter { $0.began >= lastNewWord && $0.began < sent }.map(\.late).reduce(0, +)
+        XCTAssertEqual(sent - lastNewWord - overslept, 1.5, accuracy: 0.25)
         print("K5 fixed pause, after the last word:", times.map { String(format: "%.2f", $0) })
     }
 

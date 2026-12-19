@@ -73,6 +73,8 @@ final class MockPerception: Perceiving {
     var windowTitleForCall: ((Int) -> String)?
     /// `includeScreenshot` of every call.
     private(set) var calls: [Bool] = []
+    /// When each of `calls` began.
+    private(set) var callTimes: [ContinuousClock.Instant] = []
     /// When true, `observe(screenshotIf:)` is one pass that decides on the screenshot after reading, as the
     /// real perception layer does (its call is recorded as whether it took one). Otherwise the protocol's
     /// default (a second observation with a screenshot) runs.
@@ -87,6 +89,7 @@ final class MockPerception: Perceiving {
 
     func observe(includeScreenshot: Bool) async -> ScreenObservation {
         calls.append(includeScreenshot)
+        callTimes.append(.now)
         let n = calls.count
         if holdNext {
             holdNext = false
@@ -156,6 +159,8 @@ final class MockExecutor: ActionExecuting {
     private(set) var enqueued: [Action] = []
     /// Actions actually performed during drain().
     private(set) var performed: [Action] = []
+    /// When each of `performed` ran.
+    private(set) var performedTimes: [ContinuousClock.Instant] = []
     private(set) var cancelCount = 0
     private var queue: [Action] = []
     var isIdle: Bool { queue.isEmpty }
@@ -201,6 +206,7 @@ final class MockExecutor: ActionExecuting {
                 }
             }
             performed.append(action)
+            performedTimes.append(.now)
         }
     }
 
