@@ -1,0 +1,3 @@
+"NSMicrophoneUsageDescription" = "Hyperglide słucha Twoich poleceń głosowych, gdy włączysz mikrofon.";
+"NSAudioCaptureUsageDescription" = "Gdy przytrzymasz skrót klipu Astry, Hyperglide przechwytuje do 10 sekund dźwięku z Maca wraz z klatkami ekranu do analizy przez OpenAI.";
+"NSSpeechRecognitionUsageDescription" = "Hyperglide zamienia Twoją mowę na tekst na tym Macu.";

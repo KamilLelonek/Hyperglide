@@ -1,0 +1,3 @@
+"NSMicrophoneUsageDescription" = "Hyperglide listens to your voice instructions when you turn on the microphone.";
+"NSAudioCaptureUsageDescription" = "When you hold the Astra clip shortcut, Hyperglide captures up to 10 seconds of Mac audio with screen frames for analysis by OpenAI.";
+"NSSpeechRecognitionUsageDescription" = "Hyperglide turns your speech into text on your Mac.";

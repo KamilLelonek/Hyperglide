@@ -1,0 +1,50 @@
+import Combine
+import Foundation
+
+/// Session and preference state for Screen Studio presentation mode and push-to-talk audio cues.
+@MainActor
+final class GlideStudioMode: ObservableObject {
+    static let shared = GlideStudioMode()
+
+    /// User-toggled presentation mode for the current session only (never persisted).
+    @Published var isManual = false
+
+    /// Automatically driven by AppDelegate while Screen Studio is recording (never persisted).
+    @Published var isRecording = false
+
+    /// Whether push-to-talk start/end sound cues are enabled (persisted, defaults to true).
+    @Published var soundsEnabled: Bool {
+        didSet {
+            defaults.set(soundsEnabled, forKey: Keys.soundsEnabled)
+        }
+    }
+
+    /// True whenever presentation mode is active manually or via an active Screen Studio recording.
+    var isActive: Bool { isManual || isRecording }
+
+    /// Audio cues play only when enabled and presentation mode is inactive so cues do not leak into recordings.
+    var shouldPlayCues: Bool { soundsEnabled && !isActive }
+
+    /// Invoked from the status menu to clear current overlay annotations.
+    var onClearDrawings: (() -> Void)?
+
+    /// Emits distinct presentation-active transitions synchronously as `isManual` or `isRecording` changes.
+    var isActivePublisher: AnyPublisher<Bool, Never> {
+        $isManual
+            .combineLatest($isRecording)
+            .map { $0 || $1 }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
+    }
+
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        soundsEnabled = defaults.object(forKey: Keys.soundsEnabled) as? Bool ?? true
+    }
+
+    private enum Keys {
+        static let soundsEnabled = "glideStudioSoundsEnabled"
+    }
+}
