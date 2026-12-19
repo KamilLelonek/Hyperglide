@@ -40,20 +40,22 @@ struct DebugOptions {
         return value.hasPrefix("--") ? nil : value
     }
 
-    /// The key to use for a provider: the environment override, else the Keychain. With `--base-url` only the
-    /// environment variable counts: a saved key is never sent to a server named on the command line.
+    /// The key to use for a provider: the environment override, else the Keychain, for the address saved in
+    /// `settings`. With `--base-url` only the environment variable counts: a saved key is never sent to a
+    /// server named on the command line. Throws when the saved key belongs to another address.
     @MainActor
-    static func apiKey(for preset: ModelPreset, baseURL: URL?) -> String {
-        if preset.backend == .codex { return "" }
-        let keys = APIKeyStore.shared
-        if let env = keys.environmentKey(for: preset.id) { return env }
-        return baseURL == nil ? keys.key(for: preset.id) : ""
+    static func apiKey(for preset: ModelPreset, baseURL: URL?, settings: AppSettings, keys: APIKeyStore? = nil) throws -> String {
+        guard preset.usesSavedKey else { return "" }
+        let keys = keys ?? .shared
+        if baseURL != nil { return keys.environmentKey(for: preset.id) ?? "" }
+        return try settings.requestKey(for: preset, keys: keys)
     }
 
     /// The configuration for an API model id with its key (see `apiKey(for:baseURL:)`), or an
     /// explanation of what is missing. nil config and nil problem = a Claude Code model.
     @MainActor
-    static func apiConfig(for modelID: String, baseURL: URL?, settings: AppSettings) -> (config: HTTPModelConfig?, problem: String?) {
+    static func apiConfig(for modelID: String, baseURL: URL?, settings: AppSettings,
+                          keys: APIKeyStore? = nil) -> (config: HTTPModelConfig?, problem: String?) {
         guard let preset = ModelChoice.apiPreset(for: modelID) else {
             if modelID.contains("/") {
                 let known = ModelPreset.all.map(\.id).joined(separator: ", ")
@@ -61,8 +63,13 @@ struct DebugOptions {
             }
             return (nil, nil)
         }
-        guard let config = settings.apiModelConfig(for: modelID, apiKey: apiKey(for: preset, baseURL: baseURL),
-                                                   baseURLOverride: baseURL) else {
+        let key: String
+        do {
+            key = try apiKey(for: preset, baseURL: baseURL, settings: settings, keys: keys)
+        } catch {
+            return (nil, (error as? LocalizedError)?.errorDescription ?? "can't use the \(preset.title) API key")
+        }
+        guard let config = settings.apiModelConfig(for: modelID, apiKey: key, baseURLOverride: baseURL) else {
             return (nil, "no configuration for \(modelID)")
         }
         if baseURL == nil, settings.needsBaseURL(preset) {
@@ -92,6 +99,7 @@ enum ModelListing {
     static func run(
         arguments: [String],
         settings: AppSettings,
+        keys: APIKeyStore? = nil,
         listProviderModels: ModelsLister? = nil,
         emit: (String) -> Void = { print($0) }
     ) async -> Int32 {
@@ -108,10 +116,10 @@ enum ModelListing {
             return 2
         }
         let model = target.contains("/") ? ModelChoice.apiModel(for: target) : settings.lastModel(for: preset)
-        guard let config = settings.apiModelConfig(for: ModelChoice.apiID(preset: preset, model: model),
-                                                   apiKey: DebugOptions.apiKey(for: preset, baseURL: options.baseURL),
-                                                   baseURLOverride: options.baseURL) else { return 2 }
         do {
+            let key = try DebugOptions.apiKey(for: preset, baseURL: options.baseURL, settings: settings, keys: keys)
+            guard let config = settings.apiModelConfig(for: ModelChoice.apiID(preset: preset, model: model), apiKey: key,
+                                                       baseURLOverride: options.baseURL) else { return 2 }
             let modelsURL = options.baseURL == nil ? preset.modelsURL : nil
             let names: [String]
             if let listProviderModels {

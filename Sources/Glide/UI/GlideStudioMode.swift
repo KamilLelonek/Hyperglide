@@ -1,7 +1,7 @@
 import Combine
 import Foundation
 
-/// Session and preference state for Screen Studio presentation mode and push-to-talk audio cues.
+/// Session and preference state for presentation mode, capture consent, and push-to-talk audio cues.
 @MainActor
 final class GlideStudioMode: ObservableObject {
     static let shared = GlideStudioMode()
@@ -11,6 +11,12 @@ final class GlideStudioMode: ObservableObject {
 
     /// Automatically driven by AppDelegate while Screen Studio is recording (never persisted).
     @Published var isRecording = false
+
+    /// Session-only consent to allow capturing the command bar in recordings and streams (never persisted).
+    @Published var showCommandBarInCapture = false
+
+    /// Session-only consent to allow capturing the note shelf window in recordings and streams (never persisted).
+    @Published var showNoteShelfInCapture = false
 
     /// Whether push-to-talk start/end sound cues are enabled (persisted, defaults to true).
     @Published var soundsEnabled: Bool {

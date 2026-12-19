@@ -10,16 +10,40 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     var onFinish: (() -> Void)?
 
     private let settings: AppSettings
+    private let draftSettings: AppSettings
+    private let keys: APIKeyStore
+    private let codexStatusProvider: () -> CodexAccountStatus?
     private let window: UIEditableWindow
     private let permissionMonitor: UIPermissionMonitor
     private let claudeStatus: UIClaudeStatusModel
+    private let flow: OnboardingFlowState
     private var localizationCancellable: AnyCancellable?
 
     init(settings: AppSettings, claudeStatus: @escaping () async -> ClaudeStatus,
-         permissions: PermissionsProviding, hotKeyName: String) {
+         permissions: PermissionsProviding, hotKeyName: String,
+         keys: APIKeyStore? = nil,
+         codexStatusProvider: @escaping () -> CodexAccountStatus? = { CodexAccountTracker.shared.snapshot.status },
+         makeProviderState: (@MainActor () -> UIProviderSetupState)? = nil) {
         self.settings = settings
-        permissionMonitor = UIPermissionMonitor(permissions: permissions)
-        self.claudeStatus = UIClaudeStatusModel(fetch: claudeStatus)
+        let draft = AppSettings.makeInMemoryDraft(copying: settings)
+        self.draftSettings = draft
+        let resolvedKeys = keys ?? .shared
+        self.keys = resolvedKeys
+        self.codexStatusProvider = codexStatusProvider
+        let monitor = UIPermissionMonitor(permissions: permissions)
+        permissionMonitor = monitor
+        let claude = UIClaudeStatusModel(fetch: claudeStatus)
+        self.claudeStatus = claude
+        let providerState = (makeProviderState?()) ?? UIProviderSetupState()
+        let flow = OnboardingFlowState(
+            settings: settings,
+            draftSettings: draft,
+            keys: resolvedKeys,
+            permissions: monitor,
+            claude: claude,
+            providerState: providerState,
+            codexStatusProvider: codexStatusProvider)
+        self.flow = flow
         window = UIEditableWindow(
             contentRect: NSRect(x: 0, y: 0, width: 560, height: 640),
             styleMask: [.titled, .closable, .fullSizeContentView],
@@ -27,27 +51,37 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             defer: true)
         super.init()
 
+        flow.onFinish = { [weak self] in self?.finish() }
         window.title = L10n.tr("onboarding.window_title")
         localizationCancellable = AppLocalization.shared.$revision.sink { [weak self] _ in
             self?.window.title = L10n.tr("onboarding.window_title")
         }
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = SettingsTheme.nsCanvas
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
         window.isMovableByWindowBackground = true
         window.delegate = self
         let host = NSHostingView(rootView: OnboardingView(
+            flow: flow,
             settings: settings,
-            keys: APIKeyStore.shared,
-            permissions: permissionMonitor,
-            claude: self.claudeStatus,
+            draftSettings: draft,
+            keys: resolvedKeys,
+            permissions: monitor,
+            claude: claude,
+            providerState: providerState,
             hotKeyName: hotKeyName,
-            onFinish: { [weak self] in self?.finish() },
             onHeightChange: { [weak self] height in self?.fitHeight(height) }))
         // The window follows the content's height (step 1 grows with an API provider's rows) instead.
         host.sizingOptions = []
         window.contentView = host
     }
+
+    var windowForTesting: NSWindow { window }
+    var draftSettingsForTesting: AppSettings { draftSettings }
+    var flowForTesting: OnboardingFlowState { flow }
+    func refreshPermissionsForTesting() { permissionMonitor.refresh() }
 
     /// Resizes the window to the content's ideal height, keeping its top edge (within the screen).
     private func fitHeight(_ height: CGFloat) {
@@ -74,7 +108,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         if !window.isVisible { window.center() }
         window.makeKeyAndOrderFront(nil)
         permissionMonitor.setActive(true)
-        if !claudeStatus.isChecking { claudeStatus.recheck() }
+        if settings.usesClaudeCode, !claudeStatus.isChecking { claudeStatus.recheck() }
     }
 
     /// Debug (`--panel-snapshot`): renders the window's content to a PNG.
@@ -83,6 +117,9 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     }
 
     private func finish() {
+        if settings.aiActivationState == .unconfigured {
+            settings.skipAI()
+        }
         settings.hasCompletedOnboarding = true
         window.close()
         onFinish?()
@@ -100,90 +137,436 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 
     /// Coming back from Terminal (after `claude auth login`) re-checks automatically.
     func windowDidBecomeKey(_ notification: Notification) {
-        if !claudeStatus.isReady && !claudeStatus.isChecking { claudeStatus.recheck() }
+        if settings.usesClaudeCode, !claudeStatus.isReady && !claudeStatus.isChecking { claudeStatus.recheck() }
+    }
+}
+
+// MARK: - Flow State
+
+@MainActor
+final class OnboardingFlowState: ObservableObject {
+    let settings: AppSettings
+    let draftSettings: AppSettings
+    let keys: APIKeyStore
+    let permissions: UIPermissionMonitor
+    let claude: UIClaudeStatusModel
+    let providerState: UIProviderSetupState
+    private let codexStatusProvider: () -> CodexAccountStatus?
+    var onFinish: (() -> Void)?
+
+    @Published var selectedProviderTag: String
+    @Published var editingAIAfterReturn = false
+    @Published var codexStatus: CodexAccountStatus?
+    @Published var saveError: String?
+
+    private var lastSyncedActivationState: AIActivationState
+    private var lastSyncedModel: String
+    private var draftBaseURLSubscription: AnyCancellable?
+
+    init(settings: AppSettings, draftSettings: AppSettings, keys: APIKeyStore,
+         permissions: UIPermissionMonitor, claude: UIClaudeStatusModel,
+         providerState: UIProviderSetupState,
+         codexStatusProvider: @escaping () -> CodexAccountStatus?) {
+        self.settings = settings
+        self.draftSettings = draftSettings
+        self.keys = keys
+        self.permissions = permissions
+        self.claude = claude
+        self.providerState = providerState
+        self.codexStatusProvider = codexStatusProvider
+        self.selectedProviderTag = settings.isAIActivated ? settings.providerID : ""
+        self.codexStatus = codexStatusProvider()
+        self.lastSyncedActivationState = settings.aiActivationState
+        self.lastSyncedModel = settings.model
+        self.draftBaseURLSubscription = draftSettings.$providerBaseURLs
+            .dropFirst()
+            .sink { [weak self] newBaseURLs in
+                self?.syncProviderBaseURLDraft(from: newBaseURLs)
+            }
+    }
+
+    var missingRequiredPermissions: Bool {
+        PermissionKind.allCases.contains { $0.isRequired && permissions.state($0) != .granted }
+    }
+
+    var isPermissionsOnlyReturn: Bool {
+        settings.onboardingReturnsForPermissionsOnly(missingRequiredPermissions: missingRequiredPermissions)
+    }
+
+    var codexDisplay: CodexAccountDisplay {
+        codexStatus.map(CodexAccountDisplay.status) ?? .notChecked
+    }
+
+    var claudeState: PermissionState {
+        guard let status = claude.status else { return .notDetermined }
+        return status.isInstalled && status.loggedIn ? .granted : .denied
+    }
+
+    var aiReady: Bool {
+        guard !selectedProviderTag.isEmpty else { return false }
+        if selectedProviderTag != AppSettings.claudeProviderID, let preset = draftSettings.apiPreset {
+            guard draftSettings.apiSetupProblem(keys: keys) == nil else { return false }
+            if preset.backend == .codex { return codexDisplay.isReady }
+            return true
+        }
+        return claude.isReady
+    }
+
+    /// Step 1: skipped is separate from AI readiness; only an activated/ready AI provider satisfies AI readiness.
+    var aiState: PermissionState {
+        if settings.isAISkipped && selectedProviderTag.isEmpty { return .notDetermined }
+        if isPermissionsOnlyReturn && !editingAIAfterReturn && settings.canCompleteOnboarding {
+            return settings.isAISkipped ? .notDetermined : (aiReady ? .granted : .notDetermined)
+        }
+        if selectedProviderTag.isEmpty { return .notDetermined }
+        if selectedProviderTag != AppSettings.claudeProviderID, draftSettings.apiPreset != nil {
+            return aiReady ? .granted : .denied
+        }
+        return claudeState
+    }
+
+    var canContinueAnyway: Bool {
+        !missingRequiredPermissions
+    }
+
+    /// When skipped (or returning only for revoked permissions), Start requires only the required macOS permissions;
+    /// otherwise AI readiness plus required macOS permissions.
+    var canStart: Bool {
+        let permissionsGranted = !missingRequiredPermissions
+        if settings.isAISkipped && selectedProviderTag.isEmpty { return permissionsGranted }
+        if isPermissionsOnlyReturn && !editingAIAfterReturn && settings.canCompleteOnboarding { return permissionsGranted }
+        return aiReady && permissionsGranted
+    }
+
+    func onAppear() {
+        codexStatus = codexStatusProvider()
+        if settings.aiActivationState != lastSyncedActivationState || settings.model != lastSyncedModel {
+            syncFromSettings()
+        } else {
+            resetProviderState()
+        }
+    }
+
+    func refreshCodexStatus() {
+        codexStatus = codexStatusProvider()
+    }
+
+    func syncFromSettings() {
+        lastSyncedActivationState = settings.aiActivationState
+        lastSyncedModel = settings.model
+        if settings.isAIActivated {
+            if selectedProviderTag != settings.providerID {
+                selectedProviderTag = settings.providerID
+            }
+            if draftSettings.model != settings.model {
+                draftSettings.model = settings.model
+            }
+            for preset in ModelPreset.all where preset.allowsCustomBaseURL {
+                let target = settings.providerBaseURLs[preset.id] ?? ""
+                _ = draftSettings.setBaseURL(target, for: preset)
+            }
+            for preset in ModelPreset.all {
+                let mode = settings.imageMode(for: preset)
+                if draftSettings.imageMode(for: preset) != mode {
+                    draftSettings.setImageMode(mode, for: preset)
+                }
+            }
+        } else if settings.isAISkipped {
+            selectedProviderTag = ""
+        }
+        resetProviderState()
+    }
+
+    private func syncProviderBaseURLDraft(from newBaseURLs: [String: String]) {
+        let presetID = providerState.presetID
+        guard !presetID.isEmpty else { return }
+        let stored = newBaseURLs[presetID] ?? ""
+        if providerState.baseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines) != stored {
+            providerState.baseURLDraft = stored
+        }
+    }
+
+    func resetProviderState() {
+        if selectedProviderTag != AppSettings.claudeProviderID,
+           !selectedProviderTag.isEmpty,
+           let preset = ModelPreset.preset(id: selectedProviderTag) ?? draftSettings.apiPreset,
+           providerState.presetID != preset.id {
+            providerState.reset(for: preset, settings: draftSettings)
+        }
+    }
+
+    func selectProvider(_ tag: String) {
+        selectedProviderTag = tag
+        saveError = nil
+        if tag.isEmpty {
+            return
+        }
+        if tag == AppSettings.claudeProviderID {
+            draftSettings.selectProvider(AppSettings.claudeProviderID)
+            if !claude.isChecking { claude.recheck() }
+        } else {
+            draftSettings.selectProvider(tag)
+            resetProviderState()
+        }
+    }
+
+    func skipAI() {
+        selectedProviderTag = ""
+        editingAIAfterReturn = false
+        saveError = nil
+        settings.skipAI()
+        lastSyncedActivationState = settings.aiActivationState
+        lastSyncedModel = settings.model
+    }
+
+    func beginEditingAIAfterReturn() {
+        editingAIAfterReturn = true
+    }
+
+    func chooseClaudeAfterSkip() {
+        selectProvider(AppSettings.claudeProviderID)
+    }
+
+    @discardableResult
+    func commitDraftAndActivateAI() -> Bool {
+        if selectedProviderTag == AppSettings.claudeProviderID {
+            guard !settings.isConnectionInUse(settings.providerID) else {
+                saveError = L10n.tr("provider.key.in_use")
+                return false
+            }
+            let claudeModel = draftSettings.apiPreset == nil
+                ? draftSettings.model
+                : (settings.providerModels[AppSettings.claudeProviderID] ?? "sonnet")
+            settings.activateAI(model: claudeModel)
+            lastSyncedActivationState = settings.aiActivationState
+            lastSyncedModel = settings.model
+            saveError = nil
+            return true
+        }
+        if let preset = draftSettings.apiPreset {
+            guard !settings.isConnectionInUse(settings.providerID),
+                  !settings.isConnectionInUse(preset.id) else {
+                saveError = L10n.tr("provider.key.in_use")
+                return false
+            }
+            let draftURL = draftSettings.providerBaseURLs[preset.id] ?? ""
+            guard settings.setBaseURL(draftURL, for: preset) else {
+                saveError = L10n.tr("provider.key.in_use")
+                return false
+            }
+            settings.setImageMode(draftSettings.imageMode(for: preset), for: preset)
+            settings.activateAI(model: draftSettings.model)
+            lastSyncedActivationState = settings.aiActivationState
+            lastSyncedModel = settings.model
+            saveError = nil
+            return true
+        }
+        return false
+    }
+
+    func continueAnyway() {
+        guard canContinueAnyway else { return }
+        settings.skipAI()
+        lastSyncedActivationState = settings.aiActivationState
+        lastSyncedModel = settings.model
+        onFinish?()
+    }
+
+    func start() {
+        guard canStart else { return }
+        if !selectedProviderTag.isEmpty && aiReady && !(isPermissionsOnlyReturn && !editingAIAfterReturn) {
+            guard commitDraftAndActivateAI() else { return }
+        }
+        onFinish?()
     }
 }
 
 // MARK: - View
 
 private struct OnboardingView: View {
+    @ObservedObject var flow: OnboardingFlowState
     @ObservedObject var settings: AppSettings
+    @ObservedObject var draftSettings: AppSettings
     @ObservedObject var keys: APIKeyStore
     @ObservedObject var permissions: UIPermissionMonitor
     @ObservedObject var claude: UIClaudeStatusModel
+    @ObservedObject var providerState: UIProviderSetupState
     let hotKeyName: String
-    let onFinish: () -> Void
     let onHeightChange: (CGFloat) -> Void
-    @StateObject private var providerState = UIProviderSetupState()
     @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            header
-                .padding(.top, 36)
-                .padding(.bottom, 24)
-            VStack(alignment: .leading, spacing: 0) {
-                OnboardingStep(number: 1, title: l10n.format("onboarding.step1.title", settings.apiPreset?.localizedTitle ?? "Claude Code"),
-                               state: aiState, isBusy: !usesAPI && claude.isChecking) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Picker(l10n.tr("settings.ai.model"), selection: Binding(get: { settings.providerID },
-                                                              set: { settings.selectProvider($0) })) {
-                            Text(l10n.tr("settings.ai.claude_subscription")).tag(AppSettings.claudeProviderID)
-                            Divider()
-                            ForEach(ModelPreset.all) { Text($0.localizedTitle).tag($0.id) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    header
+                        .padding(.top, 32)
+                        .padding(.bottom, 22)
+                    VStack(alignment: .leading, spacing: 0) {
+                        OnboardingStep(number: 1, title: step1Title,
+                                       state: flow.aiState, isBusy: flow.selectedProviderTag == AppSettings.claudeProviderID && claude.isChecking) {
+                            aiStepContent
                         }
-                        .labelsHidden()
-                        .frame(maxWidth: 300, alignment: .leading)
-                        if let preset = settings.apiPreset {
-                            VStack(alignment: .leading, spacing: 8) {
-                                UIProviderSetup(preset: preset, settings: settings, keys: keys,
-                                                state: providerState, compact: true)
-                                Text(settings.privacyNote(for: preset))
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.tertiary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        } else {
-                            claudeDetail
+                        Divider().overlay(SettingsTheme.hairline).padding(.leading, 44)
+                        permissionStep(number: 2, kinds: [.screenRecording], title: l10n.tr("onboarding.step2.title")) {
+                            Text(l10n.tr("onboarding.step2.detail"))
+                        }
+                        Divider().overlay(SettingsTheme.hairline).padding(.leading, 44)
+                        permissionStep(number: 3, kinds: [.accessibility], title: l10n.tr("onboarding.step3.title")) {
+                            Text(PermissionKind.accessibility.purpose)
+                        }
+                        Divider().overlay(SettingsTheme.hairline).padding(.leading, 44)
+                        permissionStep(number: 4, kinds: [.microphone, .speechRecognition],
+                                       title: l10n.tr("onboarding.step4.title"), optional: true) {
+                            Text(l10n.tr("onboarding.step4.detail"))
                         }
                     }
+                    .padding(.horizontal, 4)
+                    .background(SettingsCardBackground(cornerRadius: 12))
                 }
-                Divider().padding(.leading, 40)
-                permissionStep(number: 2, kinds: [.screenRecording], title: l10n.tr("onboarding.step2.title")) {
-                    Text(l10n.tr("onboarding.step2.detail"))
-                }
-                Divider().padding(.leading, 40)
-                permissionStep(number: 3, kinds: [.accessibility], title: l10n.tr("onboarding.step3.title")) {
-                    Text(PermissionKind.accessibility.purpose)
-                }
-                Divider().padding(.leading, 40)
-                permissionStep(number: 4, kinds: [.microphone, .speechRecognition],
-                               title: l10n.tr("onboarding.step4.title"), optional: true) {
-                    Text(l10n.tr("onboarding.step4.detail"))
-                }
+                .padding(.bottom, 16)
             }
-            .padding(.horizontal, 4)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.04)))
-            Spacer(minLength: 20)
+            .scrollIndicators(.automatic)
+
+            Divider().overlay(SettingsTheme.hairline)
             footer
+                .padding(.top, 14)
         }
         .padding(.horizontal, 32)
-        .padding(.bottom, 24)
+        .padding(.bottom, 22)
         .frame(width: 560)
         .frame(minHeight: 620)
-        .fixedSize(horizontal: false, vertical: true)
+        .background(SettingsTheme.canvas)
         .background(GeometryReader { proxy in
             Color.clear.preference(key: OnboardingHeightKey.self, value: proxy.size.height)
         })
         .onPreferenceChange(OnboardingHeightKey.self) { onHeightChange($0) }
         .frame(maxHeight: .infinity, alignment: .top)
-        .onAppear(perform: resetProviderState)
-        .onChange(of: settings.providerID) { _, _ in resetProviderState() }
+        .onAppear { flow.onAppear() }
+        .onChange(of: draftSettings.providerID) { _, _ in flow.resetProviderState() }
+        .onChange(of: settings.aiActivationState) { _, _ in flow.syncFromSettings() }
+        .onReceive(NotificationCenter.default.publisher(for: CodexAccountTracker.didChange).receive(on: DispatchQueue.main)) { _ in
+            flow.refreshCodexStatus()
+        }
     }
 
-    private func resetProviderState() {
-        if let preset = settings.apiPreset, providerState.presetID != preset.id {
-            providerState.reset(for: preset, settings: settings)
+    private var step1Title: String {
+        if flow.isPermissionsOnlyReturn && !flow.editingAIAfterReturn {
+            if settings.isAISkipped { return l10n.tr("onboarding.step1.skipped_title") }
+            return l10n.format("onboarding.step1.title", settings.apiPreset?.localizedTitle ?? "Claude Code")
+        }
+        if settings.isAISkipped && flow.selectedProviderTag.isEmpty {
+            return l10n.tr("onboarding.step1.skipped_title")
+        }
+        if flow.selectedProviderTag.isEmpty {
+            return l10n.tr("onboarding.step1.unselected_title")
+        }
+        let title = flow.selectedProviderTag == AppSettings.claudeProviderID
+            ? "Claude Code"
+            : (ModelPreset.preset(id: flow.selectedProviderTag)?.localizedTitle ?? "Claude Code")
+        return l10n.format("onboarding.step1.title", title)
+    }
+
+    @ViewBuilder
+    private var aiStepContent: some View {
+        if flow.isPermissionsOnlyReturn && !flow.editingAIAfterReturn {
+            VStack(alignment: .leading, spacing: 8) {
+                let summary = settings.isAISkipped
+                    ? l10n.tr("onboarding.ai.permissions_return_skipped")
+                    : ModelChoice.displayName(for: settings.model)
+                Text(l10n.format("onboarding.ai.permissions_return_detail", summary))
+                    .foregroundStyle(SettingsTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(l10n.tr("onboarding.ai.change")) {
+                    flow.beginEditingAIAfterReturn()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityHint(l10n.tr("bar.hint.choose_ai.a11y_hint"))
+            }
+        } else if settings.isAISkipped && flow.selectedProviderTag.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(l10n.tr("onboarding.ai.skipped_detail"))
+                    .foregroundStyle(SettingsTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(l10n.tr("onboarding.ai.change")) {
+                    flow.chooseClaudeAfterSkip()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color.uiAccent)
+                .controlSize(.small)
+                .accessibilityLabel(l10n.tr("onboarding.ai.change"))
+                .accessibilityHint(l10n.tr("bar.hint.choose_ai.a11y_hint"))
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                if flow.selectedProviderTag.isEmpty {
+                    Text(l10n.tr("onboarding.ai.choose_prompt"))
+                        .foregroundStyle(SettingsTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 10) {
+                    Picker(l10n.tr("settings.ai.model"), selection: Binding(
+                        get: { flow.selectedProviderTag },
+                        set: { flow.selectProvider($0) }
+                    )) {
+                        Text(l10n.tr("onboarding.ai.choose_placeholder")).tag("")
+                        Divider()
+                        Text(l10n.tr("settings.ai.claude_subscription")).tag(AppSettings.claudeProviderID)
+                        Divider()
+                        ForEach(ModelPreset.all) { Text($0.localizedTitle).tag($0.id) }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 280, alignment: .leading)
+                    .accessibilityLabel(l10n.tr("voice.model.a11y"))
+
+                    Button(l10n.tr("onboarding.ai.skip")) {
+                        flow.skipAI()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .accessibilityLabel(l10n.tr("onboarding.ai.skip"))
+                }
+
+                if flow.selectedProviderTag == AppSettings.claudeProviderID {
+                    claudeDetail
+                    if claude.isReady && !settings.isAIActivated {
+                        Button(l10n.tr("onboarding.ai.use_model")) {
+                            _ = flow.commitDraftAndActivateAI()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color.uiAccent)
+                        .controlSize(.small)
+                    }
+                } else if !flow.selectedProviderTag.isEmpty, let preset = draftSettings.apiPreset {
+                    VStack(alignment: .leading, spacing: 8) {
+                        UIProviderSetup(preset: preset, settings: draftSettings, keys: keys,
+                                        state: providerState, compact: true)
+                        Text(draftSettings.privacyNote(for: preset))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if flow.aiReady && (!settings.isAIActivated || settings.model != draftSettings.model ||
+                                       (settings.providerBaseURLs[preset.id] ?? "") != (draftSettings.providerBaseURLs[preset.id] ?? "") ||
+                                       settings.imageMode(for: preset) != draftSettings.imageMode(for: preset)) {
+                            Button(l10n.tr("onboarding.ai.use_model")) {
+                                _ = flow.commitDraftAndActivateAI()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color.uiAccent)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                if let saveError = flow.saveError {
+                    Text(saveError)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel(saveError)
+                }
+            }
         }
     }
 
@@ -258,41 +641,24 @@ private struct OnboardingView: View {
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
             Spacer()
-            Button(l10n.tr("onboarding.footer.continue_anyway"), action: onFinish)
+            if !settings.isAISkipped && !flow.isPermissionsOnlyReturn {
+                Button(l10n.tr("onboarding.footer.continue_anyway")) {
+                    flow.continueAnyway()
+                }
                 .buttonStyle(.borderless)
-            Button(action: onFinish) {
+                .disabled(!flow.canContinueAnyway)
+            }
+            Button(action: {
+                flow.start()
+            }) {
                 Text(l10n.tr("onboarding.footer.start")).frame(minWidth: 64)
             }
             .buttonStyle(.borderedProminent)
             .tint(Color.uiAccent)
             .controlSize(.large)
             .keyboardShortcut(.defaultAction)
-            .disabled(!requiredReady)
+            .disabled(!flow.canStart)
         }
-    }
-
-    private var usesAPI: Bool { settings.apiPreset != nil }
-
-    /// Step 1: the selected AI is usable (Claude Code signed in, or the provider has its key, base URL and
-    /// model).
-    private var aiState: PermissionState {
-        if settings.apiPreset != nil { return aiReady ? .granted : .denied }
-        return claudeState
-    }
-
-    private var aiReady: Bool {
-        if settings.apiPreset != nil { return settings.apiSetupProblem(keys: keys) == nil }
-        return claude.isReady
-    }
-
-    private var claudeState: PermissionState {
-        guard let status = claude.status else { return .notDetermined }
-        return status.isInstalled && status.loggedIn ? .granted : .denied
-    }
-
-    /// The AI model ready plus every required permission granted.
-    private var requiredReady: Bool {
-        aiReady && PermissionKind.allCases.filter(\.isRequired).allSatisfy { permissions.state($0) == .granted }
     }
 }
 

@@ -59,7 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// The API model the HTTP backend's conversation started with (and its provider), so a model picked
     /// in the middle of a task applies to the next task instead of the rest of this one.
-    private var launchedAPI: (presetID: String, config: HTTPModelConfig)?
+    private let launchedAPI = APIConnectionPin()
     /// Whether the panel shows a setup hint, and when it was last re-checked because the panel opened
     /// or a task ended.
     private var showsSetupHint = false
@@ -78,6 +78,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let arguments = CommandLine.arguments
         Self.loadAppNotes()
+        // Before anything can edit an address.
+        apiKeys.recordStartupAddresses(settings.legacyKeyAddresses)
+        // Only the bundled app: `swift run` has preferences of its own,
+        // which say nothing about where the app's keys were used.
+        if Bundle.main.bundleIdentifier != nil { apiKeys.recordLegacyAddresses(settings.legacyKeyAddresses) }
 
         #if !DEBUG
         // The debug modes act with the app's own Accessibility and Screen Recording permissions and use the
@@ -135,7 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        panel = CommandPanelController(settings: settings)
+        panel = CommandPanelController(settings: settings, studioMode: studio)
         speaker = ReplySpeaker(settings: settings)
         speech = SpeechListener(settings: settings, voiceModel: VoiceModelStore.shared)
         uiFanout = AgentUIFanout(panel: panel, speaker: speaker) { [weak self] in
@@ -149,11 +154,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         session = ModelSessionRouter(
             wantsAPI: { settings.apiPreset != nil },
             makeClaude: { [weak self] in ClaudeSession(configProvider: { [weak self] in self?.claudeLaunchConfig() }) },
-            makeHTTP: { [weak self] in HTTPModelSession(configProvider: { [weak self] in self?.httpSessionConfig() }) },
+            makeHTTP: { [weak self] in HTTPModelSession(configProvider: { [weak self] in try self?.httpSessionConfig() }) },
             wantsOpenCode: { settings.apiPreset?.backend == .openCode },
-            makeOpenCode: { [weak self] in OpenCodeSession(configProvider: { [weak self] in self?.httpSessionConfig() }) })
+            makeOpenCode: { [weak self] in OpenCodeSession(configProvider: { [weak self] in try? self?.httpSessionConfig() }) })
         agent = AgentController(session: session, perception: perception, executor: executor, ui: uiFanout,
-                                settings: { settings.agentSettings })
+                                settings: { [apiKeys] in settings.agentSettings(keys: apiKeys) })
+        // The key and address of the connection a task runs on stay as they are until it ends.
+        let isInUse: @MainActor (String) -> Bool = { [weak self] in self?.agent?.connectionInUse?.provider == $0 }
+        apiKeys.isInUse = isInUse
+        settings.isConnectionInUse = isInUse
         // Instant shortcuts go to the app in front. When that is Glide itself (after Settings), the
         // keys would land here: nil sends the request to the model, which hands activation back first.
         agent.frontmostBundleID = {
@@ -179,14 +188,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         claudeStartup = ClaudeStartupCoordinator(prewarm: { [weak self] in self?.agent.prewarm() })
+        settings.persistMigratedAIActivationIfNeeded()
         // Check cached/well-known paths via `stat` first; only fall back to a background login shell if needed.
-        claudeStartup.prepare(usesClaudeCode: settings.apiPreset == nil, override: settings.claudePath)
+        claudeStartup.prepare(usesClaudeCode: settings.usesClaudeCode, override: settings.claudePath)
 
         panel.delegate = self
-        panel.setModel(settings.model)
+        panel.setModel(settings.barModelID)
 
         agent.onPhaseChange = { [weak self] phase in self?.agentPhaseChanged(phase) }
         uiFanout.onTaskStarted = { [weak self] in self?.taskStarted() }
+        uiFanout.onNeedsAISetup = { [weak self] instruction in self?.handleAISetupRequired(for: instruction) }
 
         wireLocalCommands()
         wireSpeech()
@@ -231,8 +242,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onLicenses: openLicenses
         )
 
-        let needsSetup = !settings.hasCompletedOnboarding
-            || PermissionKind.allCases.contains { $0.isRequired && permissions.state($0) != .granted }
+        let missingRequiredPermissions = PermissionKind.allCases.contains {
+            $0.isRequired && permissions.state($0) != .granted
+        }
+        let needsSetup = settings.needsSetup(missingRequiredPermissions: missingRequiredPermissions)
         switch AppLaunchContext.initialPresentation(
             needsSetup: needsSetup,
             launchedAsLoginItem: AppLaunchContext.isLaunchedAsLoginItem()
@@ -290,12 +303,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showPanel() {
         panel.focusInput()
         prewarmAgentIfReady()
-        session.warmUp()
+        if settings.isAIActivated { session.warmUp() }
         refreshSetupHintIfStale()
     }
 
     private func prewarmAgentIfReady() {
-        claudeStartup.prewarmIfReady(usesClaudeCode: settings.apiPreset == nil)
+        guard settings.isAIActivated else { return }
+        claudeStartup.prewarmIfReady(usesClaudeCode: settings.usesClaudeCode)
     }
 
     /// The global shortcut. Hides the panel only when it already has the keyboard; when it is on
@@ -372,9 +386,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshClaudeStatus() async {
+        guard settings.isAIActivated else {
+            setSetupHint(
+                L10n.tr("app.hint.choose_ai"),
+                actionTitle: L10n.tr("bar.hint.choose_ai"),
+                action: { [weak self] in self?.openAISetup() }
+            )
+            return
+        }
         if let preset = settings.apiPreset {
             if let problem = settings.apiSetupProblem(keys: apiKeys, menubarHint: true) {
-                setSetupHint(problem)
+                let repair = settings.apiKeyRepair(keys: apiKeys)
+                setSetupHint(problem, actionTitle: repair?.title,
+                             actionHintKey: repair?.hintKey ?? CommandPanelController.opensAISettingsHintKey,
+                             action: repair.map { repair in { [weak self] in self?.repairAPIKey(repair) } })
                 return
             }
             setSetupHint(nil)
@@ -404,9 +429,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func setSetupHint(_ hint: String?) {
+    private func setSetupHint(_ hint: String?, actionTitle: String? = nil,
+                              actionHintKey: String = CommandPanelController.opensAISettingsHintKey,
+                              action: (() -> Void)? = nil) {
         showsSetupHint = hint != nil
-        panel.setSetupHint(hint)
+        panel.setSetupHint(hint, actionTitle: actionTitle, actionHintKey: actionHintKey, action: action)
+    }
+
+    private func repairAPIKey(_ repair: APIKeyRepair) {
+        switch repair {
+        case .enterKey:
+            openAISetup()
+        case .retryRead:
+            guard let presetID = settings.apiPreset?.id else { return }
+            apiKeys.retry(presetID)
+            Task { await refreshClaudeStatus() } // Gone, the same again, or "enter key" when there is none.
+        }
+    }
+
+    private func openAISetup() {
+        settingsWindow.selectSection(.ai)
+        settingsWindow.show()
+    }
+
+    /// Blocks AI prompts when AI is not activated yet without losing typed text, voice transcripts, or newer drafts.
+    private func handleAISetupRequired(for instruction: String) {
+        cancelVoiceForBlockedAI()
+        panel.clearVoiceTranscribing()
+        panel.preserveDraftIfEmpty(instruction)
+        setSetupHint(
+            L10n.tr("app.hint.choose_ai"),
+            actionTitle: L10n.tr("bar.hint.choose_ai"),
+            action: { [weak self] in self?.openAISetup() }
+        )
+        openAISetup()
+    }
+
+    private func cancelVoiceForBlockedAI() {
+        pttOpenedPanel = false
+        activeTranscribingHideIfEmpty = false
+        if isVoiceCaptureActive {
+            cancelVoice()
+        } else {
+            speech.cancelPendingDeliveries()
+            panel.setListening(false)
+            panel.setLiveTranscript(nil)
+            panel.clearVoiceTranscribing()
+        }
     }
 
     /// While a setup hint is shown, re-checks it (at most every few seconds) when the panel opens or a task
@@ -430,21 +499,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// The HTTP backend's configuration. A new conversation (the router starting or restarting the backend)
-    /// takes the selected model. Turns of a running task keep the provider and model the conversation
-    /// started with, even if another one was picked meanwhile: AgentController switches backends only
-    /// between tasks, and the history (screenshots included) belongs to the old model. Only the key is
-    /// read again, so a replaced key still applies.
-    private func httpSessionConfig() -> HTTPModelConfig? {
-        let current = apiModelConfig()
-        let currentPresetID = settings.apiPreset?.id
-        if !session.isLaunchingAPI, agent.phase.isBusy, let launched = launchedAPI,
-           currentPresetID != launched.presetID || current?.model != launched.config.model
-            || current?.baseURL != launched.config.baseURL {
-            // Codex signs in with ChatGPT: no key, so no Keychain read for it.
-            return AppSettings.pinnedConfig(launched.config, presetID: launched.presetID) { [apiKeys] in apiKeys.key(for: $0) }
-        }
-        launchedAPI = current.flatMap { config in currentPresetID.map { ($0, config) } }
-        return current
+    /// takes the selected model. Turns of a running task keep the provider, server and model the conversation
+    /// started with, even if others were picked meanwhile (`APIConnectionPin`): AgentController switches only
+    /// between tasks, and the history (screenshots included) belongs to the old connection. Throws when the
+    /// key doesn't belong to the address.
+    private func httpSessionConfig() throws -> HTTPModelConfig? {
+        try launchedAPI.config(settings: settings, keys: apiKeys, isLaunching: session.isLaunchingAPI,
+                               isBusy: agent.phase.isBusy)
     }
 
     /// A local server (Ollama, LM Studio) that isn't running gets a hint now rather than an error on the
@@ -507,7 +568,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             setRecording: { [weak self] in self?.studio.isRecording = $0 },
             setConversation: { [weak self] in self?.setConversation($0) },
             feedback: { [weak self] text, error in self?.panel.showLocalFeedback(text, error: error) },
-            actions: .live(screenStudio: control, notes: notes))
+            actions: .live(screenStudio: control, notes: notes),
+            modelSwitchBlocker: { [weak self] modelID in
+                guard let self else { return nil }
+                if let problem = self.settings.setupProblem(forModel: modelID, keys: self.apiKeys) {
+                    self.openAISetup()
+                    return problem
+                }
+                return nil
+            },
+            shouldHideBarOnRecordingStart: { [weak self] in
+                !(self?.studio.showCommandBarInCapture ?? false)
+            })
     }
 
     /// Sends an instruction to the agent. If Claude Code is still being located (just after launch)
@@ -521,7 +593,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if source == .voice { panel.voiceCommitted(text) }
-        guard settings.apiPreset == nil, claudeStartup.isLookingUp, !session.isRunning,
+        guard settings.usesClaudeCode, claudeStartup.isLookingUp, !session.isRunning,
               claudeStartup.knownPath(override: settings.claudePath) == nil
         else {
             agent.submit(text, source: source)
@@ -664,8 +736,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     self.manualVoiceStarting = false
                     self.panel.setListening(true)
-                    self.agent.prewarm()
-                    self.session.warmUp() // The session may already be running: still open the API connection.
+                    if self.settings.isAIActivated {
+                        self.agent.prewarm()
+                        self.session.warmUp() // The session may already be running: still open the API connection.
+                    }
                 } catch {
                     guard self.voiceGate.owns(token) else { return }
                     PerfTrace.shared.discardCapture()
@@ -808,8 +882,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.setLiveTranscript(nil)
         panel.setListening(true, pushToTalk: true)
         panel.show()
-        agent.prewarm()
-        session.warmUp()
+        if settings.isAIActivated {
+            agent.prewarm()
+            session.warmUp()
+        }
 
         pttSessionStartTask = Task { [weak self] in
             guard let self else { return }
@@ -1126,21 +1202,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // or model switch restarts the session so the next task uses the new backend.
         Publishers.MergeMany(
             settings.$model.map { _ in () }.eraseToAnyPublisher(),
+            settings.$aiActivationState.map { _ in () }.eraseToAnyPublisher(),
             settings.$effort.map { _ in () }.eraseToAnyPublisher(),
             settings.$customInstructions.map { _ in () }.eraseToAnyPublisher(),
             settings.$claudePath.map { _ in () }.eraseToAnyPublisher(),
             settings.$providerBaseURLs.map { _ in () }.eraseToAnyPublisher(),
             settings.$providerImageModes.map { _ in () }.eraseToAnyPublisher()
         )
-        .dropFirst(6)
+        .dropFirst(7)
         .debounce(for: .milliseconds(600), scheduler: RunLoop.main)
         .sink { [weak self] in
             guard let self else { return }
-            self.panel.setModel(self.settings.model)
+            self.panel.setModel(self.settings.barModelID)
             self.agent.settingsChanged()
+            if !self.settings.isAIActivated && !self.agent.phase.isBusy {
+                self.session.shutdown()
+            }
             Task { await self.refreshClaudeStatus() }
         }
         .store(in: &cancellables)
+
+        settings.$aiActivationState
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] state in
+                guard let self else { return }
+                self.panel.setModel(self.settings.barModelID)
+                if state != .activated && !self.agent.phase.isBusy {
+                    self.session.shutdown()
+                }
+                Task { await self.refreshClaudeStatus() }
+            }
+            .store(in: &cancellables)
 
         // A saved or removed API key changes the setup hint (each request reads the key itself).
         apiKeys.$revision
@@ -1454,12 +1548,38 @@ extension AppDelegate: PanelDelegate {
     }
 
     func panelRequestedSettings() {
+        if !settings.isAIActivated {
+            settingsWindow.selectSection(.ai)
+        }
         settingsWindow.show()
     }
 
+    func panelRequestedAISetup() {
+        openAISetup()
+    }
+
     func panelSelectedModel(_ modelID: String) {
-        settings.model = modelID
-        panel.setModel(modelID)
+        guard !agent.phase.isBusy else {
+            panel.showLocalFeedback(L10n.tr("local_cmd.busy_task"), error: true)
+            panel.setModel(settings.barModelID)
+            return
+        }
+        guard modelID != AppSettings.unselectedModelID else {
+            openAISetup()
+            return
+        }
+        if let problem = settings.setupProblem(forModel: modelID, keys: apiKeys) {
+            panel.setModel(settings.barModelID)
+            setSetupHint(
+                problem,
+                actionTitle: L10n.tr("bar.hint.choose_ai"),
+                action: { [weak self] in self?.openAISetup() }
+            )
+            openAISetup()
+            return
+        }
+        settings.activateAI(model: modelID)
+        panel.setModel(settings.barModelID)
     }
 }
 
@@ -1473,6 +1593,7 @@ final class AgentUIFanout: AgentUI {
     private let speaker: ReplySpeaker
     private let isVoiceCaptureActive: @MainActor () -> Bool
     var onTaskStarted: (() -> Void)?
+    var onNeedsAISetup: ((String) -> Void)?
 
     init(panel: CommandPanelController, speaker: ReplySpeaker, isVoiceCaptureActive: @escaping @MainActor () -> Bool) {
         self.panel = panel
@@ -1500,5 +1621,14 @@ final class AgentUIFanout: AgentUI {
         speaker.stop()
         onTaskStarted?()
         panel.agentTaskStarted(instruction)
+    }
+
+    func agentNeedsAISetup(for instruction: String) {
+        onNeedsAISetup?(instruction)
+    }
+
+    func agentInstructionNotSent(_ instruction: String) {
+        // Back into the field for the user to send again, unless something newer is there.
+        if panel.model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { panel.model.input = instruction }
     }
 }

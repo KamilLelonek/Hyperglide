@@ -11,7 +11,10 @@ final class UIProviderSetupState: ObservableObject {
 
     @Published private(set) var presetID = ""
     @Published var keyDraft = ""
-    @Published var saveFailed = false
+    /// The outcome of the last attempt to save, remove or re-address the key.
+    @Published var keyChange: APIKeyChange?
+    /// The address being typed wasn't stored: a running task uses the provider.
+    @Published var addressIsLocked = false
     @Published var baseURLDraft = ""
     @Published var customModel = ""
     @Published private(set) var fetchedModels: [String] = []
@@ -52,7 +55,8 @@ final class UIProviderSetupState: ObservableObject {
         refreshGeneration &+= 1
         presetID = preset.id
         keyDraft = ""
-        saveFailed = false
+        keyChange = nil
+        addressIsLocked = false
         baseURLDraft = settings.providerBaseURLs[preset.id] ?? ""
         customModel = ""
         fetchedModels = []
@@ -90,6 +94,25 @@ final class UIProviderSetupState: ObservableObject {
         testing = false
         testResult = nil
         testModel = nil
+    }
+
+    /// Another address or key: neither the model list nor the test says anything about it.
+    func connectionChanged() {
+        clearTestResult()
+        refreshTask?.cancel()
+        refreshTask = nil
+        refreshGeneration &+= 1
+        refreshing = false
+        fetchedModels = []
+        listError = nil
+    }
+
+    /// The list couldn't be asked for.
+    func showListError(_ message: String) {
+        refreshTask?.cancel()
+        refreshGeneration &+= 1
+        refreshing = false
+        listError = message
     }
 
     func clearTestResultIfModelChanged(_ model: String) {
@@ -155,13 +178,16 @@ struct UIProviderSetup: View {
     }
 
     var isCodex: Bool { preset.backend == .codex }
-    private var hasKey: Bool { isCodex ? false : keys.hasKey(for: preset.id) }
+    private var keyStatus: APIKeyStatus {
+        preset.usesSavedKey ? keys.status(for: preset.id, address: settings.keyAddress(for: preset)) : .absent
+    }
+    private var hasKey: Bool { keyStatus == .present || keyStatus == .environment }
     private var requiresKey: Bool { settings.requiresAPIKey(preset) }
     /// Local servers take no key, unless their base URL is off the local network (then the server needs
-    /// one, so there must be somewhere to enter it) or one is saved (so it can be removed). Codex uses
+    /// one, so there must be somewhere to enter it) or one is saved, for whatever address (so it can be removed). Codex uses
     /// `codex login` with ChatGPT and never takes an API key. Every other provider gets the field
     /// (optional for custom OpenAI-compatible ones on the local network).
-    var showsKeyField: Bool { !isCodex && (!preset.isLocal || requiresKey || hasKey) }
+    var showsKeyField: Bool { !isCodex && (!preset.isLocal || requiresKey || keyStatus != .absent) }
     var showsRefreshModels: Bool { !compact || preset.models.isEmpty }
 
     var body: some View {
@@ -199,15 +225,18 @@ struct UIProviderSetup: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12, design: .monospaced))
                     .focused($baseURLFocused)
-                    .onSubmit(commitBaseURL)
+                    .onSubmit { commitBaseURL() }
                     .onChange(of: baseURLFocused) { _, focused in if !focused { commitBaseURL() } }
                     // Buttons don't take focus on macOS: save every valid edit, so "Test connection",
                     // "Refresh models" and the agent use what the field shows (the settings observer debounces).
                     .onChange(of: state.baseURLDraft) { _, _ in commitBaseURL() }
-                    .onDisappear(perform: commitBaseURL)
+                    .onDisappear { commitBaseURL() }
             }
             if let problem = baseURLProblem {
                 Text(problem).font(.system(size: 11)).foregroundStyle(.red)
+            } else if state.addressIsLocked {
+                Text(l10n.tr("provider.key.in_use")).font(.system(size: 11)).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -219,27 +248,31 @@ struct UIProviderSetup: View {
     }
 
     /// Saves the draft when it is a valid address (or empty: the preset's own URL). Only for the preset the
-    /// state belongs to: after a provider switch the draft holds the next provider's URL.
-    private func commitBaseURL() {
-        guard state.presetID == preset.id, baseURLProblem == nil else { return }
+    /// state belongs to: after a provider switch the draft holds the next provider's URL. Returns whether the
+    /// stored address is the one in the field: if not, nothing is tested, listed or saved for it.
+    @discardableResult
+    private func commitBaseURL() -> Bool {
+        guard state.presetID == preset.id else { return true }
+        guard baseURLProblem == nil else { return false }
         let draft = state.baseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard draft != (settings.providerBaseURLs[preset.id] ?? "") else { return }
-        settings.setBaseURL(draft, for: preset)
-        state.clearTestResult()
+        guard draft != (settings.providerBaseURLs[preset.id] ?? "") else {
+            state.addressIsLocked = false
+            return true
+        }
+        let stored = settings.setBaseURL(draft, for: preset)
+        state.addressIsLocked = !stored
+        if stored {
+            state.keyChange = nil
+            state.connectionChanged()
+        }
+        return stored
     }
 
     // MARK: Key
 
     private var codexAuthRow: some View {
-        HStack(spacing: 10) {
-            UICommandSnippet(command: "codex login")
-            if let url = preset.keyHelpURL {
-                Link(l10n.tr("provider.ui.get_codex_cli"), destination: url)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Color.accentColor)
-            }
-            Spacer(minLength: 0)
-        }
+        CodexAccountStatusView(compact: compact, helpURL: preset.keyHelpURL,
+                               onUseOpenAIAPI: { settings.selectProvider(ModelPreset.openai.id) })
     }
 
     private var keyRow: some View {
@@ -256,69 +289,19 @@ struct UIProviderSetup: View {
                     Spacer(minLength: 0)
                 }
                 .font(.system(size: 11.5))
-            } else if keys.keyIsFromEnvironment(for: preset.id) {
-                Text(l10n.format("provider.ui.env_key", APIKeyStore.environmentVariable(for: preset.id)))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
             } else {
-                LabeledContent(l10n.tr("provider.ui.api_key")) {
-                    HStack(spacing: 8) {
-                        SecureField(l10n.tr("provider.ui.api_key"), text: $state.keyDraft, prompt: Text(keyPlaceholder))
-                            .labelsHidden()
-                            .multilineTextAlignment(.leading)
-                            .textFieldStyle(.roundedBorder)
-                            .onSubmit(saveKey)
-                        Button(l10n.tr("provider.ui.save"), action: saveKey)
-                            .disabled(state.keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
-                HStack(spacing: 12) {
-                    if hasKey {
-                        Label(l10n.tr("provider.ui.saved_keychain"), systemImage: "key.fill")
-                            .foregroundStyle(.secondary)
-                        Button(l10n.tr("provider.ui.remove_key")) {
-                            state.saveFailed = !keys.setKey("", for: preset.id)
-                            state.clearTestResult()
-                        }
-                        .buttonStyle(.link)
-                    } else if !requiresKey {
-                        Text(l10n.tr("provider.ui.key_optional")).foregroundStyle(.secondary)
-                    }
-                    if let url = preset.keyHelpURL {
-                        Link(l10n.tr("provider.ui.get_key"), destination: url)
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .font(.system(size: 11.5))
-                if state.saveFailed {
-                    Text(l10n.tr("provider.ui.keychain_save_failed"))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.red)
-                } else if keys.keychainReadFailed(for: preset.id) {
-                    Text(l10n.tr("provider.ui.keychain_read_failed"))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                APIKeyFieldView(preset: preset, address: settings.keyAddress(for: preset), requiresKey: requiresKey,
+                                compact: compact, keys: keys, state: state, commitAddress: { commitBaseURL() },
+                                currentAddress: { settings.keyAddress(for: preset) },
+                                onChanged: { state.connectionChanged() })
             }
         }
     }
 
-    private var keyPlaceholder: String {
-        if hasKey { return l10n.tr("provider.ui.key_replace_placeholder") }
-        return l10n.tr(requiresKey ? "provider.ui.key_paste_placeholder" : "provider.ui.key_optional_placeholder")
-    }
-
-    private func saveKey() {
-        let value = state.keyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return }
-        commitBaseURL()
-        state.saveFailed = !keys.setKey(value, for: preset.id)
-        guard !state.saveFailed else { return }
-        state.keyDraft = ""
-        // Check the new key right away, when there is a model to try it with.
-        if !currentModel.isEmpty, !settings.needsBaseURL(preset) { runTest() }
+    /// Why the saved key can't be used for the provider's address, when there is one that can't.
+    private var keyProblem: String? {
+        guard preset.usesSavedKey, !settings.needsBaseURL(preset) else { return nil }
+        return APIKeyAccessError(keyStatus, provider: settings.keyProviderName(preset))?.errorDescription
     }
 
     // MARK: Model
@@ -408,12 +391,17 @@ struct UIProviderSetup: View {
     /// Listing works without a key only where the provider's list is public (an explicit models URL) or
     /// doesn't take an API key (local servers, OpenCode, Codex).
     var canList: Bool {
-        !settings.needsBaseURL(preset) && (hasKey || !requiresKey || preset.modelsURL != nil)
+        !settings.needsBaseURL(preset) && keyProblem == nil && (hasKey || !requiresKey || preset.modelsURL != nil)
     }
 
     func refreshModels() {
-        commitBaseURL()
-        let apiKey = isCodex ? "" : keys.key(for: preset.id)
+        guard commitBaseURL() else { return }
+        let apiKey: String
+        do {
+            apiKey = try settings.requestKey(for: preset, keys: keys)
+        } catch {
+            return state.showListError((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        }
         guard let config = settings.apiModelConfig(for: ModelChoice.apiID(preset: preset, model: currentModel),
                                              apiKey: apiKey) else { return }
         state.refreshModels(config, modelsURL: preset.modelsURL) { names in
@@ -469,12 +457,12 @@ struct UIProviderSetup: View {
 
     /// Why the test can't run yet (nothing to test with).
     var testBlocker: String? {
-        settings.providerSetupProblem(preset, model: currentModel, hasKey: hasKey, includeSettingsLocation: false)
+        keyProblem ?? settings.providerSetupProblem(preset, model: currentModel, hasKey: hasKey, includeSettingsLocation: false)
     }
 
     func runTest() {
-        commitBaseURL()
-        let apiKey = isCodex ? "" : keys.key(for: preset.id)
+        // A key that can't be read or belongs to another address stops here; `testBlocker` says why.
+        guard commitBaseURL(), let apiKey = try? settings.requestKey(for: preset, keys: keys) else { return }
         guard let config = settings.apiModelConfig(for: ModelChoice.apiID(preset: preset, model: currentModel),
                                                    apiKey: apiKey) else { return }
         state.test(config)

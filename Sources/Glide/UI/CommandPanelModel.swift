@@ -304,6 +304,10 @@ final class CommandPanelModel: ObservableObject {
     @Published var panelIsKey = false { didSet { refreshSurface() } }
     @Published var metrics: TurnMetrics?
     @Published var setupHint: String?
+    @Published var setupHintActionTitle: String?
+    /// Localization key of what the action does, for VoiceOver; translated where it is shown.
+    @Published var setupHintActionHintKey: String?
+    var onSetupHintAction: (() -> Void)?
     @Published var modelID: String
 
     /// The pointer has rested on the bar (minimize X shows in the glyph column).
@@ -349,6 +353,7 @@ final class CommandPanelModel: ObservableObject {
     var onNewConversation: () -> Void = {}
     var onOpenNotes: () -> Void = {}
     var onSettings: () -> Void = {}
+    var onOpenAISetup: () -> Void = {}
     var onSelectModel: (String) -> Void = { _ in }
     var onSelectEffort: (String) -> Void = { _ in }
     var onConfirm: (Bool) -> Void = { _ in }
@@ -551,12 +556,16 @@ final class CommandPanelModel: ObservableObject {
 
     /// Whether anything shows below the rows.
     var sheetIsVisible: Bool {
-        if usesHybridCard { return latestReply != nil }
+        if usesHybridCard {
+            return latestReply != nil
+                || (setupHint != nil && !phase.isBusy && !isListening && confirmation == nil && clipStatus == nil)
+        }
         switch surface {
         case .resting, .clip: return false
         case .listening, .transcribing: return voiceReply != nil
         case .typing: return setupHint != nil
-        case .working, .finished: return latestReply != nil
+        case .working: return latestReply != nil
+        case .finished: return latestReply != nil || setupHint != nil
         case .steering: return showsHistory || latestReply != nil
         case .confirming, .conversation: return true
         case .error: return newestError != nil
@@ -637,6 +646,7 @@ enum CommandBarComposer {
 
     /// An SF Symbol for the model's family (generic shapes, no logos).
     static func symbol(for id: String) -> String {
+        if id == AppSettings.unselectedModelID { return "cpu" }
         guard let preset = ModelChoice.apiPreset(for: id) else { return "sparkle" }
         switch preset.backend {
         case .codex: return "chevron.left.forwardslash.chevron.right"

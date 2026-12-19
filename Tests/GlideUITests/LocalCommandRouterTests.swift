@@ -21,7 +21,7 @@ final class LocalCommandRouterTests: XCTestCase {
         suite = "app.glide.tests.localcommand.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)!
         settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
-        settings.model = "sonnet"
+        settings.activateAI(model: "sonnet")
         events = []
         feedbacks = []
         prompts = []
@@ -39,7 +39,10 @@ final class LocalCommandRouterTests: XCTestCase {
         settings = nil
     }
 
-    private func makeRouter(openT3: (@MainActor (String?) async throws -> String)? = nil) -> LocalCommandRouter {
+    private func makeRouter(
+        openT3: (@MainActor (String?) async throws -> String)? = nil,
+        shouldHideBarOnRecordingStart: (@MainActor () -> Bool)? = nil
+    ) -> LocalCommandRouter {
         let actions = LocalCommandActions(
             openT3: openT3 ?? { [unowned self] draft in
                 self.t3Drafts.append(draft)
@@ -73,7 +76,8 @@ final class LocalCommandRouterTests: XCTestCase {
             setConversation: { [unowned self] on in self.events.append("conversation(\(on))") },
             feedback: { [unowned self] text, isError in self.feedbacks.append((text, isError)) },
             actions: actions,
-            perf: perf
+            perf: perf,
+            shouldHideBarOnRecordingStart: shouldHideBarOnRecordingStart
         )
     }
 
@@ -328,7 +332,7 @@ final class LocalCommandRouterTests: XCTestCase {
     }
 
     func testEffortForModelWithoutLevels() {
-        settings.model = "minimax/MiniMax-M3"
+        settings.activateAI(model: "minimax/MiniMax-M3")
         XCTAssertTrue(settings.effortOptions.isEmpty)
         XCTAssertTrue(router.handle("ustaw effort na wysoki", agentBusy: false))
         XCTAssertEqual(lastFeedback?.isError, true)
@@ -387,6 +391,32 @@ final class LocalCommandRouterTests: XCTestCase {
         XCTAssertEqual(events, ["confirm", "hideBar", "recording(true)", "ss:start"])
         XCTAssertEqual(lastFeedback?.text, "Nagrywanie Screen Studio rozpoczęte (ekran pod kursorem).")
         XCTAssertFalse(router.isBusy)
+    }
+
+    func testStartKeepsBarVisibleWhenCaptureConsentEnabledAndManualHideStillRuns() async {
+        let mode = GlideStudioMode(defaults: defaults)
+        router = makeRouter(shouldHideBarOnRecordingStart: { !mode.showCommandBarInCapture })
+        ssResults[.start] = .success("Nagrywanie Screen Studio rozpoczęte (ekran pod kursorem).")
+
+        mode.showCommandBarInCapture = true
+        XCTAssertTrue(router.handle("Rozpocznij nagrywanie", agentBusy: false))
+        await waitForPrompt()
+        answer(true)
+        await finish()
+        XCTAssertEqual(events, ["confirm", "recording(true)", "ss:start"])
+        XCTAssertFalse(events.contains("hideBar"))
+
+        XCTAssertTrue(router.handle("Ukryj pasek", agentBusy: false))
+        XCTAssertEqual(events.last, "hideBar")
+        XCTAssertEqual(lastFeedback?.text, "Pasek schowany.")
+
+        events.removeAll()
+        mode.showCommandBarInCapture = false
+        XCTAssertTrue(router.handle("Rozpocznij nagrywanie", agentBusy: false))
+        await waitForPrompt()
+        answer(true)
+        await finish()
+        XCTAssertEqual(events, ["confirm", "hideBar", "recording(true)", "ss:start"])
     }
 
     func testStartDeclinedDoesNothing() async {

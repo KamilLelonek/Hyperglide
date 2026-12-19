@@ -23,10 +23,16 @@ public final class HTTPModelSession: ClaudeSessioning {
     public var terminationHandler: ((String?) -> Void)?
     public private(set) var isRunning = false
 
-    private let configProvider: @MainActor () -> HTTPModelConfig?
+    private let configProvider: @MainActor () throws -> HTTPModelConfig?
     private let lease: URLSessionLease
 
     private var history: [HTTPChatMessage] = []
+    /// The server and key `history` was collected with. A turn for another one starts without it.
+    private var historyConnection: Connection?
+    /// The Codex account `history` was collected with (Codex only).
+    private var historyAccount: CodexConversationAccount?
+    /// Tests replace it (requests themselves always report to the shared one).
+    var codexAccounts: CodexAccountTracker = .shared
     private var queue: [QueuedTurn] = []
     private var active: ActiveTurn?
     private var nextTurnID: UInt64 = 0
@@ -51,6 +57,19 @@ public final class HTTPModelSession: ClaudeSessioning {
     var historyTrimTarget = 50
     var retryPolicy: HTTPRetryPolicy = .standard
     var retrySleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+
+    /// Kept in memory only; never printed or logged.
+    private struct Connection: Equatable {
+        let backend: ModelBackend
+        let baseURL: URL
+        let apiKey: String
+
+        init(_ config: HTTPModelConfig) {
+            backend = config.backend
+            baseURL = config.baseURL
+            apiKey = config.trimmedAPIKey
+        }
+    }
 
     private struct QueuedTurn {
         let id: UInt64
@@ -90,11 +109,12 @@ public final class HTTPModelSession: ClaudeSessioning {
 
     /// - Parameters:
     ///   - configProvider: Read at `start()`, `restart`, `warmUp()` and the start of every turn; keep it cheap
-    ///     (cache the Keychain value). nil means no provider is configured.
+    ///     (cache the Keychain value). nil means no provider is configured; an error it throws (a key that can't
+    ///     be used for this server) fails the start or the turn before anything is sent.
     ///   - urlSession: Tests inject a stubbed session. By default one ephemeral session is created and kept
     ///     for the lifetime of this object.
     ///   - effortStore: Where the `reasoning_effort` a model settled on is remembered across launches.
-    public init(configProvider: @escaping @MainActor () -> HTTPModelConfig?, urlSession: URLSession? = nil,
+    public init(configProvider: @escaping @MainActor () throws -> HTTPModelConfig?, urlSession: URLSession? = nil,
                 effortStore: ReasoningEffortStore = .standard) {
         self.configProvider = configProvider
         self.effortStore = effortStore
@@ -125,16 +145,26 @@ public final class HTTPModelSession: ClaudeSessioning {
 
     // MARK: ClaudeSessioning
 
+    /// Called at the start of every task, also while running.
     public func start() throws {
-        guard !isRunning else { return }
+        guard !isRunning else {
+            // A task the user starts now is meant for the account known now, unless it continues a conversation.
+            // One whose account can't be identified is never continued.
+            if active == nil, queue.isEmpty, history.isEmpty || historyAccount?.isUnidentified == true {
+                forgetConversation()
+                adoptKnownAccount()
+            }
+            return
+        }
         let config = try validConfig()
         isRunning = true
+        adoptKnownAccount()
         deliverLater([.initialized(sessionID: UUID().uuidString, model: config.model)])
         warmUp()
     }
 
     public func send(text: String, imageJPEG: Data?, priority: MessagePriority?) throws {
-        try start()
+        if !isRunning { try start() }
         nextTurnID += 1
         var blocks: [HTTPChatMessage.Block] = []
         if let imageJPEG { blocks.append(.jpeg(imageJPEG)) }
@@ -152,6 +182,7 @@ public final class HTTPModelSession: ClaudeSessioning {
         active = nil
         cancelTasks(of: turn)
         if !turn.text.isEmpty { history.append(.assistant(turn.text)) }
+        dropHistoryOfUnknownAccount()
         var events: [ClaudeEvent] = []
         if turn.messageStarted { events.append(.messageStop) }
         events.append(.result(TurnResult(isError: false, subtype: "interrupted",
@@ -175,6 +206,7 @@ public final class HTTPModelSession: ClaudeSessioning {
             throw error
         }
         isRunning = true
+        adoptKnownAccount()
         deliverLater([.initialized(sessionID: UUID().uuidString, model: current.model)])
         warmUp()
     }
@@ -191,7 +223,7 @@ public final class HTTPModelSession: ClaudeSessioning {
     /// errors ignored, at most once per 20 s for the same server and model. Call it when the user is likely
     /// to start a task soon (panel opened, hotkey pressed, voice started).
     public func warmUp() {
-        guard let config = configProvider(), config.validationError() == nil,
+        guard let config = try? configProvider(), config.validationError() == nil,
               let request = HTTPModelWire.warmUpRequest(for: config) else { return }
         let key = "\(config.backend.rawValue)|\(config.baseURL.absoluteString)|\(config.model)"
         let now = ContinuousClock.now
@@ -283,7 +315,10 @@ public final class HTTPModelSession: ClaudeSessioning {
         if let problem = config.endpointValidationError(), modelsURL == nil || problem != .missingAPIKey(provider: config.providerName) {
             throw ModelListingError(message: problem.errorDescription ?? L10n.tr("http.error.check_settings"))
         }
-        let request = HTTPModelWire.modelsRequest(for: config, modelsURL: modelsURL)
+        // The key belongs to the base URL's server: a list published elsewhere is asked without it.
+        var listing = config
+        if let modelsURL, !HTTPRedirectGuard.allowsRedirect(from: config.baseURL, to: modelsURL) { listing.apiKey = "" }
+        let request = HTTPModelWire.modelsRequest(for: listing, modelsURL: modelsURL)
         let session = urlSession ?? makeURLSession()
         defer { if urlSession == nil { session.finishTasksAndInvalidate() } }
         let data: Data
@@ -319,7 +354,7 @@ public final class HTTPModelSession: ClaudeSessioning {
     /// once the history outgrows its budget (`HTTPModelHistory.budgeted`; the newest full list is spared from
     /// compaction), so this turns false when the history passes 60% of the budget, well before that.
     public var keepsEarlierScreens: Bool {
-        guard let config = configProvider() else { return true }
+        guard let config = try? configProvider() else { return true }
         return HTTPModelHistory.estimatedTokens(history) < config.effectiveHistoryTokenBudget * 6 / 10
     }
     var queuedTurnCount: Int { queue.count }
@@ -328,7 +363,7 @@ public final class HTTPModelSession: ClaudeSessioning {
     // MARK: Turns
 
     private func validConfig() throws -> HTTPModelConfig {
-        guard let config = configProvider() else { throw HTTPModelSessionError.notConfigured }
+        guard let config = try configProvider() else { throw HTTPModelSessionError.notConfigured }
         if let problem = config.validationError() { throw problem }
         return config
     }
@@ -371,6 +406,27 @@ public final class HTTPModelSession: ClaudeSessioning {
     }
 
     private func begin(_ next: QueuedTurn, config original: HTTPModelConfig) {
+        // `AgentController` starts a new conversation when the connection changes; whatever it misses stops here.
+        let connection = Connection(original)
+        if historyConnection != connection { forgetConversation() }
+        historyConnection = connection
+
+        var account: CodexConversationAccount?
+        var expectedAccount: UInt64?
+        if original.backend == .codex {
+            let known = codexAccounts.snapshot
+            let owner = historyAccount ?? CodexConversationAccount(launchedWith: known)
+            historyAccount = owner
+            switch owner.continuation(known) {
+            case let .expect(revision):
+                expectedAccount = revision
+            case .changed:
+                accountChanged(durationMs: 0, usage: HTTPUsage())
+                return
+            }
+            account = owner
+        }
+
         var config = original
         config.reasoningEffort = effectiveReasoningEffort(for: original)
         let disabled = disabledFeatures(for: config)
@@ -380,6 +436,9 @@ public final class HTTPModelSession: ClaudeSessioning {
         history = HTTPModelHistory.trimmed(history, maxTurns: historyTurnLimit, targetTurns: historyTrimTarget)
         history = HTTPModelHistory.budgeted(history, budgetTokens: config.effectiveHistoryTokenBudget)
 
+        let codexAccount = account
+        let expectedRevision = expectedAccount
+        let accounts = codexAccounts
         let turn = ActiveTurn(id: next.id, config: config, disabledFeatures: disabled)
         active = turn
         let plan = HTTPModelRequestPlan(config: config, messages: history, disabledFeatures: disabled)
@@ -389,6 +448,16 @@ public final class HTTPModelSession: ClaudeSessioning {
         let sleep = retrySleep
         let producer = Task.detached(priority: .userInitiated) {
             do {
+                if let codexAccount {
+                    // The account is read again in the process that runs the turn, before it gets anything.
+                    // Another one than expected ends the turn: only the user can send it there.
+                    try await CodexTransport.run(plan, expectedAccountRevision: expectedRevision) { event in
+                        codexAccount.noteAnswer(accounts.snapshot)
+                        continuation.yield(event)
+                    }
+                    continuation.finish()
+                    return
+                }
                 try await lease.withSession { session in
                     try await HTTPModelTransport.run(plan, session: session, retry: retry, sleep: sleep) {
                         continuation.yield($0)
@@ -496,19 +565,54 @@ public final class HTTPModelSession: ClaudeSessioning {
         active = nil
         cancelTasks(of: turn)
         let message = HTTPModelErrors.message(for: error, config: turn.effectiveConfig)
+        if error as? CodexFailure == .accountChanged {
+            modelLog.info("Codex account changed: nothing was sent")
+            accountChanged(durationMs: turn.durationMs, usage: turn.usage)
+            return
+        }
         modelLog.error("Turn failed (\(turn.config.providerName, privacy: .public), \(turn.config.model, privacy: .public)): \(Self.logDescription(error), privacy: .public)")
         // Keep roles alternating: partial output stays as the assistant's reply; with none, the next user
         // message merges into this one.
         if !turn.text.isEmpty { history.append(.assistant(turn.text)) }
+        dropHistoryOfUnknownAccount()
         outbox.append(contentsOf: failureEvents(message: message, durationMs: turn.durationMs, usage: turn.usage))
         startNextTurnIfIdle()
     }
 
-    private func failureEvents(message: String, durationMs: Int, usage: HTTPUsage) -> [ClaudeEvent] {
+    /// The conversation may belong to another account: drops it and fails the turn, and every queued one, unsent.
+    private func accountChanged(durationMs: Int, usage: HTTPUsage) {
+        let message = CodexFailure.accountChanged.errorDescription ?? L10n.tr("http.error.check_settings")
+        let unsent = 1 + queue.count
+        queue.removeAll()
+        forgetConversation()
+        historyAccount = .refusing() // Until the next `start()`: the user's next task.
+        for _ in 0..<unsent {
+            deliverLater(failureEvents(message: message, durationMs: durationMs, usage: usage,
+                                       reason: TurnResult.connectionChangedReason))
+        }
+    }
+
+    private func forgetConversation() {
+        history.removeAll()
+        historyConnection = nil
+    }
+
+    private func adoptKnownAccount() { historyAccount = CodexConversationAccount(launchedWith: codexAccounts.snapshot) }
+
+    /// A Codex turn ended before any answer while no account was known: nothing says whom its text was for, or
+    /// whether the first account read from now on is the same one.
+    private func dropHistoryOfUnknownAccount() {
+        guard historyConnection?.backend == .codex, historyAccount?.isUndetermined == true else { return }
+        history.removeAll()
+        historyAccount = CodexConversationAccount()
+    }
+
+    private func failureEvents(message: String, durationMs: Int, usage: HTTPUsage,
+                               reason: String = TurnResult.modelAPIErrorReason) -> [ClaudeEvent] {
         [.assistant(text: message, synthetic: true),
          .result(TurnResult(isError: true, subtype: "error", text: message, durationMs: durationMs,
                             inputTokens: usage.input, outputTokens: usage.output, cacheReadTokens: usage.cacheRead,
-                            terminalReason: TurnResult.modelAPIErrorReason))]
+                            terminalReason: reason))]
     }
 
     private func cancelTasks(of turn: ActiveTurn) {
@@ -525,7 +629,7 @@ public final class HTTPModelSession: ClaudeSessioning {
         active = nil
         queue.removeAll()
         outbox.removeAll()
-        history.removeAll()
+        forgetConversation()
     }
 
     // MARK: Event delivery

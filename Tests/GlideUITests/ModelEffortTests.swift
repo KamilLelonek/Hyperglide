@@ -128,7 +128,7 @@ final class ModelEffortTests: XCTestCase {
         settings.selectedEffort = "high"
         let launched = try XCTUnwrap(settings.selectedAPIConfig(keys: keys))
         settings.model = "sonnet"
-        let pinned = AppSettings.pinnedConfig(launched, presetID: "codex") { _ in XCTFail("no key read for Codex"); return "" }
+        let pinned = AppSettings.pinnedConfig(launched, presetID: "codex") { _, _ in XCTFail("no key read for Codex"); return "" }
         XCTAssertEqual(pinned.backend, .codex)
         XCTAssertEqual(pinned.model, "gpt-6.3-astra")
         XCTAssertEqual(pinned.reasoningEffort, "high")

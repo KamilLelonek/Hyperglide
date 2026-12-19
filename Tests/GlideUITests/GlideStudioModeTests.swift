@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 import GlideCore
 @testable import Glide
@@ -31,6 +32,7 @@ final class GlideStudioModeTests: XCTestCase {
 
         XCTAssertFalse(mode.isManual)
         XCTAssertFalse(mode.isRecording)
+        XCTAssertFalse(mode.showCommandBarInCapture)
         XCTAssertTrue(mode.soundsEnabled)
         XCTAssertFalse(mode.isActive)
         XCTAssertTrue(mode.shouldPlayCues)
@@ -67,11 +69,13 @@ final class GlideStudioModeTests: XCTestCase {
         let first = GlideStudioMode(defaults: defaults)
         first.isManual = true
         first.isRecording = true
+        first.showCommandBarInCapture = true
         first.soundsEnabled = false
 
         let restarted = GlideStudioMode(defaults: defaults)
         XCTAssertFalse(restarted.isManual, "isManual is session-only and must reset on restart")
         XCTAssertFalse(restarted.isRecording, "isRecording is session-only and must reset on restart")
+        XCTAssertFalse(restarted.showCommandBarInCapture, "showCommandBarInCapture is session-only and must reset on restart")
         XCTAssertFalse(restarted.isActive)
         XCTAssertFalse(restarted.soundsEnabled, "soundsEnabled must persist across restarts")
         XCTAssertFalse(restarted.shouldPlayCues)
@@ -144,8 +148,10 @@ final class GlideStudioModeTests: XCTestCase {
         let clearItem = try XCTUnwrap(menu.items.first { $0.title == "Clear Annotations" })
 
         XCTAssertEqual(presentationItem.state, .off)
-        XCTAssertFalse((presentationItem.toolTip ?? "").isEmpty)
-        XCTAssertTrue((presentationItem.toolTip ?? "").localizedCaseInsensitiveContains("Screen Studio"))
+        let presentationToolTip = presentationItem.toolTip ?? ""
+        XCTAssertFalse(presentationToolTip.isEmpty)
+        XCTAssertFalse(presentationToolTip.localizedCaseInsensitiveContains("Screen Studio"))
+        XCTAssertTrue(presentationToolTip.localizedCaseInsensitiveContains("annotations"))
         XCTAssertEqual(soundsItem.state, .on)
 
         // Click Presentation Mode -> toggles isManual and updates item state & status tooltip.
@@ -337,6 +343,124 @@ final class GlideStudioModeTests: XCTestCase {
         XCTAssertEqual(normalPill.shadowOpacity, 0)
         XCTAssertGreaterThan(studioPill.shadowOpacity, 0)
         XCTAssertEqual(studioPill.contentsScale, 2)
+    }
+
+    // MARK: - Stage 5: Command bar capture consent & neutral presentation labels
+
+    func testCommandBarCaptureConsentAppliesFromCreationAndLiveAcrossBarAppearancesAndPresentationMode() {
+        for initialHybrid in [false, true] {
+            let mode = GlideStudioMode(defaults: defaults)
+            let settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
+            settings.hybridBar = initialHybrid
+
+            let panel = CommandPanelController(settings: settings, offscreen: true, studioMode: mode)
+            XCTAssertEqual(panel.panelSharingTypeForTesting, .none)
+            XCTAssertFalse(panel.isVisible)
+
+            // Presentation mode transitions alone never expose the bar while consent is off.
+            mode.isManual = true
+            panel.setPresentationMode(true)
+            XCTAssertEqual(panel.panelSharingTypeForTesting, .none)
+            mode.isRecording = true
+            mode.isManual = false
+            XCTAssertEqual(panel.panelSharingTypeForTesting, .none)
+            mode.isRecording = false
+            panel.setPresentationMode(false)
+            XCTAssertEqual(panel.panelSharingTypeForTesting, .none)
+
+            // Enabling capture consent updates sharingType live without auto-opening the bar.
+            mode.showCommandBarInCapture = true
+            XCTAssertEqual(panel.panelSharingTypeForTesting, .readOnly)
+            XCTAssertFalse(panel.isVisible)
+
+            // Switching between classic and hybrid bar keeps the current sharingType.
+            settings.hybridBar = !initialHybrid
+            XCTAssertEqual(panel.panelSharingTypeForTesting, .readOnly)
+            settings.hybridBar = initialHybrid
+            XCTAssertEqual(panel.panelSharingTypeForTesting, .readOnly)
+
+            // Manual and automatic presentation mode changes keep the bar capturable when consent is on.
+            mode.isManual = true
+            panel.setPresentationMode(true)
+            XCTAssertEqual(panel.panelSharingTypeForTesting, .readOnly)
+            mode.isRecording = true
+            mode.isManual = false
+            XCTAssertEqual(panel.panelSharingTypeForTesting, .readOnly)
+            mode.isRecording = false
+            panel.setPresentationMode(false)
+            XCTAssertEqual(panel.panelSharingTypeForTesting, .readOnly)
+
+            // Showing offscreen and manually hiding preserves consent and hides normally.
+            panel.show()
+            XCTAssertTrue(panel.isVisible)
+            XCTAssertEqual(panel.panelSharingTypeForTesting, .readOnly)
+            panel.hide()
+            XCTAssertFalse(panel.isVisible)
+            XCTAssertTrue(mode.showCommandBarInCapture)
+            XCTAssertEqual(panel.panelSharingTypeForTesting, .readOnly)
+
+            // Turning consent off switches back to .none immediately.
+            mode.showCommandBarInCapture = false
+            XCTAssertEqual(panel.panelSharingTypeForTesting, .none)
+        }
+    }
+
+    func testCommandBarCaptureConsentDoesNotPersistToUserDefaultsOrAlterCues() {
+        let mode = GlideStudioMode(defaults: defaults)
+        XCTAssertNil(defaults.persistentDomain(forName: suiteName))
+
+        mode.showCommandBarInCapture = true
+        XCTAssertNil(defaults.persistentDomain(forName: suiteName), "capture consent must not persist in UserDefaults")
+        XCTAssertFalse(mode.isActive)
+        XCTAssertTrue(mode.shouldPlayCues)
+
+        let restarted = GlideStudioMode(defaults: defaults)
+        XCTAssertFalse(restarted.showCommandBarInCapture)
+    }
+
+    func testBehaviorRecordingSectionAndNeutralPresentationLabelsInPolishAndEnglish() {
+        addTeardownBlock { L10n.setSelection(.system) }
+        XCTAssertEqual(SettingsBehaviorSectionView.recordingFooterKey(allowCapture: false),
+                       "settings.behavior.recording_show_bar_footer_off")
+        XCTAssertEqual(SettingsBehaviorSectionView.recordingFooterKey(allowCapture: true),
+                       "settings.behavior.recording_show_bar_footer_on")
+
+        for (lang, expectedPresentation, expectedHeader, expectedToggle) in [
+            (InterfaceLanguage.polish, "Tryb prezentacji", "Nagrywanie i transmisje",
+             "Pokaż pasek Hyperglide w nagraniach i transmisjach"),
+            (InterfaceLanguage.english, "Presentation Mode", "Recording & streaming",
+             "Show Hyperglide bar in recordings & streams"),
+        ] {
+            let settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
+            settings.interfaceLanguage = lang
+            let mode = GlideStudioMode(defaults: defaults)
+            let loginItem = LoginItemController(service: InertLoginItemService())
+
+            XCTAssertEqual(L10n.tr("settings.behavior.presentation_toggle"), expectedPresentation)
+            XCTAssertFalse(L10n.tr("settings.behavior.drawings_footer").localizedCaseInsensitiveContains("Screen Studio"))
+            XCTAssertFalse(L10n.tr("menu.presentation_mode.tooltip").localizedCaseInsensitiveContains("Screen Studio"))
+            XCTAssertEqual(L10n.tr("settings.behavior.recording_header"), expectedHeader)
+            XCTAssertEqual(L10n.tr("settings.behavior.recording_show_bar_toggle"), expectedToggle)
+
+            let offFooter = L10n.tr(SettingsBehaviorSectionView.recordingFooterKey(allowCapture: false))
+            let onFooter = L10n.tr(SettingsBehaviorSectionView.recordingFooterKey(allowCapture: true))
+            XCTAssertTrue(offFooter.localizedCaseInsensitiveContains("macOS"))
+            XCTAssertNotEqual(offFooter, onFooter)
+
+            for allowed in [false, true] {
+                mode.showCommandBarInCapture = allowed
+                let host = NSHostingView(
+                    rootView: SettingsBehaviorSectionView(settings: settings, loginItem: loginItem, studio: mode)
+                        .environment(\.colorScheme, .dark)
+                )
+                host.frame = NSRect(x: 0, y: 0, width: 640, height: 600)
+                host.layoutSubtreeIfNeeded()
+                XCTAssertGreaterThan(host.fittingSize.width, 0)
+                XCTAssertGreaterThan(host.fittingSize.height, 0)
+            }
+            // Releasing Settings view does not reset session consent.
+            XCTAssertTrue(mode.showCommandBarInCapture)
+        }
     }
 
     private func trigger(_ item: NSMenuItem, in menu: NSMenu) {

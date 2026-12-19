@@ -14,6 +14,8 @@ final class CommandPanelController: PanelPresenting {
     let model: CommandPanelModel
     /// Where the bar reads and writes the reasoning level (the model goes through the delegate).
     private let settings: AppSettings
+    private let studioMode: GlideStudioMode
+    private let keys: APIKeyStore
     private let meter = CommandPanelVoiceMeter()
     private let pointer = CommandBarPointer()
     private let panel: CommandPanelWindow
@@ -52,6 +54,9 @@ final class CommandPanelController: PanelPresenting {
     private var collapseTask: Task<Void, Never>?
     private var settleTask: Task<Void, Never>?
     private var newThreadNoticeTask: Task<Void, Never>?
+    /// Set when a submitted prompt is blocked and preserved while opening AI setup, so `handleReturn`
+    /// does not immediately yield focus back to the previous app.
+    private var skipNextReturnResign = false
 
     /// A Return this soon after the confirm card appears was already on its way: it doesn't approve.
     private static let confirmReturnDelay: TimeInterval = 0.4
@@ -61,10 +66,28 @@ final class CommandPanelController: PanelPresenting {
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     init(settings: AppSettings, offscreen: Bool = CommandLine.arguments.contains("--panel-snapshot"),
-         voiceModel: VoiceModelStore? = nil) {
+         voiceModel: VoiceModelStore? = nil, keys: APIKeyStore? = nil,
+         studioMode: GlideStudioMode? = nil) {
         isSnapshotMode = offscreen
         self.settings = settings
-        model = CommandPanelModel(modelID: settings.model)
+        let resolvedStudio = studioMode ?? .shared
+        self.studioMode = resolvedStudio
+        let resolvedKeys: APIKeyStore
+        if let keys {
+            resolvedKeys = keys
+        } else if offscreen {
+            let isolated = APIKeyStore(
+                allowsEnvironment: false,
+                environment: { [:] },
+                address: { [weak settings] in settings?.keyAddress(for: $0) }
+            )
+            isolated.usesKeychain = false
+            resolvedKeys = isolated
+        } else {
+            resolvedKeys = .shared
+        }
+        self.keys = resolvedKeys
+        model = CommandPanelModel(modelID: settings.barModelID)
         let saved = offscreen ? nil
             : UserDefaults.standard.string(forKey: CommandBarAnchor.defaultsKey).flatMap(CommandBarAnchor.init(rawValue:))
         model.anchor = saved ?? .center
@@ -82,8 +105,12 @@ final class CommandPanelController: PanelPresenting {
         wireModel()
 
         settings.$model
-            .removeDuplicates()
-            .sink { [weak self] id in self?.model.modelID = id }
+            .combineLatest(settings.$aiActivationState)
+            .sink { [weak self] id, activationState in
+                guard let self else { return }
+                let effective = activationState == .activated ? id : AppSettings.unselectedModelID
+                self.setModel(effective)
+            }
             .store(in: &subscriptions)
 
         settings.$hotKey
@@ -115,21 +142,30 @@ final class CommandPanelController: PanelPresenting {
             self.model.historyExpanded = false
             self.model.showsEffortDial = false
             self.model.hybridBar = enabled
+            self.applyCaptureVisibility(allowed: self.studioMode.showCommandBarInCapture)
             self.scheduleLayout()
         }.store(in: &subscriptions)
 
+        resolvedStudio.$showCommandBarInCapture
+            .removeDuplicates()
+            .sink { [weak self] allowed in
+                self?.applyCaptureVisibility(allowed: allowed)
+            }
+            .store(in: &subscriptions)
+
         // The model menu lists the providers that are usable: rebuild it when the model, a key or a
         // base URL changes. @Published fires before the value is stored, so read it on the next tick.
-        model.modelSections = settings.modelMenuSections(keys: APIKeyStore.shared)
+        model.modelSections = settings.modelMenuSections(keys: resolvedKeys)
         Publishers.MergeMany(
             settings.$model.map { _ in () }.eraseToAnyPublisher(),
+            settings.$aiActivationState.map { _ in () }.eraseToAnyPublisher(),
             settings.$providerBaseURLs.map { _ in () }.eraseToAnyPublisher(),
-            APIKeyStore.shared.$revision.map { _ in () }.eraseToAnyPublisher()
+            resolvedKeys.$revision.map { _ in () }.eraseToAnyPublisher()
         )
         .receive(on: DispatchQueue.main)
         .sink { [weak self, weak settings] in
             guard let self, let settings else { return }
-            let sections = settings.modelMenuSections(keys: APIKeyStore.shared)
+            let sections = settings.modelMenuSections(keys: self.keys)
             if self.model.modelSections != sections { self.model.modelSections = sections }
         }
         .store(in: &subscriptions)
@@ -176,11 +212,21 @@ final class CommandPanelController: PanelPresenting {
         UIActivation.startTracking()
     }
 
+    var panelSharingTypeForTesting: NSWindow.SharingType { panel.sharingType }
+
     func setPresentationMode(_ active: Bool) {
-        panel.sharingType = active ? .none : .readOnly
+        applyCaptureVisibility(allowed: studioMode.showCommandBarInCapture)
+    }
+
+    private func applyCaptureVisibility(allowed: Bool) {
+        let target: NSWindow.SharingType = allowed ? .readOnly : .none
+        if panel.sharingType != target {
+            panel.sharingType = target
+        }
     }
 
     private func configurePanel() {
+        applyCaptureVisibility(allowed: studioMode.showCommandBarInCapture)
         panel.becomesKeyOnlyIfNeeded = false
         panel.hidesOnDeactivate = false
         panel.level = .statusBar
@@ -228,6 +274,7 @@ final class CommandPanelController: PanelPresenting {
         model.onCancelClip = { [weak self] in self?.delegate?.panelCancelledVoice() }
         model.onNewConversation = { [weak self] in self?.requestNewConversation() }
         model.onSettings = { [weak self] in self?.delegate?.panelRequestedSettings() }
+        model.onOpenAISetup = { [weak self] in self?.delegate?.panelRequestedAISetup() }
         model.onRetry = { [weak self] in
             guard let self, let instruction = self.model.retryInstruction else { return }
             self.model.errorDismissed = true
@@ -236,9 +283,8 @@ final class CommandPanelController: PanelPresenting {
         }
         model.onSelectModel = { [weak self] id in
             guard let self else { return }
-            self.model.modelID = id
             self.delegate?.panelSelectedModel(id)
-            self.refreshEffort()
+            self.setModel(self.settings.barModelID)
             self.refocusAfterMenu()
         }
         model.onSelectEffort = { [weak self] level in
@@ -462,6 +508,11 @@ final class CommandPanelController: PanelPresenting {
 
     /// The level pill's options and value for the model the bar shows.
     private func refreshEffort() {
+        guard !model.modelID.isEmpty else {
+            if !model.effortOptions.isEmpty { model.effortOptions = [] }
+            if !model.effort.isEmpty { model.effort = "" }
+            return
+        }
         let options = settings.effortOptions(for: model.modelID)
         let level = settings.reasoningEffort(for: model.modelID)
         if model.effortOptions != options { model.effortOptions = options }
@@ -481,8 +532,36 @@ final class CommandPanelController: PanelPresenting {
     }
 
     func setSetupHint(_ text: String?) {
+        setSetupHint(text, actionTitle: nil, action: nil)
+    }
+
+    /// An action that opens the AI settings.
+    func setSetupHint(_ text: String?, actionTitle: String?, action: (() -> Void)?) {
+        setSetupHint(text, actionTitle: actionTitle, actionHintKey: Self.opensAISettingsHintKey, action: action)
+    }
+
+    nonisolated static let opensAISettingsHintKey = "bar.hint.choose_ai.a11y_hint"
+
+    /// - Parameter actionHintKey: localization key of what the action does, for VoiceOver.
+    func setSetupHint(_ text: String?, actionTitle: String?, actionHintKey: String, action: (() -> Void)?) {
         let value = text.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        let title = value == nil ? nil : actionTitle.flatMap {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
+        }
         if model.setupHint != value { model.setupHint = value }
+        if model.setupHintActionTitle != title { model.setupHintActionTitle = title }
+        let hintKey = title == nil ? nil : actionHintKey
+        if model.setupHintActionHintKey != hintKey { model.setupHintActionHintKey = hintKey }
+        model.onSetupHintAction = title == nil ? nil : action
+    }
+
+    func preserveDraftIfEmpty(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        skipNextReturnResign = true
+        if model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            model.input = trimmed
+        }
     }
 
     /// Words the recognizer committed. Idle: they show dimmed until the task starts. Busy: they steer the
@@ -798,13 +877,18 @@ final class CommandPanelController: PanelPresenting {
             return
         }
         guard !text.isEmpty else { return }
+        skipNextReturnResign = false
         model.input = ""
         // A steer joins the conversation right away (the agent reads it at its next step).
         if model.phase.isBusy { model.append(.user, text, isSteer: true) }
         model.errorDismissed = true
         delegate?.panelSubmitted(text)
-        // The agent acts in the user's app next (a steer included): hand the keyboard back.
-        resignKeyFocus()
+        // The agent acts in the user's app next (a steer included): hand the keyboard back unless AI setup opened.
+        if skipNextReturnResign {
+            skipNextReturnResign = false
+        } else {
+            resignKeyFocus()
+        }
     }
 
     /// Escape (see `CommandBarEscapeArming.handlePress`): declines a pending confirmation; two presses within

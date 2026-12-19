@@ -59,6 +59,13 @@ struct CommandPanelView: View {
             // Both layouts must own the same field. Otherwise the outgoing row can steal keyboard focus.
             CommandBarRows(model: model, meter: meter)
                 .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { controlHeight = $0 }
+            if model.usesHybridCard, let hint = model.setupHint,
+               !model.phase.isBusy, !model.isListening, model.confirmation == nil, model.clipStatus == nil {
+                CommandBarHint(text: hint, actionTitle: model.setupHintActionTitle,
+                               actionHintKey: model.setupHintActionHintKey, onAction: model.onSetupHintAction)
+                    .padding(.bottom, CommandPanelView.sheetBottom)
+                    .transition(.opacity.animation(reduceMotion ? .linear(duration: 0.1) : .easeOut(duration: 0.16)))
+            }
             if !model.usesHybridCard && model.sheetIsVisible {
                 CommandBarSheet(model: model, meter: meter)
                     .transition(.opacity.animation(reduceMotion ? .linear(duration: 0.1) : .easeOut(duration: 0.16)))
@@ -862,13 +869,20 @@ private struct CommandBarSheet: View {
     var body: some View {
         Group {
             if model.showsHistory {
-                CommandBarHistory(model: model)
-                    .padding(.bottom, CommandPanelView.conversationBottom)
+                VStack(alignment: .leading, spacing: CommandPanelView.sheetSpacing) {
+                    CommandBarHistory(model: model)
+                    if let hint = model.setupHint {
+                        CommandBarHint(text: hint, actionTitle: model.setupHintActionTitle,
+                                       actionHintKey: model.setupHintActionHintKey, onAction: model.onSetupHintAction)
+                    }
+                }
+                .padding(.bottom, CommandPanelView.conversationBottom)
             } else {
                 switch model.surface {
                 case .typing:
                     if let hint = model.setupHint {
-                        CommandBarHint(text: hint)
+                        CommandBarHint(text: hint, actionTitle: model.setupHintActionTitle,
+                                       actionHintKey: model.setupHintActionHintKey, onAction: model.onSetupHintAction)
                             .padding(.bottom, CommandPanelView.sheetBottom)
                     }
                 case .confirming:
@@ -909,9 +923,17 @@ private struct CommandBarSheet: View {
                         .padding(.top, model.isPushToTalkSession ? 6 : 0)
                     }
                 default:
-                    if let reply = model.latestReply {
-                        CommandBarReply(message: reply, isClip: model.outcome == .described)
-                            .padding(.bottom, CommandPanelView.sheetBottom)
+                    if model.latestReply != nil || (model.surface == .finished && model.setupHint != nil) {
+                        VStack(alignment: .leading, spacing: CommandPanelView.sheetSpacing) {
+                            if let reply = model.latestReply {
+                                CommandBarReply(message: reply, isClip: model.outcome == .described)
+                            }
+                            if model.surface == .finished, let hint = model.setupHint {
+                                CommandBarHint(text: hint, actionTitle: model.setupHintActionTitle,
+                                               actionHintKey: model.setupHintActionHintKey, onAction: model.onSetupHintAction)
+                            }
+                        }
+                        .padding(.bottom, CommandPanelView.sheetBottom)
                     }
                 }
             }
@@ -924,22 +946,39 @@ private struct CommandBarSheet: View {
 
 private struct CommandBarHint: View {
     let text: String
+    var actionTitle: String? = nil
+    var actionHintKey: String? = nil
+    var onAction: (() -> Void)? = nil
+    @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 0) {
-            CommandBarGlyph(kind: .info)
-                .frame(width: CommandPanelView.glyphWidth)
-                .padding(.leading, CommandPanelView.leadingPadding)
-                .padding(.trailing, CommandPanelView.glyphGap)
-            Text(CommandPanelCommandText.attributed(text, baseSize: 12.5))
-                .font(.system(size: 12.5))
-                .foregroundStyle(.secondary)
-                .lineSpacing(2)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                CommandBarGlyph(kind: .info)
+                    .frame(width: CommandPanelView.glyphWidth)
+                    .padding(.leading, CommandPanelView.leadingPadding)
+                    .padding(.trailing, CommandPanelView.glyphGap)
+                Text(CommandPanelCommandText.attributed(text, baseSize: 12.5))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(2)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.trailing, CommandPanelView.sheetTextTrailing)
+
+            if let actionTitle, let onAction {
+                HStack(spacing: CommandPanelView.controlGap) {
+                    Spacer(minLength: 0)
+                    CommandBarTextButton(title: actionTitle, prominent: true, action: onAction)
+                        .accessibilityLabel(actionTitle)
+                        .accessibilityHint(actionHintKey.map { l10n.tr($0) } ?? "")
+                }
+                .padding(.leading, CommandPanelView.textColumnX)
+                .padding(.trailing, CommandPanelView.buttonRowTrailing)
+            }
         }
-        .padding(.trailing, CommandPanelView.sheetTextTrailing)
     }
 }
 

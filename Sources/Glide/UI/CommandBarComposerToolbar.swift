@@ -277,8 +277,13 @@ struct CommandBarModelPill: View {
 
     var body: some View {
         let choice = ModelChoice.named(model.modelID)
+        let unselected = model.modelID == AppSettings.unselectedModelID
         CommandBarHoverReader { hovered in
             Menu {
+                if unselected {
+                    Button(l10n.tr("bar.hint.choose_ai")) { model.onOpenAISetup() }
+                    Divider()
+                }
                 let selection = Binding(get: { model.modelID }, set: { model.onSelectModel($0) })
                 ForEach(model.modelSections) { section in
                     Section(section.title) {

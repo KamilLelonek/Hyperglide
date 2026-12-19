@@ -95,8 +95,13 @@ final class CodexProviderTests: XCTestCase {
         XCTAssertTrue(afterClaude.first?.choices.contains(where: { $0.id == "haiku" }) ?? false)
         XCTAssertTrue(afterClaude.contains(where: { $0.id == "codex" }))
 
-        // Selecting OpenAI API still produces an OpenAI section while preserving Claude and Codex.
+        // Only browsing OpenAI (no key, AI not activated) doesn't list it.
         settings.selectProvider("openai")
+        XCTAssertFalse(settings.isAIActivated)
+        XCTAssertFalse(settings.modelMenuSections(keys: keys).contains(where: { $0.id == "openai" }))
+
+        // Choosing OpenAI API still produces an OpenAI section while preserving Claude and Codex.
+        settings.activateAI(model: settings.model)
         let withOpenAI = settings.modelMenuSections(keys: keys)
         XCTAssertEqual(withOpenAI.first?.id, AppSettings.claudeProviderID)
         XCTAssertTrue(withOpenAI.contains(where: { $0.id == "openai" }))
@@ -387,8 +392,8 @@ final class CodexProviderTests: XCTestCase {
 
     func testDebugOptionsAndModelListingForCodexUseMockedListWithoutKeychainOrHTTP() async throws {
         let codex = ModelPreset.codex
-        XCTAssertEqual(DebugOptions.apiKey(for: codex, baseURL: nil), "")
-        XCTAssertEqual(DebugOptions.apiKey(for: codex, baseURL: URL(string: "https://example.com")), "")
+        XCTAssertEqual(try DebugOptions.apiKey(for: codex, baseURL: nil, settings: settings, keys: keys), "")
+        XCTAssertEqual(try DebugOptions.apiKey(for: codex, baseURL: URL(string: "https://example.com"), settings: settings, keys: keys), "")
 
         let result = DebugOptions.apiConfig(for: "codex/gpt-6.3-astra", baseURL: nil, settings: settings)
         XCTAssertNil(result.problem)

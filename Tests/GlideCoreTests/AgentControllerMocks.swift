@@ -254,6 +254,8 @@ final class MockUI: AgentUI {
     }
     func agentMetrics(_ metrics: TurnMetrics) { self.metrics.append(metrics) }
     func agentTaskStarted(_ instruction: String) { tasks.append(instruction) }
+    private(set) var notSent: [String] = []
+    func agentInstructionNotSent(_ instruction: String) { notSent.append(instruction) }
 }
 
 /// Polls `condition` while letting main-actor tasks and main-queue blocks run.

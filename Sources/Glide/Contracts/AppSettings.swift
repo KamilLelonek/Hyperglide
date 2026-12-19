@@ -65,6 +65,11 @@ struct ModelChoice: Identifiable, Hashable {
     static func apiID(preset: ModelPreset, model: String) -> String { "\(preset.id)/\(model)" }
 
     static func named(_ id: String) -> ModelChoice {
+        if id == AppSettings.unselectedModelID {
+            return ModelChoice(id: AppSettings.unselectedModelID,
+                               name: L10n.tr("bar.model.choose_ai"),
+                               detail: L10n.tr("bar.model.choose_ai.detail"))
+        }
         if let known = claude.first(where: { $0.id == id }) ?? friendly.first(where: { $0.id == id }) { return known }
         if let preset = apiPreset(for: id) {
             let model = apiModel(for: id)
@@ -117,6 +122,7 @@ struct ModelChoice: Identifiable, Hashable {
     var displayName: String { Self.displayName(for: id) }
 
     static func displayName(for id: String) -> String {
+        if id == AppSettings.unselectedModelID { return L10n.tr("bar.model.choose_ai") }
         if let known = claude.first(where: { $0.id == id }) {
             let model = known.detail.components(separatedBy: " — ").first ?? known.name
             return model.hasPrefix("Claude ") ? String(model.dropFirst("Claude ".count)) : model
@@ -247,62 +253,78 @@ enum ProviderImageMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// Whether AI has been explicitly activated, explicitly skipped for local-only use, or not chosen yet.
+enum AIActivationState: String, Equatable, Sendable {
+    case unconfigured
+    case skipped
+    case activated
+}
+
 /// User preferences, persisted in UserDefaults. Read and written on the main actor.
 @MainActor
 final class AppSettings: ObservableObject {
     static let shared = AppSettings()
+    /// Model ID shown by the command bar when AI has not been activated yet.
+    nonisolated static let unselectedModelID = ""
 
-    private let defaults: UserDefaults
+    private let defaults: UserDefaults?
     private let preferredLanguages: [String]
 
     @Published var model: String {
         didSet {
-            defaults.set(model, forKey: Keys.model)
+            defaults?.set(model, forKey: Keys.model)
             rememberModel(model)
+        }
+    }
+    /// Whether AI is active, explicitly skipped, or awaiting initial choice.
+    @Published private(set) var aiActivationState: AIActivationState {
+        didSet {
+            defaults?.set(aiActivationState.rawValue, forKey: ActivationKeys.aiActivationState)
+            defaults?.set(true, forKey: ActivationKeys.aiMigrationDone)
         }
     }
     /// Base URL per provider id, for presets that allow one (Ollama, LM Studio, custom endpoints).
     /// Missing or empty = the preset's own URL.
-    @Published var providerBaseURLs: [String: String] { didSet { defaults.set(providerBaseURLs, forKey: Keys.baseURLs) } }
+    @Published var providerBaseURLs: [String: String] { didSet { defaults?.set(providerBaseURLs, forKey: Keys.baseURLs) } }
     /// Screenshot sending per provider id (`ProviderImageMode` raw values); missing = automatic.
-    @Published var providerImageModes: [String: String] { didSet { defaults.set(providerImageModes, forKey: Keys.imageModes) } }
+    @Published var providerImageModes: [String: String] { didSet { defaults?.set(providerImageModes, forKey: Keys.imageModes) } }
     /// The last model used with each provider, so switching providers back and forth keeps the choice.
     /// "claude" holds the last Claude Code model.
-    @Published private(set) var providerModels: [String: String] { didSet { defaults.set(providerModels, forKey: Keys.providerModels) } }
+    @Published private(set) var providerModels: [String: String] { didSet { defaults?.set(providerModels, forKey: Keys.providerModels) } }
     /// Claude Code's `--effort` (all Claude models share it).
-    @Published var effort: String { didSet { defaults.set(effort, forKey: Keys.effort) } }
+    @Published var effort: String { didSet { defaults?.set(effort, forKey: Keys.effort) } }
     /// The reasoning level picked for each Codex model (model id → level); missing = `CodexReasoningCatalog.defaultLevel`.
-    @Published private(set) var codexEfforts: [String: String] { didSet { defaults.set(codexEfforts, forKey: Keys.codexEfforts) } }
-    @Published var mouseSpeed: MouseSpeed { didSet { defaults.set(mouseSpeed.rawValue, forKey: Keys.mouseSpeed) } }
-    @Published var screenshotPolicy: ScreenshotPolicy { didSet { defaults.set(screenshotPolicy.rawValue, forKey: Keys.screenshotPolicy) } }
+    @Published private(set) var codexEfforts: [String: String] { didSet { defaults?.set(codexEfforts, forKey: Keys.codexEfforts) } }
+    @Published var mouseSpeed: MouseSpeed { didSet { defaults?.set(mouseSpeed.rawValue, forKey: Keys.mouseSpeed) } }
+    @Published var screenshotPolicy: ScreenshotPolicy { didSet { defaults?.set(screenshotPolicy.rawValue, forKey: Keys.screenshotPolicy) } }
     /// Canvas / screenshot width in pixels (1024, 1280 or 1568).
-    @Published var screenshotWidth: Int { didSet { defaults.set(screenshotWidth, forKey: Keys.screenshotWidth) } }
-    @Published var maxStepsPerTask: Int { didSet { defaults.set(maxStepsPerTask, forKey: Keys.maxSteps) } }
-    @Published var customInstructions: String { didSet { defaults.set(customInstructions, forKey: Keys.custom) } }
+    @Published var screenshotWidth: Int { didSet { defaults?.set(screenshotWidth, forKey: Keys.screenshotWidth) } }
+    @Published var maxStepsPerTask: Int { didSet { defaults?.set(maxStepsPerTask, forKey: Keys.maxSteps) } }
+    @Published var customInstructions: String { didSet { defaults?.set(customInstructions, forKey: Keys.custom) } }
     /// Override for the `claude` binary path; empty = auto-detect.
-    @Published var claudePath: String { didSet { defaults.set(claudePath, forKey: Keys.claudePath) } }
+    @Published var claudePath: String { didSet { defaults?.set(claudePath, forKey: Keys.claudePath) } }
     /// BCP-47 locale for speech recognition; empty = system language.
-    @Published var voiceLocale: String { didSet { defaults.set(voiceLocale, forKey: Keys.voiceLocale) } }
+    @Published var voiceLocale: String { didSet { defaults?.set(voiceLocale, forKey: Keys.voiceLocale) } }
     /// Preferred input microphone UID; empty = macOS system default (never modifies global system settings).
-    @Published var voiceInputDeviceUID: String { didSet { defaults.set(voiceInputDeviceUID, forKey: Keys.voiceInputDeviceUID) } }
+    @Published var voiceInputDeviceUID: String { didSet { defaults?.set(voiceInputDeviceUID, forKey: Keys.voiceInputDeviceUID) } }
     /// Last known display name of the selected input microphone, shown if the device is disconnected.
-    @Published var voiceInputDeviceName: String { didSet { defaults.set(voiceInputDeviceName, forKey: Keys.voiceInputDeviceName) } }
+    @Published var voiceInputDeviceName: String { didSet { defaults?.set(voiceInputDeviceName, forKey: Keys.voiceInputDeviceName) } }
     /// Hold the global shortcut to talk and release to send; short press still opens text.
-    @Published var pushToTalk: Bool { didSet { defaults.set(pushToTalk, forKey: Keys.pushToTalk) } }
-    @Published var hybridBar: Bool { didSet { defaults.set(hybridBar, forKey: Keys.hybridBar) } }
+    @Published var pushToTalk: Bool { didSet { defaults?.set(pushToTalk, forKey: Keys.pushToTalk) } }
+    @Published var hybridBar: Bool { didSet { defaults?.set(hybridBar, forKey: Keys.hybridBar) } }
     /// What ends an utterance in a conversation. It has a key of its own, so a pause saved earlier stays as it was and
     /// is back as soon as the user picks `.fixed`.
-    @Published var voiceCommitMode: VoiceCommitMode { didSet { defaults.set(voiceCommitMode.rawValue, forKey: Keys.voiceCommitMode) } }
+    @Published var voiceCommitMode: VoiceCommitMode { didSet { defaults?.set(voiceCommitMode.rawValue, forKey: Keys.voiceCommitMode) } }
     /// Seconds without new words after which spoken words are sent as an instruction. With `.auto` only the upper
     /// bound, for when the microphone can't tell that it is quiet.
-    @Published var voiceCommitPause: Double { didSet { defaults.set(voiceCommitPause, forKey: Keys.voicePause) } }
+    @Published var voiceCommitPause: Double { didSet { defaults?.set(voiceCommitPause, forKey: Keys.voicePause) } }
     /// The speech engine is independent of the model that receives the instruction.
-    @Published var voiceAccuracy: VoiceAccuracy { didSet { defaults.set(voiceAccuracy.rawValue, forKey: Keys.voiceAccuracy) } }
+    @Published var voiceAccuracy: VoiceAccuracy { didSet { defaults?.set(voiceAccuracy.rawValue, forKey: Keys.voiceAccuracy) } }
     /// A held shortcut uses the on-device model alone: no Apple Speech, no live words. On unless the user said
     /// otherwise; until they choose, a model that isn't ready falls back to Apple (see `localPushToTalkWasChosen`).
     @Published var localPushToTalk: Bool {
         didSet {
-            defaults.set(localPushToTalk, forKey: Keys.localPushToTalk)
+            defaults?.set(localPushToTalk, forKey: Keys.localPushToTalk)
             localPushToTalkWasChosen = true
         }
     }
@@ -310,32 +332,33 @@ final class AppSettings: ObservableObject {
     private(set) var localPushToTalkWasChosen: Bool
     @Published var commandAliases: [CommandAlias] {
         didSet {
-            if let data = try? JSONEncoder().encode(commandAliases) { defaults.set(data, forKey: Keys.commandAliases) }
+            if let data = try? JSONEncoder().encode(commandAliases) { defaults?.set(data, forKey: Keys.commandAliases) }
         }
     }
-    @Published var speakReplies: Bool { didSet { defaults.set(speakReplies, forKey: Keys.speak) } }
+    @Published var speakReplies: Bool { didSet { defaults?.set(speakReplies, forKey: Keys.speak) } }
     /// Opens Glide; held, push-to-talk. Change it through `ShortcutCenter` so a taken shortcut is never saved.
-    @Published var hotKey: HotKeyCombo { didSet { defaults.set(hotKey.storageString, forKey: Keys.hotKey) } }
+    @Published var hotKey: HotKeyCombo { didSet { defaults?.set(hotKey.storageString, forKey: Keys.hotKey) } }
     /// Starts and ends a conversation from any app; nil = switched off. Change it through `ShortcutCenter`.
     @Published var conversationHotKey: HotKeyCombo? {
-        didSet { defaults.set(conversationHotKey?.storageString ?? "", forKey: Keys.conversationHotKey) }
+        didSet { defaults?.set(conversationHotKey?.storageString ?? "", forKey: Keys.conversationHotKey) }
     }
     /// Held: records a short screen + system-sound clip for GPT-6.3 Astra; nil = switched off.
     @Published var astraClipHotKey: HotKeyCombo? {
-        didSet { defaults.set(astraClipHotKey?.storageString ?? "", forKey: Keys.astraClipHotKey) }
+        didSet { defaults?.set(astraClipHotKey?.storageString ?? "", forKey: Keys.astraClipHotKey) }
     }
     /// The user agreed that held clips (screen frames and system sound) are sent to OpenAI. Off by default.
-    @Published var astraClipConsent: Bool { didSet { defaults.set(astraClipConsent, forKey: Keys.astraClipConsent) } }
+    @Published var astraClipConsent: Bool { didSet { defaults?.set(astraClipConsent, forKey: Keys.astraClipConsent) } }
     /// Skip the eight-second expiry. Manual movement is an independent setting.
-    @Published var keepAnnotations: Bool { didSet { defaults.set(keepAnnotations, forKey: Keys.keepAnnotations) } }
-    @Published var dismissOnMouseMove: Bool { didSet { defaults.set(dismissOnMouseMove, forKey: Keys.dismissOnMouseMove) } }
+    @Published var keepAnnotations: Bool { didSet { defaults?.set(keepAnnotations, forKey: Keys.keepAnnotations) } }
+    @Published var dismissOnMouseMove: Bool { didSet { defaults?.set(dismissOnMouseMove, forKey: Keys.dismissOnMouseMove) } }
     /// Pause the agent while the user moves the mouse or types.
-    @Published var pauseOnUserInput: Bool { didSet { defaults.set(pauseOnUserInput, forKey: Keys.pauseOnInput) } }
+    @Published var pauseOnUserInput: Bool { didSet { defaults?.set(pauseOnUserInput, forKey: Keys.pauseOnInput) } }
     /// Simple requests ("open Safari", "new tab") run at once, without a model turn.
-    @Published var instantCommands: Bool { didSet { defaults.set(instantCommands, forKey: Keys.instantCommands) } }
-    @Published var hasCompletedOnboarding: Bool { didSet { defaults.set(hasCompletedOnboarding, forKey: Keys.onboarded) } }
+    @Published var instantCommands: Bool { didSet { defaults?.set(instantCommands, forKey: Keys.instantCommands) } }
+    @Published var hasCompletedOnboarding: Bool { didSet { defaults?.set(hasCompletedOnboarding, forKey: Keys.onboarded) } }
     @Published var interfaceLanguage: InterfaceLanguage {
         didSet {
+            guard let defaults else { return }
             defaults.set(interfaceLanguage.rawValue, forKey: Keys.interfaceLanguage)
             AppLocalization.shared.setSelection(interfaceLanguage, preferredLanguages: preferredLanguages)
         }
@@ -345,58 +368,75 @@ final class AppSettings: ObservableObject {
         interfaceLanguage.resolved(preferredLanguages: preferredLanguages)
     }
 
-    init(defaults: UserDefaults = .standard, preferredLanguages: [String] = Locale.preferredLanguages) {
+    init(defaults: UserDefaults? = .standard, preferredLanguages: [String] = Locale.preferredLanguages) {
         self.defaults = defaults
         self.preferredLanguages = preferredLanguages
-        model = defaults.string(forKey: Keys.model) ?? "sonnet"
-        providerBaseURLs = defaults.dictionary(forKey: Keys.baseURLs) as? [String: String] ?? [:]
-        providerImageModes = defaults.dictionary(forKey: Keys.imageModes) as? [String: String] ?? [:]
-        providerModels = defaults.dictionary(forKey: Keys.providerModels) as? [String: String] ?? [:]
-        effort = defaults.string(forKey: Keys.effort) ?? "low"
-        codexEfforts = defaults.dictionary(forKey: Keys.codexEfforts) as? [String: String] ?? [:]
-        mouseSpeed = MouseSpeed(rawValue: defaults.string(forKey: Keys.mouseSpeed) ?? "") ?? .fast
-        screenshotPolicy = ScreenshotPolicy(rawValue: defaults.string(forKey: Keys.screenshotPolicy) ?? "") ?? .auto
-        let width = defaults.integer(forKey: Keys.screenshotWidth)
+        model = defaults?.string(forKey: Keys.model) ?? "sonnet"
+        providerBaseURLs = defaults?.dictionary(forKey: Keys.baseURLs) as? [String: String] ?? [:]
+        providerImageModes = defaults?.dictionary(forKey: Keys.imageModes) as? [String: String] ?? [:]
+        providerModels = defaults?.dictionary(forKey: Keys.providerModels) as? [String: String] ?? [:]
+        effort = defaults?.string(forKey: Keys.effort) ?? "low"
+        codexEfforts = defaults?.dictionary(forKey: Keys.codexEfforts) as? [String: String] ?? [:]
+        mouseSpeed = MouseSpeed(rawValue: defaults?.string(forKey: Keys.mouseSpeed) ?? "") ?? .fast
+        screenshotPolicy = ScreenshotPolicy(rawValue: defaults?.string(forKey: Keys.screenshotPolicy) ?? "") ?? .auto
+        let width = defaults?.integer(forKey: Keys.screenshotWidth) ?? 0
         screenshotWidth = [1024, 1280, 1568].contains(width) ? width : 1280
-        let steps = defaults.integer(forKey: Keys.maxSteps)
+        let steps = defaults?.integer(forKey: Keys.maxSteps) ?? 0
         maxStepsPerTask = steps > 0 ? steps : 80
-        customInstructions = defaults.string(forKey: Keys.custom) ?? ""
-        claudePath = defaults.string(forKey: Keys.claudePath) ?? ""
-        voiceLocale = defaults.string(forKey: Keys.voiceLocale) ?? ""
-        voiceInputDeviceUID = defaults.string(forKey: Keys.voiceInputDeviceUID) ?? ""
-        voiceInputDeviceName = defaults.string(forKey: Keys.voiceInputDeviceName) ?? ""
-        pushToTalk = defaults.object(forKey: Keys.pushToTalk) as? Bool ?? true
-        hybridBar = defaults.object(forKey: Keys.hybridBar) as? Bool ?? true
-        voiceCommitMode = VoiceCommitMode(rawValue: defaults.string(forKey: Keys.voiceCommitMode) ?? "") ?? .fixed
-        let pause = defaults.double(forKey: Keys.voicePause)
+        customInstructions = defaults?.string(forKey: Keys.custom) ?? ""
+        claudePath = defaults?.string(forKey: Keys.claudePath) ?? ""
+        voiceLocale = defaults?.string(forKey: Keys.voiceLocale) ?? ""
+        voiceInputDeviceUID = defaults?.string(forKey: Keys.voiceInputDeviceUID) ?? ""
+        voiceInputDeviceName = defaults?.string(forKey: Keys.voiceInputDeviceName) ?? ""
+        pushToTalk = defaults?.object(forKey: Keys.pushToTalk) as? Bool ?? true
+        hybridBar = defaults?.object(forKey: Keys.hybridBar) as? Bool ?? true
+        voiceCommitMode = VoiceCommitMode(rawValue: defaults?.string(forKey: Keys.voiceCommitMode) ?? "") ?? .fixed
+        let pause = defaults?.double(forKey: Keys.voicePause) ?? 0
         voiceCommitPause = pause > 0 ? pause : 0.7
-        voiceAccuracy = VoiceAccuracy(rawValue: defaults.string(forKey: Keys.voiceAccuracy) ?? "") ?? .parakeetV3
-        localPushToTalkWasChosen = defaults.object(forKey: Keys.localPushToTalk) != nil
-        localPushToTalk = localPushToTalkWasChosen ? defaults.bool(forKey: Keys.localPushToTalk) : true
-        commandAliases = defaults.data(forKey: Keys.commandAliases)
+        voiceAccuracy = VoiceAccuracy(rawValue: defaults?.string(forKey: Keys.voiceAccuracy) ?? "") ?? .parakeetV3
+        localPushToTalkWasChosen = defaults?.object(forKey: Keys.localPushToTalk) != nil
+        localPushToTalk = localPushToTalkWasChosen ? (defaults?.bool(forKey: Keys.localPushToTalk) ?? true) : true
+        commandAliases = defaults?.data(forKey: Keys.commandAliases)
             .flatMap { try? JSONDecoder().decode([CommandAlias].self, from: $0) } ?? []
-        speakReplies = defaults.bool(forKey: Keys.speak)
+        speakReplies = defaults?.bool(forKey: Keys.speak) ?? false
         /// A shortcut that can be off: "" = off, nothing saved (or not readable) = its default.
         func optionalHotKey(_ key: String, default preset: HotKeyCombo) -> HotKeyCombo? {
-            guard let saved = defaults.string(forKey: key) else { return preset }
+            guard let saved = defaults?.string(forKey: key) else { return preset }
             return saved.isEmpty ? nil : (HotKeyCombo(storageString: saved) ?? preset)
         }
-        let glide = HotKeyCombo(storageString: defaults.string(forKey: Keys.hotKey) ?? "") ?? .controlOptionSpace
+        let glide = HotKeyCombo(storageString: defaults?.string(forKey: Keys.hotKey) ?? "") ?? .controlOptionSpace
         let clip = optionalHotKey(Keys.astraClipHotKey, default: .controlOptionV)
         let conversation = optionalHotKey(Keys.conversationHotKey, default: .controlOptionD)
         hotKey = glide
         astraClipHotKey = clip
         // Someone may have picked ⌃⌥D for another shortcut before this one existed: theirs keeps working.
         conversationHotKey = conversation == glide || conversation == clip ? nil : conversation
-        astraClipConsent = defaults.bool(forKey: Keys.astraClipConsent)
-        keepAnnotations = defaults.bool(forKey: Keys.keepAnnotations)
-        dismissOnMouseMove = defaults.object(forKey: Keys.dismissOnMouseMove) as? Bool ?? true
-        pauseOnUserInput = defaults.object(forKey: Keys.pauseOnInput) as? Bool ?? true
-        instantCommands = defaults.object(forKey: Keys.instantCommands) as? Bool ?? true
-        hasCompletedOnboarding = defaults.bool(forKey: Keys.onboarded)
-        let savedLanguage = InterfaceLanguage(rawValue: defaults.string(forKey: Keys.interfaceLanguage) ?? "") ?? .system
+        astraClipConsent = defaults?.bool(forKey: Keys.astraClipConsent) ?? false
+        keepAnnotations = defaults?.bool(forKey: Keys.keepAnnotations) ?? false
+        dismissOnMouseMove = defaults?.object(forKey: Keys.dismissOnMouseMove) as? Bool ?? true
+        pauseOnUserInput = defaults?.object(forKey: Keys.pauseOnInput) as? Bool ?? true
+        instantCommands = defaults?.object(forKey: Keys.instantCommands) as? Bool ?? true
+        hasCompletedOnboarding = defaults?.bool(forKey: Keys.onboarded) ?? false
+        aiActivationState = defaults.map(Self.resolveInitialAIActivation(defaults:)) ?? .unconfigured
+        let savedLanguage = InterfaceLanguage(rawValue: defaults?.string(forKey: Keys.interfaceLanguage) ?? "") ?? .system
         interfaceLanguage = savedLanguage
-        AppLocalization.shared.setSelection(savedLanguage, preferredLanguages: preferredLanguages)
+        if defaults != nil {
+            AppLocalization.shared.setSelection(savedLanguage, preferredLanguages: preferredLanguages)
+        }
+    }
+
+    /// Creates an isolated in-memory draft copy that never writes a UserDefaults domain to disk.
+    static func makeInMemoryDraft(copying source: AppSettings) -> AppSettings {
+        let draft = AppSettings(defaults: nil, preferredLanguages: source.preferredLanguages)
+        draft.model = source.model
+        draft.providerBaseURLs = source.providerBaseURLs
+        draft.providerImageModes = source.providerImageModes
+        draft.providerModels = source.providerModels
+        draft.effort = source.effort
+        draft.codexEfforts = source.codexEfforts
+        draft.customInstructions = source.customInstructions
+        draft.claudePath = source.claudePath
+        return draft
     }
 
     /// The speech locale: the chosen one, else the system's.
@@ -455,12 +495,14 @@ final class AppSettings: ObservableObject {
     }
 
     /// The configuration a running task keeps when another model was picked meanwhile: the one it started
-    /// with, with only the key read again (`key`, by preset id) so a replaced key still applies. Codex uses
-    /// the ChatGPT sign-in, so no key is read for it (no Keychain access).
+    /// with, with only the key read again (`key`, by preset id, for the address the task started with: a key
+    /// that belongs to another one throws, and nothing is sent). Codex uses the ChatGPT sign-in, so no key is
+    /// read for it (no Keychain access).
     nonisolated static func pinnedConfig(_ launched: HTTPModelConfig, presetID: String,
-                                         key: (String) -> String) -> HTTPModelConfig {
+                                         key: (String, URL) throws -> String) rethrows -> HTTPModelConfig {
         var pinned = launched
-        pinned.apiKey = launched.backend == .codex ? "" : key(presetID)
+        let usesKey = launched.backend == .anthropicAPI || launched.backend == .openAI
+        pinned.apiKey = try usesKey ? key(presetID, launched.baseURL) : ""
         return pinned
     }
 
@@ -533,7 +575,97 @@ final class AppSettings: ObservableObject {
     var agentSettings: AgentSettings {
         AgentSettings(model: model, effort: effort, maxStepsPerTask: maxStepsPerTask,
                       screenshotPolicy: screenshotPolicy, customInstructions: customInstructions,
-                      claudePath: claudePath, instantCommands: instantCommands)
+                      claudePath: claudePath, instantCommands: instantCommands,
+                      aiActivated: isAIActivated)
+    }
+
+    // MARK: AI activation & 0.5.1 migration
+
+    var isAIActivated: Bool { aiActivationState == .activated }
+    var isAISkipped: Bool { aiActivationState == .skipped }
+    var usesClaudeCode: Bool { isAIActivated && apiPreset == nil }
+    var barModelID: String { isAIActivated ? model : Self.unselectedModelID }
+    var canCompleteOnboarding: Bool { isAIActivated || isAISkipped }
+
+    func needsSetup(missingRequiredPermissions: Bool) -> Bool {
+        !hasCompletedOnboarding || missingRequiredPermissions
+    }
+
+    /// True when onboarding already completed earlier and reopened solely because required macOS
+    /// permissions were revoked — AI choice or skip state must remain untouched.
+    func onboardingReturnsForPermissionsOnly(missingRequiredPermissions: Bool) -> Bool {
+        hasCompletedOnboarding && missingRequiredPermissions && canCompleteOnboarding
+    }
+
+    func activateAI(model newModel: String? = nil) {
+        if let newModel {
+            let trimmed = newModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, model != trimmed {
+                model = trimmed
+            }
+        }
+        if aiActivationState != .activated {
+            aiActivationState = .activated
+        } else {
+            defaults?.set(aiActivationState.rawValue, forKey: ActivationKeys.aiActivationState)
+            defaults?.set(true, forKey: ActivationKeys.aiMigrationDone)
+        }
+    }
+
+    func skipAI() {
+        if aiActivationState != .skipped {
+            aiActivationState = .skipped
+        } else {
+            defaults?.set(aiActivationState.rawValue, forKey: ActivationKeys.aiActivationState)
+            defaults?.set(true, forKey: ActivationKeys.aiMigrationDone)
+        }
+    }
+
+    func resetAIActivation() {
+        if aiActivationState != .unconfigured {
+            aiActivationState = .unconfigured
+        } else {
+            defaults?.set(aiActivationState.rawValue, forKey: ActivationKeys.aiActivationState)
+            defaults?.set(true, forKey: ActivationKeys.aiMigrationDone)
+        }
+    }
+
+    func persistMigratedAIActivationIfNeeded() {
+        guard let defaults else { return }
+        let migrated = Self.migrateAIActivationIfNeeded(defaults: defaults)
+        if aiActivationState != migrated {
+            aiActivationState = migrated
+        }
+    }
+
+    /// Distinguishes clean profile, interrupted onboarding, explicit skip, completed 0.5.1 onboarding
+    /// without a stored `model` key (default Sonnet), and a stored model without mutating defaults.
+    nonisolated static func resolveInitialAIActivation(defaults: UserDefaults) -> AIActivationState {
+        if let raw = defaults.string(forKey: ActivationKeys.aiActivationState),
+           let stored = AIActivationState(rawValue: raw) {
+            return stored
+        }
+        if defaults.bool(forKey: ActivationKeys.aiMigrationDone) {
+            return .unconfigured
+        }
+        let savedModel = defaults.string(forKey: Keys.model)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hasSavedModel = !savedModel.isEmpty
+        let hasCompleted = defaults.bool(forKey: Keys.onboarded)
+        return (hasSavedModel || hasCompleted) ? .activated : .unconfigured
+    }
+
+    /// One-time migration from 0.5.1 preferences after `LegacyDataMigration`. Preserves explicit skip
+    /// and never resets user choices across restarts.
+    @discardableResult
+    nonisolated static func migrateAIActivationIfNeeded(defaults: UserDefaults = .standard) -> AIActivationState {
+        if defaults.bool(forKey: ActivationKeys.aiMigrationDone) {
+            return resolveInitialAIActivation(defaults: defaults)
+        }
+        let resolved = resolveInitialAIActivation(defaults: defaults)
+        defaults.set(resolved.rawValue, forKey: ActivationKeys.aiActivationState)
+        defaults.set(true, forKey: ActivationKeys.aiMigrationDone)
+        return resolved
     }
 
     // MARK: Providers
@@ -569,11 +701,18 @@ final class AppSettings: ObservableObject {
         return Self.parseBaseURL(providerBaseURLs[preset.id] ?? "")
     }
 
-    /// Stores (or, when empty, clears) the base URL of a preset.
-    func setBaseURL(_ text: String, for preset: ModelPreset) {
+    /// Whether a running task uses the provider's connection: its address can't change until the task ends.
+    var isConnectionInUse: @MainActor (String) -> Bool = { _ in false }
+
+    /// Stores (or, when empty, clears) the base URL of a preset. Returns false, changing nothing, while a
+    /// running task uses the provider.
+    @discardableResult
+    func setBaseURL(_ text: String, for preset: ModelPreset) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (providerBaseURLs[preset.id] ?? "") != trimmed else { return }
+        guard (providerBaseURLs[preset.id] ?? "") != trimmed else { return true }
+        guard !isConnectionInUse(preset.id) else { return false }
         if trimmed.isEmpty { providerBaseURLs.removeValue(forKey: preset.id) } else { providerBaseURLs[preset.id] = trimmed }
+        return true
     }
 
     /// The URL requests go to: the user's base URL, else the preset's.
@@ -715,5 +854,11 @@ final class AppSettings: ObservableObject {
         static let instantCommands = "instantCommands"
         static let onboarded = "hasCompletedOnboarding"
         static let interfaceLanguage = "interfaceLanguage"
+    }
+
+    /// Keys added in 0.6.0, kept outside `Keys` so pre-rename key parity checks remain exact.
+    private enum ActivationKeys {
+        static let aiActivationState = "aiActivationState"
+        static let aiMigrationDone = "migration.aiActivationState.v060"
     }
 }

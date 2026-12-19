@@ -6,11 +6,11 @@
 
 **[Pobierz Hyperglide 0.6.0 Preview 3 (DMG)](https://drive.google.com/uc?id=1K3EwgcLnaILQSg5jGupehFAzsw5HhGD_&export=download)** · build 17 · Apple Silicon · macOS 14 lub nowszy
 
-To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada wersji 0.5.1. Preview 3 nie zawiera jeszcze logowania do Codexa przez przeglądarkę.
+To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 3, build 17). Preview 3 nie zawiera jeszcze logowania do Codexa przez przeglądarkę.
 
 Dysk Google może wyświetlić informację, że nie może przeskanować pliku. Suma SHA-256 instalatora wynosi `2e39e23953988670f14dd3b82d4e17d0130d76e413ae4f32fdf49be0287aa8c2`.
 
-1. Pobierz DMG z linku powyżej i zamknij działającą kopię Hyperglide. Jeśli [budujesz wersję 0.5.1 ze źródeł](../README.md#build-and-open), pomiń krok 2.
+1. Pobierz DMG z linku powyżej i zamknij działającą kopię Hyperglide. Jeśli [budujesz Preview 3 ze źródeł](../README.md#build-and-open), pomiń krok 2.
 2. Otwórz obraz DMG i przeciągnij `Hyperglide.app` na skrót folderu `Applications`. Jeśli masz uruchomione starsze `Glide.app`, zamknij je wcześniej; przy pierwszym starcie Hyperglide przeniesie automatycznie Twoje ustawienia, klucze z Pęku kluczy, notatki i pobrane modele mowy (bez usuwania starych ustawień Glide).
 3. Pierwsze uruchomienie: otwórz **Hyperglide** z folderu Aplikacje. Aplikacja nie ma ikony w Docku - na pasku menu pojawi się ikona fali, a pasek poleceń otworzysz domyślnym skrótem **⌃⌥Space** (Control + Option + spacja).
 4. Uprawnienia macOS: przy pierwszym starcie Hyperglide i system macOS poproszą o nadanie uprawnień w **Ustawienia systemowe → Prywatność i ochrona**:

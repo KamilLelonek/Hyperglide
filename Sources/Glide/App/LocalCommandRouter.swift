@@ -66,6 +66,8 @@ final class LocalCommandRouter {
     private let feedback: @MainActor (String, Bool) -> Void
     private let actions: LocalCommandActions
     private let perf: PerfTrace
+    private let modelSwitchBlocker: (@MainActor (String) -> String?)?
+    private let shouldHideBarOnRecordingStart: @MainActor () -> Bool
 
     private var stage: Stage = .idle
     /// Bumped by every start and by `cancel()`: a confirmation answered after a cancel is ignored.
@@ -87,8 +89,12 @@ final class LocalCommandRouter {
          setConversation: @escaping @MainActor (Bool) -> Void,
          feedback: @escaping @MainActor (String, Bool) -> Void,
          actions: LocalCommandActions? = nil,
-         perf: PerfTrace = .shared) {
+         perf: PerfTrace = .shared,
+         modelSwitchBlocker: (@MainActor (String) -> String?)? = nil,
+         shouldHideBarOnRecordingStart: (@MainActor () -> Bool)? = nil) {
         self.perf = perf
+        self.modelSwitchBlocker = modelSwitchBlocker
+        self.shouldHideBarOnRecordingStart = shouldHideBarOnRecordingStart ?? { !GlideStudioMode.shared.showCommandBarInCapture }
         self.settings = settings
         self.confirm = confirm
         self.hideBar = hideBar
@@ -198,11 +204,18 @@ final class LocalCommandRouter {
     }
 
     private func selectModel(_ id: String) {
+        if let blocker = modelSwitchBlocker?(id) {
+            feedback(blocker, true)
+            perf.finish(trace, .refused)
+            return
+        }
         let name = ModelChoice.displayName(for: id)
-        var message = settings.model == id
+        var message = settings.isAIActivated && settings.model == id
             ? L10n.format("local_cmd.model_already", name)
             : L10n.format("local_cmd.model_selected", name)
-        if settings.model != id { settings.model = id }
+        if !settings.isAIActivated || settings.model != id {
+            settings.activateAI(model: id)
+        }
         // Consent for Astra clips stays the user's own choice in Settings.
         if id == AppSettings.astraClipModelID, !settings.astraClipConsent {
             message += L10n.tr("local_cmd.astra_consent_hint")
@@ -211,6 +224,11 @@ final class LocalCommandRouter {
     }
 
     private func setEffort(_ level: String) {
+        guard settings.isAIActivated else {
+            feedback(L10n.tr("local_cmd.effort.no_ai"), true)
+            perf.finish(trace, .refused)
+            return
+        }
         let name = ModelChoice.displayName(for: settings.model)
         let options = settings.effortOptions
         guard !options.isEmpty else {
@@ -228,7 +246,7 @@ final class LocalCommandRouter {
         feedback(L10n.format("local_cmd.effort.set", Self.effortLabel(level), name), false)
     }
 
-    /// Asks first, then hides the bar and marks recording before Screen Studio starts; undone on failure.
+    /// Asks first, then hides the bar (unless bar capture is allowed) and marks recording before Screen Studio starts; undone on failure.
     private func startRecording() {
         stage = .confirming
         generation += 1
@@ -244,7 +262,9 @@ final class LocalCommandRouter {
                 return
             }
             self.stage = .running
-            self.hideBar()
+            if self.shouldHideBarOnRecordingStart() {
+                self.hideBar()
+            }
             self.setRecording(true)
             do {
                 let message = try await self.actions.screenStudio(.start)

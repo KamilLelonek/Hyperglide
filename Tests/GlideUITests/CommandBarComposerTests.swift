@@ -11,6 +11,13 @@ final class CommandBarComposerTests: XCTestCase {
     private var settings: AppSettings!
     /// The controller holds its delegate weakly: the test keeps it alive.
     private var delegate: Delegate?
+    /// `makePanel` switches the shared store's Keychain off: put back after every test.
+    private var previousUsesKeychain = true
+
+    override func setUp() {
+        super.setUp()
+        previousUsesKeychain = APIKeyStore.shared.usesKeychain
+    }
 
     /// Like AppDelegate: a picked model goes into the settings.
     private final class Delegate: PanelDelegate {
@@ -33,7 +40,7 @@ final class CommandBarComposerTests: XCTestCase {
         func panelCancelledVoice() { voiceCancels += 1 }
         func panelRequestedNewConversation() {}
         func panelRequestedSettings() { settingsRequests += 1 }
-        func panelSelectedModel(_ modelID: String) { settings.model = modelID }
+        func panelSelectedModel(_ modelID: String) { settings.activateAI(model: modelID) }
     }
 
     func testHybridSwitchRestoresClassicWithoutTouchingConversationDraftOrVoice() {
@@ -372,7 +379,7 @@ final class CommandBarComposerTests: XCTestCase {
         suite = "app.glide.tests.composer-\(UUID().uuidString)"
         settings = AppSettings(defaults: UserDefaults(suiteName: suite)!, preferredLanguages: ["en-US"])
         settings.hybridBar = hybridBar
-        settings.model = model
+        settings.activateAI(model: model)
         settings.effort = "medium"
         let panel = CommandPanelController(settings: settings, offscreen: true)
         let delegate = Delegate(settings: settings)
@@ -386,6 +393,7 @@ final class CommandBarComposerTests: XCTestCase {
         settings = nil
         delegate = nil
         L10n.setSelection(.system)
+        APIKeyStore.shared.usesKeychain = previousUsesKeychain
         super.tearDown()
     }
 

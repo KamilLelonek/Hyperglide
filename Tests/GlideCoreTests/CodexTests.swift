@@ -26,6 +26,14 @@ final class FakeCodexServer: CodexChannel, @unchecked Sendable {
     private var _closed = false
     var results: [String: [String: Any]]
     var errors: [String: String] = [:]
+    /// The JSON-RPC code of the error reply to a method in `errors` (-32000 otherwise).
+    var errorCodes: [String: Int] = [:]
+    /// Only fails an `account/read` that asks to renew the session.
+    var failsOnlyRefresh = false
+    /// Never answered.
+    var silentMethods: Set<String> = []
+    /// The server closes its output instead of answering.
+    var exitMethods: Set<String> = []
     var turnScript: [Step]
 
     init(turnScript: [Step] = FakeCodexServer.replying("Hello"), results: [String: [String: Any]] = FakeCodexServer.defaultResults) {
@@ -35,7 +43,8 @@ final class FakeCodexServer: CodexChannel, @unchecked Sendable {
 
     static let defaultResults: [String: [String: Any]] = [
         "initialize": ["userAgent": "fake"],
-        "account/read": ["account": ["type": "chatgpt"], "requiresOpenaiAuth": true],
+        // The e-mail lets Glide tell that two requests used the same account.
+        "account/read": ["account": ["type": "chatgpt", "email": "test@example.com", "planType": "plus"], "requiresOpenaiAuth": true],
         "config/read": ["config": [
             "mcp_servers": ["blender": ["command": "x", "env": ["TOKEN": "secret-token"]], "computer-use": [:]],
             "plugins": ["browser@openai-bundled": [:]],
@@ -90,8 +99,11 @@ final class FakeCodexServer: CodexChannel, @unchecked Sendable {
         }
         guard !closed else { throw CodexFailure.processExited }
         guard let method = object["method"] as? String, let id = object["id"] else { return }
-        if let message = errors[method] {
-            push(["jsonrpc": "2.0", "id": id, "error": ["code": -32000, "message": message]])
+        if silentMethods.contains(method) { return }
+        if exitMethods.contains(method) { return queue.finish() }
+        let refreshes = (object["params"] as? [String: Any])?["refreshToken"] as? Bool ?? false
+        if let message = errors[method], !failsOnlyRefresh || refreshes {
+            push(["jsonrpc": "2.0", "id": id, "error": ["code": errorCodes[method] ?? -32000, "message": message] as [String: Any]])
             return
         }
         push(["jsonrpc": "2.0", "id": id, "result": results[method] ?? [:]])
@@ -476,7 +488,7 @@ final class CodexTransportTests: XCTestCase {
         let events = try await run(server)
         XCTAssertEqual(events, [.started, .text("He"), .text("llo"),
                                 .usage(HTTPUsage(input: 120, output: 7, cacheRead: 64)), .stopReason("end_turn"), .finished])
-        XCTAssertEqual(server.sentMethods, ["initialize", "initialized", "account/read", "config/read", "thread/start", "turn/start"])
+        XCTAssertEqual(server.sentMethods, ["initialize", "initialized", "config/read", "account/read", "thread/start", "turn/start"])
         let thread = try XCTUnwrap(server.params(of: "thread/start"))
         XCTAssertEqual(thread["ephemeral"] as? Bool, true)
         XCTAssertEqual(thread["baseInstructions"] as? String, "SYS")
@@ -616,7 +628,8 @@ final class CodexTransportTests: XCTestCase {
     func testAnRPCErrorFailsTheRequest() async {
         let server = FakeCodexServer()
         server.errors["thread/start"] = "unknown model foo"
-        await expectFailure(.turnFailed("thread/start: unknown model foo"), server)
+        await expectFailure(.requestRefused(method: "thread/start", code: -32000), server)
+        XCTAssertFalse(server.sentMethods.contains("turn/start"))
     }
 
     func testIdleTimeout() async {

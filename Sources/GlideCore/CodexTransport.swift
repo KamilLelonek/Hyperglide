@@ -15,6 +15,10 @@ struct CodexTurnRequest: Sendable {
     var idleTimeout: Duration
     /// Fails the request when it runs longer than this, whatever arrives.
     var totalTimeout: Duration
+    /// The account revision (`CodexAccountTracker.Snapshot.accountRevision`) the earlier conversation in
+    /// `input` belongs to. When Codex turns out to be signed in with another account, the request fails with
+    /// `accountChanged` before anything is sent. nil = no earlier conversation, or not checked.
+    var expectedAccountRevision: UInt64?
 }
 
 /// Runs model requests through a local `codex app-server` signed in with the user's ChatGPT account.
@@ -44,7 +48,8 @@ enum CodexTransport {
 
     /// Sends `plan` (Glide's system prompt and conversation) to Codex and reports the reply to `emit`, in
     /// the same events an HTTP stream produces. Called by `HTTPModelTransport.run` for `.codex`.
-    static func run(_ plan: HTTPModelRequestPlan, emit: (HTTPStreamEvent) -> Void) async throws {
+    static func run(_ plan: HTTPModelRequestPlan, expectedAccountRevision: UInt64? = nil,
+                    emit: (HTTPStreamEvent) -> Void) async throws {
         let config = plan.config
         let idle = max(config.requestTimeout, 5)
         let request = CodexTurnRequest(
@@ -53,7 +58,8 @@ enum CodexTransport {
             input: input(for: plan),
             effort: config.reasoningEffort,
             idleTimeout: .seconds(idle),
-            totalTimeout: .seconds(max(idle * 5, 300)))
+            totalTimeout: .seconds(max(idle * 5, 300)),
+            expectedAccountRevision: expectedAccountRevision)
         try await runTurn(request, launcher: launcher, emit: emit)
     }
 
@@ -102,70 +108,140 @@ enum CodexTransport {
         return [.text(text)] + input
     }
 
-    // MARK: Model list
+    // MARK: Session
 
-    /// The models the signed-in account can use (`model/list`), default first.
-    static func listModels(launcher: CodexLauncher = launcher) async throws -> [String] {
-        let channel = try launcher.launch()
-        defer { channel.close() }
-        return try await withTaskCancellationHandler {
-            let connection = CodexConnection(channel: channel, idleTimeout: .seconds(20), totalTimeout: .seconds(30))
-            _ = try await connection.request("initialize", CodexAppServer.initializeParams())
-            try channel.send(CodexAppServer.notificationLine(method: "initialized"))
-            let result = try await connection.request("model/list", ["includeHidden": false])
-            let entries = result["data"] as? [[String: Any]] ?? []
-            let sorted = entries.sorted { ($0["isDefault"] as? Bool ?? false) && !($1["isDefault"] as? Bool ?? false) }
-            return sorted.compactMap { $0["id"] as? String ?? $0["model"] as? String }
-        } onCancel: {
-            channel.close()
+    /// Codex has to answer each request that comes before the conversation within this long.
+    static let setupLimit: Duration = .seconds(20)
+
+    /// What is known once a server may be used.
+    struct Session {
+        var cwd: String
+        var mcpServers: [String]
+        var plugins: [String]
+        var accountRevision: UInt64
+    }
+
+    /// Takes a new server to the point where it may be used, in a fixed order: `initialize`, then the
+    /// configuration, then the account. A configuration that sends data elsewhere stops everything before
+    /// Codex touches the account; anything but a ChatGPT account stops before content or a model list.
+    private static func openSession(_ connection: CodexConnection, tracker: CodexAccountTracker,
+                                    refreshingSession: Bool) async throws -> Session {
+        _ = try await connection.request("initialize", CodexAppServer.initializeParams(), limit: setupLimit)
+        try connection.channel.send(CodexAppServer.notificationLine(method: "initialized"))
+
+        let cwd = (connection.channel as? CodexProcessChannel)?.workDirectory.path ?? NSTemporaryDirectory()
+        // Fails closed on a missing or malformed config: servers Glide can't name can't be switched off.
+        let names = try CodexAppServer.configuredNames(
+            inConfigRead: try await connection.request(CodexAppServer.configReadMethod, ["cwd": cwd], limit: setupLimit))
+
+        let refresh = refreshingSession || tracker.needsSessionRefresh
+        let account = try await readAccount(connection, tracker: tracker, refreshingSession: refresh)
+        try CodexAppServer.checkAccount(inAccountRead: account)
+        let revision = tracker.confirmed(CodexAccountIdentity(accountRead: account), refreshed: refresh)
+        connection.sessionConfirmed = true
+        return Session(cwd: cwd, mcpServers: names.mcpServers, plugins: names.plugins, accountRevision: revision)
+    }
+
+    private static func readAccount(_ connection: CodexConnection, tracker: CodexAccountTracker,
+                                    refreshingSession: Bool) async throws -> [String: Any] {
+        func read(refresh: Bool) async throws -> [String: Any] {
+            try await connection.request(CodexAppServer.accountReadMethod, ["refreshToken": refresh], limit: setupLimit)
+        }
+        guard refreshingSession else { return try await read(refresh: false) }
+        do {
+            return try await read(refresh: true)
+        } catch CodexFailure.requestRefused(_, -32602) {
+            // A CLI that can't be asked to renew the session still says who is signed in.
+            return try await read(refresh: false)
+        } catch CodexFailure.notSignedIn {
+            // Codex may keep the dead session and report its account to a read that doesn't renew it.
+            tracker.sessionRefused()
+            throw CodexFailure.notSignedIn
         }
     }
 
-    // MARK: One turn
-
-    /// Starts a server, signs in check, opens a locked-down ephemeral thread, runs one turn and ends the
-    /// server. Text arrives as `.text` events as it streams; `.finished` once the turn completed.
-    static func runTurn(_ request: CodexTurnRequest, launcher: CodexLauncher,
-                        emit: (HTTPStreamEvent) -> Void) async throws {
+    /// Starts a server, opens a session and runs `body` on it; always ends the server. What the session or
+    /// `body` proves about the CLI and the account goes to `tracker`.
+    static func withSession<T>(launcher: CodexLauncher, tracker: CodexAccountTracker, refreshingSession: Bool = false,
+                               idleTimeout: Duration = setupLimit, totalTimeout: Duration = .seconds(30),
+                               onCancel: @escaping @Sendable (CodexChannel) -> Void = { _ in },
+                               _ body: (CodexConnection, Session) async throws -> T) async throws -> T {
         try Task.checkCancellation()
-        let channel = try launcher.launch()
-        defer { channel.close() }
-        let ids = CodexTurnIDs()
+        let channel: CodexChannel
         do {
-            try await withTaskCancellationHandler {
-                let connection = CodexConnection(channel: channel, idleTimeout: request.idleTimeout,
-                                                 totalTimeout: request.totalTimeout)
-                try await drive(request, connection: connection, ids: ids, emit: emit)
+            channel = try launcher.launch()
+        } catch let failure as CodexFailure {
+            tracker.record(failure, sessionConfirmed: false)
+            throw failure
+        }
+        defer { channel.close() }
+        let connection = CodexConnection(channel: channel, idleTimeout: idleTimeout, totalTimeout: totalTimeout)
+        do {
+            return try await withTaskCancellationHandler {
+                let session = try await openSession(connection, tracker: tracker, refreshingSession: refreshingSession)
+                return try await body(connection, session)
             } onCancel: {
-                // Stop the model first (best effort), then end the process.
-                if let line = ids.interruptLine() { try? channel.send(line) }
+                onCancel(channel)
                 channel.close()
             }
         } catch {
             if Task.isCancelled { throw CancellationError() }
             if let failure = error as? CodexFailure {
-                // A turn may still be running on the server: stop it before the process goes.
-                if let line = ids.interruptLine() { try? channel.send(line) }
-                codexLog.error("Codex request failed: \(failure.logDescription, privacy: .public)")
+                tracker.record(failure, sessionConfirmed: connection.sessionConfirmed)
             }
             throw error
         }
     }
 
-    private static func drive(_ request: CodexTurnRequest, connection: CodexConnection, ids: CodexTurnIDs,
-                              emit: (HTTPStreamEvent) -> Void) async throws {
-        _ = try await connection.request("initialize", CodexAppServer.initializeParams())
-        try connection.channel.send(CodexAppServer.notificationLine(method: "initialized"))
+    // MARK: Model list
 
-        // Only a ChatGPT sign-in: an API key, Bedrock or Google Cloud account fails here, before any content.
-        try CodexAppServer.checkAccount(inAccountRead: try await connection.request("account/read", [:]))
+    /// The models the signed-in account can use (`model/list`), default first. Codex lists models without an
+    /// account too, so the list is only asked for once the account is confirmed.
+    static func listModels(launcher: CodexLauncher = launcher, tracker: CodexAccountTracker = .shared) async throws -> [String] {
+        try await withSession(launcher: launcher, tracker: tracker) { connection, _ in
+            let result = try await connection.request("model/list", ["includeHidden": false], limit: setupLimit)
+            let entries = result["data"] as? [[String: Any]] ?? []
+            let sorted = entries.sorted { ($0["isDefault"] as? Bool ?? false) && !($1["isDefault"] as? Bool ?? false) }
+            return sorted.compactMap { $0["id"] as? String ?? $0["model"] as? String }
+        }
+    }
 
-        let cwd = (connection.channel as? CodexProcessChannel)?.workDirectory.path ?? NSTemporaryDirectory()
-        // Fails closed on a missing or malformed config: servers Glide can't name can't be switched off.
-        let names = try CodexAppServer.configuredNames(inConfigRead: try await connection.request("config/read", ["cwd": cwd]))
+    // MARK: One turn
+
+    /// Opens a session, then a locked-down ephemeral thread, runs one turn and ends the server. Text arrives
+    /// as `.text` events as it streams; `.finished` once the turn completed.
+    static func runTurn(_ request: CodexTurnRequest, launcher: CodexLauncher, tracker: CodexAccountTracker = .shared,
+                        emit: (HTTPStreamEvent) -> Void) async throws {
+        let ids = CodexTurnIDs()
+        // Stop the model first (best effort), then end the process.
+        let interrupt: @Sendable (CodexChannel) -> Void = { channel in
+            if let line = ids.interruptLine() { try? channel.send(line) }
+        }
+        do {
+            try await withSession(launcher: launcher, tracker: tracker, idleTimeout: request.idleTimeout,
+                                  totalTimeout: request.totalTimeout, onCancel: interrupt) { connection, session in
+                do {
+                    try await drive(request, connection: connection, session: session, ids: ids, emit: emit)
+                } catch let failure as CodexFailure {
+                    // A turn may still be running on the server: stop it before the process goes.
+                    if !Task.isCancelled { interrupt(connection.channel) }
+                    throw failure
+                }
+            }
+        } catch let failure as CodexFailure {
+            codexLog.error("Codex request failed: \(failure.logDescription, privacy: .public)")
+            throw failure
+        }
+    }
+
+    private static func drive(_ request: CodexTurnRequest, connection: CodexConnection, session: Session,
+                              ids: CodexTurnIDs, emit: (HTTPStreamEvent) -> Void) async throws {
+        if let expected = request.expectedAccountRevision, expected != session.accountRevision {
+            throw CodexFailure.accountChanged
+        }
         let thread = try await connection.request("thread/start", CodexAppServer.threadStartParams(
-            model: request.model, baseInstructions: request.baseInstructions, cwd: cwd,
-            mcpServers: names.mcpServers, plugins: names.plugins))
+            model: request.model, baseInstructions: request.baseInstructions, cwd: session.cwd,
+            mcpServers: session.mcpServers, plugins: session.plugins))
         // The thread exists but nothing was sent yet: a substituted model or a project instruction file
         // stops the request here.
         let threadID = try CodexAppServer.checkThreadStart(thread, model: request.model,
@@ -214,6 +290,8 @@ final class CodexTurnIDs: @unchecked Sendable {
 final class CodexConnection {
     let channel: CodexChannel
     let idleTimeout: Duration
+    /// `account/read` found a ChatGPT account on this connection.
+    var sessionConfirmed = false
     private let deadline: ContinuousClock.Instant
     private let totalSeconds: Int
     private var nextID = 1
@@ -226,12 +304,16 @@ final class CodexConnection {
     }
 
     /// The next JSON-RPC message (other lines are skipped). Throws `processExited` at the end of the output,
-    /// `timedOut` past either limit.
-    func next() async throws -> CodexMessage {
+    /// `timedOut` past either limit, or past `limit` after `start` when there is one.
+    func next(limit: Duration? = nil, since start: ContinuousClock.Instant = .now) async throws -> CodexMessage {
         while true {
             let now = ContinuousClock.now
             guard now < deadline else { throw CodexFailure.timedOut(seconds: totalSeconds) }
-            let remaining = now.duration(to: deadline)
+            var remaining = now.duration(to: deadline)
+            if let limit {
+                guard now < start + limit else { throw CodexFailure.timedOut(seconds: Int(limit.components.seconds)) }
+                remaining = min(remaining, now.duration(to: start + limit))
+            }
             guard let line = try await channel.nextLine(timeout: min(idleTimeout, remaining)) else {
                 try Task.checkCancellation()
                 throw CodexFailure.processExited
@@ -240,19 +322,20 @@ final class CodexConnection {
         }
     }
 
-    /// Sends a request and waits for its reply. Notifications that arrive first go to `onNotification`;
-    /// server requests are rejected.
-    func request(_ method: String, _ params: [String: Any],
+    /// Sends a request and waits for its reply, at most `limit` (whatever else arrives). Notifications that
+    /// arrive first go to `onNotification`; server requests are rejected.
+    func request(_ method: String, _ params: [String: Any], limit: Duration? = nil,
                  onNotification: (String, [String: Any]) throws -> Void = { _, _ in }) async throws -> [String: Any] {
         let id = nextID
         nextID += 1
+        let start = ContinuousClock.now
         try channel.send(CodexAppServer.requestLine(id: id, method: method, params: params))
         while true {
-            switch try await next() {
+            switch try await next(limit: limit, since: start) {
             case let .response(replyID, result) where replyID == id:
                 return result
-            case let .errorResponse(replyID, _, message) where replyID == id:
-                throw CodexTurnState.failure(rpcMethod: method, message: message)
+            case let .errorResponse(replyID, code, message) where replyID == id:
+                throw CodexTurnState.failure(rpcMethod: method, code: code, message: message)
             case let .request(requestID, requestMethod):
                 try reject(requestID, method: requestMethod)
             case let .notification(name, notificationParams):
@@ -382,19 +465,37 @@ final class CodexTurnState {
         }
     }
 
-    /// A JSON-RPC error reply to `rpcMethod`.
-    static func failure(rpcMethod: String, message: String) -> CodexFailure {
-        let lowered = message.lowercased()
-        if lowered.contains("not logged in") || lowered.contains("unauthorized") || lowered.contains("login") {
-            return .notSignedIn
+    /// A JSON-RPC error reply to `rpcMethod`. The server's message only helps to tell the cases apart.
+    static func failure(rpcMethod: String, code: Int?, message: String) -> CodexFailure {
+        // Codex answers a method it doesn't know with -32600 and a list of those it does, so the variant it
+        // names has to be exactly this method.
+        if code == -32601 || (code == -32600 && message.contains("unknown variant `\(rpcMethod)`")) {
+            return .unsupportedMethod(rpcMethod)
         }
-        return .turnFailed("\(rpcMethod): \(shortened(message))")
+        // Neither of these depends on the account: an error there is never a missing sign-in.
+        guard rpcMethod != "initialize", rpcMethod != CodexAppServer.configReadMethod else {
+            return .requestRefused(method: rpcMethod, code: code)
+        }
+        let lowered = message.lowercased()
+        if lowered.contains("not logged in") || lowered.contains("unauthorized") { return .notSignedIn }
+        return .requestRefused(method: rpcMethod, code: code)
     }
 
-    /// The first line of a server message, at most 300 characters.
+    /// The first line of a server message, at most 300 characters, without addresses, e-mails and tokens.
     static func shortened(_ message: String) -> String {
-        let line = message.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        var line = message.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        for pattern in privatePatterns {
+            line = line.replacingOccurrences(of: pattern, with: "[…]", options: [.regularExpression, .caseInsensitive])
+        }
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         return trimmed.count > 300 ? String(trimmed.prefix(300)) + "…" : trimmed
     }
+
+    private static let privatePatterns = [
+        #"[a-z][a-z0-9+.\-]*://\S+"#,
+        #"[^\s@<>"'(]+@[^\s@<>"')]+"#,
+        #"\bbearer\s+\S+"#,
+        #"\b(sk|sess|rt)[-_][a-z0-9_\-]{6,}"#,
+        #"[a-z0-9_\-.]{32,}"#,
+    ]
 }

@@ -154,7 +154,7 @@ public enum CodexAppServer {
     /// Fails closed: a result without a `config` object, or with `mcp_servers` / `plugins` that aren't
     /// objects, throws instead of passing for a configuration without servers, since the servers it would
     /// hide could not be switched off by name. A config that points the OpenAI provider or the ChatGPT
-    /// backend somewhere else also throws.
+    /// backend somewhere else, or gives the provider its own credentials, also throws.
     static func configuredNames(inConfigRead result: [String: Any]) throws -> (mcpServers: [String], plugins: [String]) {
         guard let config = result["config"] as? [String: Any] else {
             throw CodexFailure.protocolError("config/read without a config")
@@ -167,19 +167,67 @@ public enum CodexAppServer {
         if let base = config["openai_base_url"], !(base is NSNull) {
             throw CodexFailure.foreignEndpoint("openai_base_url")
         }
-        if let base = config["chatgpt_base_url"], !(base is NSNull) {
-            guard let string = base as? String, URL(string: string)?.host == "chatgpt.com",
-                  URL(string: string)?.scheme == "https" else { throw CodexFailure.foreignEndpoint("chatgpt_base_url") }
+        if let base = config["chatgpt_base_url"], !(base is NSNull), !isChatGPTBackend(base) {
+            throw CodexFailure.foreignEndpoint("chatgpt_base_url")
         }
+        if let provider = config["model_provider"], !(provider is NSNull), provider as? String != "openai" {
+            throw CodexFailure.foreignEndpoint("model_provider")
+        }
+        try checkOpenAIProvider(config["model_providers"])
         return (try names("mcp_servers"), try names("plugins"))
     }
+
+    /// Refuses an override of the built-in `openai` provider that changes where requests go or what they
+    /// authenticate with. Other providers are never used (`model_provider` is `openai`).
+    private static func checkOpenAIProvider(_ providers: Any?) throws {
+        guard let providers, !(providers is NSNull) else { return }
+        guard let table = providers as? [String: Any] else {
+            throw CodexFailure.protocolError("config/read: model_providers isn't a table")
+        }
+        guard let entry = table["openai"], !(entry is NSNull) else { return }
+        guard let openAI = entry as? [String: Any] else {
+            throw CodexFailure.protocolError("config/read: model_providers.openai isn't a table")
+        }
+        if let base = openAI["base_url"], !(base is NSNull), !isChatGPTBackend(base) {
+            throw CodexFailure.foreignEndpoint("model_providers.openai.base_url")
+        }
+        for key in ["env_key", "experimental_bearer_token", "auth"] {
+            if let value = openAI[key], !(value is NSNull) { throw CodexFailure.foreignEndpoint("model_providers.openai.\(key)") }
+        }
+        // Headers that replace the ChatGPT sign-in or its workspace; others are harmless.
+        for key in ["http_headers", "env_http_headers"] {
+            guard let value = openAI[key], !(value is NSNull) else { continue }
+            guard let headers = value as? [String: Any] else {
+                throw CodexFailure.protocolError("config/read: model_providers.openai.\(key) isn't a table")
+            }
+            if headers.keys.contains(where: { ["authorization", "chatgpt-account-id"].contains($0.lowercased()) }) {
+                throw CodexFailure.foreignEndpoint("model_providers.openai.\(key)")
+            }
+        }
+    }
+
+    /// Whether `value` is an https address on exactly chatgpt.com: no user or password, the default port.
+    static func isChatGPTBackend(_ value: Any) -> Bool {
+        guard let string = value as? String,
+              // User data, and characters URL parsers disagree about.
+              !string.unicodeScalars.contains(where: { $0 == "@" || $0 == "\\" || $0.value <= 0x20 || $0.value == 0x7F }),
+              let url = URLComponents(string: string) else { return false }
+        return url.scheme?.lowercased() == "https" && url.percentEncodedHost?.lowercased() == "chatgpt.com"
+            && url.user == nil && url.password == nil && (url.port == nil || url.port == 443)
+    }
+
+    static let configReadMethod = "config/read"
+    static let accountReadMethod = "account/read"
 
     /// Checks an `account/read` result before anything is sent: only a ChatGPT sign-in passes. No account,
     /// or an API key, Amazon Bedrock or Google Cloud account (whatever `requiresOpenaiAuth` says), throws.
     static func checkAccount(inAccountRead result: [String: Any]) throws {
         guard let account = result["account"] as? [String: Any] else { throw CodexFailure.notSignedIn }
-        let type = account["type"] as? String ?? "unknown"
-        guard type == "chatgpt" else { throw CodexFailure.notChatGPTAccount(type) }
+        let type = account["type"] as? String
+        guard type != "chatgpt" else { return }
+        // The type ends up in logs: only names Glide knows.
+        let known = type.flatMap { ["apiKey", "amazonBedrock", "gcp"].contains($0) ? $0 : nil }
+        throw CodexFailure.notChatGPTAccount(known ?? "unknown")
     }
 
     /// Checks a `thread/start` result before the turn: the thread must run exactly `model` on the OpenAI
@@ -378,8 +426,14 @@ public enum CodexFailure: Error, LocalizedError, Equatable, Sendable {
     case serverRequest(String)
     /// The server broke the protocol (a method name or a short reason; never content).
     case protocolError(String)
-    /// The turn failed; Codex's own message, shortened.
+    /// The turn failed; Codex's own message, shortened and without addresses, e-mails or tokens.
     case turnFailed(String)
+    /// The server answered a request with an error: the method and JSON-RPC code, never its message.
+    case requestRefused(method: String, code: Int?)
+    /// The server doesn't know a method Glide needs: the CLI is too old.
+    case unsupportedMethod(String)
+    /// Codex is signed in with another account than the conversation was held with: nothing was sent.
+    case accountChanged
     /// The model answered with nothing.
     case emptyReply
     /// `CodexMedia.analyze` got no media or media in the wrong format.
@@ -425,6 +479,12 @@ public enum CodexFailure: Error, LocalizedError, Equatable, Sendable {
             return L10n.format("codex.error.protocol_error", reason)
         case let .turnFailed(message):
             return L10n.format("codex.error.turn_failed", message)
+        case let .requestRefused(method, code):
+            return L10n.format("codex.error.request_refused", method, code.map(String.init) ?? "?")
+        case .unsupportedMethod:
+            return L10n.tr("codex.error.update_required")
+        case .accountChanged:
+            return L10n.tr("codex.error.account_changed")
         case .emptyReply:
             return L10n.tr("codex.error.empty_reply")
         case let .invalidMedia(reason):
@@ -450,6 +510,9 @@ public enum CodexFailure: Error, LocalizedError, Equatable, Sendable {
         case let .serverRequest(method): return "server request (\(method))"
         case let .protocolError(reason): return "protocol error (\(reason))"
         case .turnFailed: return "turn failed"
+        case let .requestRefused(method, code): return "request refused (\(method), \(code.map(String.init) ?? "no code"))"
+        case let .unsupportedMethod(method): return "unsupported method (\(method))"
+        case .accountChanged: return "account changed"
         case .emptyReply: return "empty reply"
         case .invalidMedia: return "invalid media"
         }

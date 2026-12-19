@@ -136,7 +136,14 @@ protocol PanelDelegate: AnyObject {
     func panelCancelledVoice()
     func panelRequestedNewConversation()
     func panelRequestedSettings()
+    func panelRequestedAISetup()
     func panelSelectedModel(_ modelID: String)
+}
+
+extension PanelDelegate {
+    func panelRequestedAISetup() {
+        panelRequestedSettings()
+    }
 }
 
 /// The floating command bar. Also the agent loop's `AgentUI`.
@@ -157,6 +164,10 @@ protocol PanelPresenting: AgentUI {
     func setModel(_ modelID: String)
     /// A persistent hint such as "Claude Code isn't signed in — run `claude auth login`"; nil to clear.
     func setSetupHint(_ text: String?)
+    /// Persistent setup hint with an optional action button (e.g. "Choose AI" when AI setup was skipped).
+    func setSetupHint(_ text: String?, actionTitle: String?, action: (() -> Void)?)
+    /// Restores `text` into the composer field when a send/retry was blocked, unless the user already typed a newer draft.
+    func preserveDraftIfEmpty(_ text: String)
     /// Words the recognizer committed: shown while the task starts (idle), or added as a follow-up (busy).
     func voiceCommitted(_ text: String)
     /// Shows the transcribing row while final on-device speech recognition finishes after mic stop.

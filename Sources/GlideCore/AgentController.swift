@@ -109,6 +109,12 @@ public final class AgentController: ActionExecutorDelegate {
     private var needsRestart = false
     /// The settings the current CLI process was launched with (nil if unknown).
     private var launchSettings: AgentSettings?
+    /// The task's instruction, while its first message is the only one sent: if the session refuses that because
+    /// the account changed, the user gets the text back. It is never sent to the new account by itself.
+    private var returnableInstruction: String?
+
+    /// The connection a running task was started with; its key and address must not change until it ends.
+    public var connectionInUse: ConnectionIdentity? { phase.isBusy ? launchSettings?.connection : nil }
 
     static let staleConversationInterval: TimeInterval = 15 * 60
     /// Every turn re-reads the whole conversation (a full <screen> per turn), so a long one slows
@@ -170,6 +176,7 @@ public final class AgentController: ActionExecutorDelegate {
 
     /// Spawns the CLI ahead of the first task (costs no tokens).
     public func prewarm() {
+        guard settings().aiActivated else { return }
         guard !session.isRunning else { return }
         do {
             try startPrewarmed()
@@ -211,6 +218,7 @@ public final class AgentController: ActionExecutorDelegate {
         batchFailure = nil
         clearSteer()
         unsentTaskInstruction = nil
+        returnableInstruction = nil
         taskAwaitsCLI = false
         phaseBeforeConfirm = nil
         if turnInFlight {
@@ -409,6 +417,17 @@ public final class AgentController: ActionExecutorDelegate {
             }
         }
         lastInstantScroll = nil // "again" after a model task is not about the old scroll.
+        let current = settings()
+        guard current.aiActivated else {
+            if phase != .idle {
+                phase = .idle
+                ui.agentActivity(nil)
+            }
+            _ = executor.takeFeedback()
+            ui.agentNeedsAISetup(for: instruction)
+            perf.finishAgent(.refused)
+            return
+        }
         generation += 1
         cancelLook()
         let gen = generation
@@ -420,6 +439,7 @@ public final class AgentController: ActionExecutorDelegate {
         taskAwaitsCLI = false
         executor.isPaused = false
         unsentTaskInstruction = instruction
+        returnableInstruction = nil
         ui.agentTaskStarted(instruction)
 
         phase = session.isRunning ? .thinking : .starting
@@ -449,7 +469,8 @@ public final class AgentController: ActionExecutorDelegate {
     private func launchForTask(_ current: AgentSettings) throws {
         let wasRunning = session.isRunning
         let stale = lastActivity.map { Date().timeIntervalSince($0) > Self.staleConversationInterval } ?? false
-        let launchedDifferently = launchSettings.map { !Self.sameLaunchSettings($0, current) } ?? false
+        // Unknown launch settings: nothing says the running conversation was held with this connection.
+        let launchedDifferently = launchSettings.map { !Self.sameLaunchSettings($0, current) } ?? true
         if wasRunning && (needsRestart || stale || launchedDifferently || conversationIsTooLong) {
             try session.restart(config: nil)
             resetConversation()
@@ -810,9 +831,14 @@ public final class AgentController: ActionExecutorDelegate {
         screenForGate = gateScreen
 
         switch outgoing {
-        case .task: unsentTaskInstruction = nil
-        case .steer: pendingSteer = nil
-        case .continuation, .formatReminder: break
+        case .task:
+            returnableInstruction = unsentTaskInstruction
+            unsentTaskInstruction = nil
+        case .steer:
+            returnableInstruction = nil
+            pendingSteer = nil
+        case .continuation, .formatReminder:
+            returnableInstruction = nil
         }
         parser.reset()
         turn = TurnState(sentAt: ContinuousClock.now, perceptionMs: perceptionMs, settleMs: settleMs)
@@ -1096,7 +1122,10 @@ public final class AgentController: ActionExecutorDelegate {
         // result isn't flagged as one.
         let onlyCLINotice = !(finished.syntheticText ?? "").isEmpty && !finished.hadValidOutput && finished.invalid.isEmpty
         if result.isError || onlyCLINotice {
+            let unsent = result.terminalReason == TurnResult.connectionChangedReason ? returnableInstruction : nil
+            if result.terminalReason == TurnResult.connectionChangedReason { needsRestart = true }
             failTurn(result, syntheticText: finished.syntheticText)
+            if let unsent { ui.agentInstructionNotSent(unsent) }
             return
         }
 
@@ -1269,7 +1298,7 @@ public final class AgentController: ActionExecutorDelegate {
         let synthetic = syntheticText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         // An API model (HTTPModelSession): its message names the provider and what to fix. Provider details
         // in it ("requested 140123 tokens", "authorization") must not turn it into a Claude Code sign-in error.
-        if result.terminalReason == TurnResult.modelAPIErrorReason {
+        if result.terminalReason == TurnResult.modelAPIErrorReason || result.terminalReason == TurnResult.connectionChangedReason {
             let text = (result.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             endTaskWithError(text.isEmpty ? (synthetic.isEmpty ? L10n.tr("agent.error.generic_model") : synthetic) : text)
             return
@@ -1308,6 +1337,7 @@ public final class AgentController: ActionExecutorDelegate {
         executor.isPaused = false
         clearSteer()
         unsentTaskInstruction = nil
+        returnableInstruction = nil
         taskAwaitsCLI = false
         phaseBeforeConfirm = nil
         ui.agentError(message)
@@ -1352,9 +1382,10 @@ public final class AgentController: ActionExecutorDelegate {
         }
     }
 
+    /// Whether a conversation launched with `a` may go on with `b`.
     static func sameLaunchSettings(_ a: AgentSettings, _ b: AgentSettings) -> Bool {
         a.model == b.model && a.effort == b.effort && a.customInstructions == b.customInstructions
-            && a.claudePath == b.claudePath
+            && a.claudePath == b.claudePath && ConnectionIdentity.continues(a.connection, b.connection)
     }
 
     private static func elapsedMilliseconds(since start: ContinuousClock.Instant?) -> Int? {

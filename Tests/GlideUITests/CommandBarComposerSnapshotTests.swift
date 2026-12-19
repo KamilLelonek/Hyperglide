@@ -18,7 +18,7 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
         func panelCancelledVoice() {}
         func panelRequestedNewConversation() {}
         func panelRequestedSettings() {}
-        func panelSelectedModel(_ modelID: String) { settings.model = modelID }
+        func panelSelectedModel(_ modelID: String) { settings.activateAI(model: modelID) }
     }
 
     override func tearDown() {
@@ -43,7 +43,7 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
         suite = "app.glide.tests.hybrid-\(UUID().uuidString)"
         let settings = AppSettings(defaults: UserDefaults(suiteName: suite)!)
         settings.hybridBar = true
-        settings.model = "sonnet"
+        settings.activateAI(model: "sonnet")
         settings.effort = "medium"
         settings.voiceCommitPause = 1.5
         NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
@@ -168,7 +168,7 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
         suite = "app.glide.tests.composer-snap-\(UUID().uuidString)"
         let settings = AppSettings(defaults: UserDefaults(suiteName: suite)!)
         settings.hybridBar = false
-        settings.model = "sonnet"
+        settings.activateAI(model: "sonnet")
         settings.effort = "medium"
         settings.voiceCommitPause = 1.5
         let panel = CommandPanelController(settings: settings, offscreen: true)

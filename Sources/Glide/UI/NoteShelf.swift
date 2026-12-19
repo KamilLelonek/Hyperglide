@@ -11,18 +11,44 @@ final class NoteShelf: NSObject, ObservableObject {
     @Published var problem: String?
     @Published var copiedID: UUID?
     let archive: NoteArchive
+    private let studioMode: GlideStudioMode
+    private let offscreen: Bool
     private let read: @MainActor (ClipNote.Kind) async throws -> NoteCapture.Contents
     private var window: NSWindow?
     private var localizationCancellable: AnyCancellable?
+    private var captureCancellable: AnyCancellable?
 
-    convenience init(settings: AppSettings, screenCapture: PerceptionScreenCapture? = nil) {
+    convenience init(settings: AppSettings,
+                     screenCapture: PerceptionScreenCapture? = nil,
+                     studioMode: GlideStudioMode? = nil,
+                     offscreen: Bool = false) {
         let capture = screenCapture ?? NoteCapture.sharedScreenCapture
-        self.init(archive: NoteArchive()) { try await NoteCapture.read($0, settings: settings, screenCapture: capture) }
+        self.init(archive: NoteArchive(), studioMode: studioMode, offscreen: offscreen) {
+            try await NoteCapture.read($0, settings: settings, screenCapture: capture)
+        }
     }
 
-    init(archive: NoteArchive, read: @escaping @MainActor (ClipNote.Kind) async throws -> NoteCapture.Contents) {
+    init(archive: NoteArchive,
+         studioMode: GlideStudioMode? = nil,
+         offscreen: Bool = false,
+         read: @escaping @MainActor (ClipNote.Kind) async throws -> NoteCapture.Contents) {
         self.archive = archive
+        self.studioMode = studioMode ?? .shared
+        self.offscreen = offscreen
         self.read = read
+        super.init()
+        captureCancellable = self.studioMode.$showNoteShelfInCapture
+            .removeDuplicates()
+            .sink { [weak self] allowed in
+                self?.applyCaptureVisibility(allowed: allowed)
+            }
+    }
+
+    var windowSharingTypeForTesting: NSWindow.SharingType? { window?.sharingType }
+    var isWindowOpenForTesting: Bool { window != nil }
+
+    func closeWindowForTesting() {
+        window?.close()
     }
 
     var filtered: [ClipNote] { notes.filter { $0.matches(query) } }
@@ -80,6 +106,14 @@ final class NoteShelf: NSObject, ObservableObject {
         copiedID = note.id
     }
 
+    private func applyCaptureVisibility(allowed: Bool) {
+        guard let window else { return }
+        let target: NSWindow.SharingType = allowed ? .readOnly : .none
+        if window.sharingType != target {
+            window.sharingType = target
+        }
+    }
+
     private func showWindow() {
         if window == nil {
             let frame = NSRect(x: 0, y: 0, width: 800, height: 526)
@@ -92,7 +126,6 @@ final class NoteShelf: NSObject, ObservableObject {
             }
             window.backgroundColor = SettingsTheme.nsCanvas
             window.isReleasedWhenClosed = false
-            window.sharingType = .none
             let host = NSHostingView(rootView: NoteShelfView(shelf: self))
             host.sizingOptions = [.minSize]
             window.contentView = host
@@ -100,8 +133,15 @@ final class NoteShelf: NSObject, ObservableObject {
             window.delegate = self
             self.window = window
         }
-        NSApp.activate()
-        window?.makeKeyAndOrderFront(nil)
+        applyCaptureVisibility(allowed: studioMode.showNoteShelfInCapture)
+        if offscreen {
+            window?.alphaValue = 0
+            window?.ignoresMouseEvents = true
+            window?.orderFrontRegardless()
+        } else {
+            NSApp.activate()
+            window?.makeKeyAndOrderFront(nil)
+        }
     }
 }
 

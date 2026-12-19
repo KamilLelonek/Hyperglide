@@ -185,7 +185,10 @@ final class AstraClipPolicyTests: XCTestCase {
 
     func testPinnedCodexConfigNeverReadsAKey() {
         var asked: [String] = []
-        let key: (String) -> String = { asked.append($0); return "sk-test" }
+        let key: (String, URL) -> String = { presetID, address in
+            asked.append("\(presetID) \(address.host ?? "")")
+            return "sk-test"
+        }
         let codex = ModelPreset.codex.makeConfig(model: "gpt-6.3-astra", systemPrompt: "", baseURL: nil)
         let pinnedCodex = AppSettings.pinnedConfig(codex, presetID: "codex", key: key)
         XCTAssertEqual(pinnedCodex.apiKey, "")
@@ -194,7 +197,7 @@ final class AstraClipPolicyTests: XCTestCase {
         let openai = ModelPreset.openai.makeConfig(model: "gpt-x", systemPrompt: "", baseURL: nil)
         let pinnedOpenAI = AppSettings.pinnedConfig(openai, presetID: "openai", key: key)
         XCTAssertEqual(pinnedOpenAI.apiKey, "sk-test")
-        XCTAssertEqual(asked, ["openai"], "other providers still read a replaced key")
+        XCTAssertEqual(asked, ["openai api.openai.com"], "other providers still read a replaced key")
         XCTAssertEqual(pinnedOpenAI.model, "gpt-x")
     }
 

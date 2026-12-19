@@ -20,7 +20,7 @@ final class NewThreadAcceptanceTests: XCTestCase {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         settings = AppSettings(defaults: UserDefaults(suiteName: suite)!)
-        settings.model = "openrouter/openai/gpt-5.4-mini"
+        settings.activateAI(model: "openrouter/openai/gpt-5.4-mini")
         settings.effort = "high"
         stubProtocolID = UUID().uuidString
     }

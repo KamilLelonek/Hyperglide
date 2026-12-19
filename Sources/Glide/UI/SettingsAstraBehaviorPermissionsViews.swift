@@ -115,7 +115,7 @@ struct SettingsAstraClipsSectionView: View {
     private func perform(_ action: SettingsAstraClipSummary.QuickAction) {
         switch action {
         case .switchToAstra:
-            settings.model = AppSettings.astraClipModelID
+            settings.activateAI(model: AppSettings.astraClipModelID)
         case .enableScreenshots:
             settings.screenshotPolicy = .auto
         case .enableCodexImages:
@@ -130,10 +130,28 @@ struct SettingsAstraClipsSectionView: View {
 struct SettingsBehaviorSectionView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var loginItem: LoginItemController
-    @ObservedObject private var studio = GlideStudioMode.shared
+    @ObservedObject var studio: GlideStudioMode
     @ObservedObject private var l10n = AppLocalization.shared
 
     private static let defaultScreenshotWidths = [1024, 1280, 1568]
+
+    init(settings: AppSettings, loginItem: LoginItemController, studio: GlideStudioMode? = nil) {
+        self.settings = settings
+        self.loginItem = loginItem
+        self.studio = studio ?? .shared
+    }
+
+    static func recordingFooterKey(allowCapture: Bool) -> String {
+        allowCapture
+            ? "settings.behavior.recording_show_bar_footer_on"
+            : "settings.behavior.recording_show_bar_footer_off"
+    }
+
+    static func recordingNotesFooterKey(allowCapture: Bool) -> String {
+        allowCapture
+            ? "settings.behavior.recording_notes_footer_on"
+            : "settings.behavior.recording_notes_footer_off"
+    }
 
     var body: some View {
         Form {
@@ -156,6 +174,19 @@ struct SettingsBehaviorSectionView: View {
                 .pickerStyle(.segmented)
             } footer: {
                 SettingsFooterText(l10n.tr("settings.behavior.bar_footer"))
+            }
+            Section {
+                Toggle(l10n.tr("settings.behavior.recording_show_bar_toggle"), isOn: $studio.showCommandBarInCapture)
+                    .accessibilityLabel(l10n.tr("settings.behavior.recording_show_bar_toggle"))
+                    .accessibilityHint(l10n.tr(Self.recordingFooterKey(allowCapture: studio.showCommandBarInCapture)))
+                SettingsFooterText(l10n.tr(Self.recordingFooterKey(allowCapture: studio.showCommandBarInCapture)))
+                Toggle(l10n.tr("settings.behavior.recording_notes_toggle"), isOn: $studio.showNoteShelfInCapture)
+                    .accessibilityLabel(l10n.tr("settings.behavior.recording_notes_toggle"))
+                    .accessibilityHint(l10n.tr(Self.recordingNotesFooterKey(allowCapture: studio.showNoteShelfInCapture)))
+            } header: {
+                Text(l10n.tr("settings.behavior.recording_header"))
+            } footer: {
+                SettingsFooterText(l10n.tr(Self.recordingNotesFooterKey(allowCapture: studio.showNoteShelfInCapture)))
             }
             Section {
                 Toggle(l10n.tr("settings.behavior.launch_at_login"), isOn: Binding(

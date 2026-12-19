@@ -189,4 +189,119 @@ final class NoteShelfTests: XCTestCase {
             try png.write(to: url.appendingPathComponent("notes.png"))
         }
     }
+
+    func testNoteShelfCaptureConsentAppliesOnOpenLiveCloseReopenAndPresentationModeWithoutAutoOpening() async throws {
+        let domain = "glide.notes.capture.test-\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: domain) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        let mode = GlideStudioMode(defaults: defaults)
+        let shelf = NoteShelf(archive: archive, studioMode: mode, offscreen: true) { _ in
+            XCTFail("No capture")
+            return .init()
+        }
+        defer { shelf.closeWindowForTesting() }
+
+        XCTAssertFalse(mode.showNoteShelfInCapture)
+        XCTAssertFalse(mode.showCommandBarInCapture)
+        XCTAssertFalse(shelf.isWindowOpenForTesting)
+        XCTAssertNil(shelf.windowSharingTypeForTesting)
+
+        // Toggling capture consent while closed must never auto-open the NoteShelf window.
+        mode.showNoteShelfInCapture = true
+        XCTAssertFalse(shelf.isWindowOpenForTesting)
+        XCTAssertNil(shelf.windowSharingTypeForTesting)
+        mode.showNoteShelfInCapture = false
+
+        // Opening starts with .none when consent is off.
+        _ = try await shelf.perform(.show)
+        XCTAssertTrue(shelf.isWindowOpenForTesting)
+        XCTAssertEqual(shelf.windowSharingTypeForTesting, .some(NSWindow.SharingType.none))
+
+        // Command-bar consent and presentation mode do not expose NoteShelf.
+        mode.showCommandBarInCapture = true
+        mode.isManual = true
+        mode.isRecording = true
+        XCTAssertEqual(shelf.windowSharingTypeForTesting, .some(NSWindow.SharingType.none))
+        mode.showCommandBarInCapture = false
+        mode.isManual = false
+        mode.isRecording = false
+
+        // Live toggle updates open window between .readOnly and .none.
+        mode.showNoteShelfInCapture = true
+        XCTAssertEqual(shelf.windowSharingTypeForTesting, .readOnly)
+        mode.isManual = true
+        mode.isRecording = true
+        XCTAssertEqual(shelf.windowSharingTypeForTesting, .readOnly)
+        mode.isManual = false
+        mode.isRecording = false
+
+        mode.showNoteShelfInCapture = false
+        XCTAssertEqual(shelf.windowSharingTypeForTesting, .some(NSWindow.SharingType.none))
+        mode.showNoteShelfInCapture = true
+        XCTAssertEqual(shelf.windowSharingTypeForTesting, .readOnly)
+
+        // Closing and reopening preserves session consent and starts as .readOnly on reopen.
+        shelf.closeWindowForTesting()
+        XCTAssertFalse(shelf.isWindowOpenForTesting)
+        XCTAssertNil(shelf.windowSharingTypeForTesting)
+        XCTAssertTrue(mode.showNoteShelfInCapture)
+
+        _ = try await shelf.perform(.show)
+        XCTAssertTrue(shelf.isWindowOpenForTesting)
+        XCTAssertEqual(shelf.windowSharingTypeForTesting, .readOnly)
+
+        // Toggling off and reopening applies .none from creation.
+        mode.showNoteShelfInCapture = false
+        XCTAssertEqual(shelf.windowSharingTypeForTesting, .some(NSWindow.SharingType.none))
+        shelf.closeWindowForTesting()
+        _ = try await shelf.perform(.show)
+        XCTAssertEqual(shelf.windowSharingTypeForTesting, .some(NSWindow.SharingType.none))
+        shelf.closeWindowForTesting()
+    }
+
+    func testNoteShelfCaptureConsentIsSessionOnlyAndSettingsToggleRendersInPolishAndEnglish() throws {
+        addTeardownBlock { L10n.setSelection(.system) }
+        let domain = "glide.notes.settings.test-\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: domain) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+
+        let mode = GlideStudioMode(defaults: defaults)
+        XCTAssertNil(defaults.persistentDomain(forName: domain))
+        mode.showNoteShelfInCapture = true
+        XCTAssertNil(defaults.persistentDomain(forName: domain), "note shelf capture consent must not persist in UserDefaults")
+        XCTAssertFalse(GlideStudioMode(defaults: defaults).showNoteShelfInCapture)
+
+        XCTAssertEqual(SettingsBehaviorSectionView.recordingNotesFooterKey(allowCapture: false),
+                       "settings.behavior.recording_notes_footer_off")
+        XCTAssertEqual(SettingsBehaviorSectionView.recordingNotesFooterKey(allowCapture: true),
+                       "settings.behavior.recording_notes_footer_on")
+
+        for (lang, expectedToggle) in [
+            (InterfaceLanguage.polish, "Pokaż schowek z notatkami w nagraniach i transmisjach"),
+            (InterfaceLanguage.english, "Show Notes shelf in recordings & streams"),
+        ] {
+            let settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
+            settings.interfaceLanguage = lang
+            let loginItem = LoginItemController(service: InertLoginItemService())
+
+            XCTAssertEqual(L10n.tr("settings.behavior.recording_notes_toggle"), expectedToggle)
+            let offFooter = L10n.tr(SettingsBehaviorSectionView.recordingNotesFooterKey(allowCapture: false))
+            let onFooter = L10n.tr(SettingsBehaviorSectionView.recordingNotesFooterKey(allowCapture: true))
+            XCTAssertTrue(offFooter.localizedCaseInsensitiveContains("macOS"))
+            XCTAssertNotEqual(offFooter, onFooter)
+
+            for allowed in [false, true] {
+                mode.showNoteShelfInCapture = allowed
+                let host = NSHostingView(
+                    rootView: SettingsBehaviorSectionView(settings: settings, loginItem: loginItem, studio: mode)
+                        .environment(\.colorScheme, .dark)
+                )
+                host.frame = NSRect(x: 0, y: 0, width: 640, height: 640)
+                host.layoutSubtreeIfNeeded()
+                XCTAssertGreaterThan(host.fittingSize.width, 0)
+                XCTAssertGreaterThan(host.fittingSize.height, 0)
+            }
+            XCTAssertTrue(mode.showNoteShelfInCapture)
+        }
+    }
 }

@@ -8,9 +8,13 @@ struct SettingsAISectionView: View {
     @ObservedObject var keys: APIKeyStore
     @ObservedObject var providerState: UIProviderSetupState
     @ObservedObject private var l10n = AppLocalization.shared
+    @State private var codexStatus: CodexAccountStatus? = CodexAccountTracker.shared.snapshot.status
 
     var body: some View {
         Form {
+            if !settings.isAIActivated {
+                activationBannerSection
+            }
             providerSection
             if settings.apiPreset == nil {
                 claudeSection
@@ -18,8 +22,68 @@ struct SettingsAISectionView: View {
             customInstructionsSection
         }
         .settingsForm()
-        .onAppear(perform: resetProviderState)
+        .onAppear {
+            codexStatus = CodexAccountTracker.shared.snapshot.status
+            if settings.apiPreset == nil && claude.status == nil && !claude.isChecking {
+                claude.recheck()
+            }
+            resetProviderState()
+        }
         .onChange(of: settings.providerID) { _, _ in resetProviderState() }
+        .onReceive(NotificationCenter.default.publisher(for: CodexAccountTracker.didChange).receive(on: DispatchQueue.main)) { _ in
+            codexStatus = CodexAccountTracker.shared.snapshot.status
+        }
+    }
+
+    private var activationBannerSection: some View {
+        let canActivate = canExplicitlyActivateSelected
+        return Section {
+            SettingsStatusBanner(
+                symbol: "cpu",
+                tone: .accent,
+                headline: l10n.tr(settings.isAISkipped ? "onboarding.step1.skipped_title" : "onboarding.step1.unselected_title"),
+                detail: l10n.tr("app.hint.choose_ai"),
+                actionTitle: canActivate ? l10n.tr("onboarding.ai.use_model") : nil,
+                actionProminent: true,
+                onAction: canActivate ? {
+                    _ = Self.explicitlyActivateIfAllowed(
+                        settings: settings,
+                        keys: keys,
+                        claudeReady: claude.isReady,
+                        codexStatus: codexStatus
+                    )
+                } : nil
+            )
+        }
+    }
+
+    private var canExplicitlyActivateSelected: Bool {
+        Self.canExplicitlyActivate(
+            settings: settings,
+            keys: keys,
+            claudeReady: claude.isReady,
+            codexStatus: codexStatus
+        )
+    }
+
+    static func canExplicitlyActivate(settings: AppSettings, keys: APIKeyStore,
+                                      claudeReady: Bool, codexStatus: CodexAccountStatus?) -> Bool {
+        if let preset = settings.apiPreset {
+            guard settings.setupProblem(forModel: settings.model, keys: keys) == nil else { return false }
+            if preset.backend == .codex { return codexStatus == .chatGPT }
+            return true
+        }
+        return claudeReady
+    }
+
+    @discardableResult
+    static func explicitlyActivateIfAllowed(settings: AppSettings, keys: APIKeyStore,
+                                            claudeReady: Bool, codexStatus: CodexAccountStatus?) -> Bool {
+        guard canExplicitlyActivate(settings: settings, keys: keys, claudeReady: claudeReady, codexStatus: codexStatus) else {
+            return false
+        }
+        settings.activateAI(model: settings.model)
+        return true
     }
 
     private var providerSection: some View {

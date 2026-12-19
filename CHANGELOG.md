@@ -2,6 +2,14 @@
 
 All notable changes to Hyperglide, and to Glide before the fork took its own name, are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.6.0 Preview 3 (build 17) - 2026-12-19
+
+### Added
+
+- Separate options to show the command bar and the Notes shelf in recordings and streams (`Settings` -> `Behavior` -> `Recording & streaming`). Both are off by default and reset when you quit Hyperglide.
+- An option to skip AI setup.
+- A Codex account status check. Browser sign-in for Codex is not included in this preview.
+
 ## 0.5.1 - 2026-12-19
 
 ### Added

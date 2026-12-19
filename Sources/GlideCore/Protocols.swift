@@ -53,12 +53,19 @@ public struct AgentSettings: Sendable, Equatable {
     public var sparseElementThreshold: Int
     /// Run simple requests ("open Safari", "new tab") without a model turn (see `InstantCommands`).
     public var instantCommands: Bool
+    /// Whether an AI provider/model has been explicitly activated (or migrated from 0.5.1).
+    public var aiActivated: Bool
+    /// The service, server and account behind `model`. Another one starts a new conversation.
+    public var connection: ConnectionIdentity?
 
     public init(model: String = "haiku", effort: String = "low", maxStepsPerTask: Int = 40,
                 screenshotPolicy: ScreenshotPolicy = .auto, customInstructions: String = "",
                 claudePath: String = "", settleDelayMs: Int = 120, sparseElementThreshold: Int = 12,
-                instantCommands: Bool = true) {
+                instantCommands: Bool = true, aiActivated: Bool = true,
+                connection: ConnectionIdentity? = nil) {
         self.instantCommands = instantCommands
+        self.connection = connection
+        self.aiActivated = aiActivated
         self.model = model
         self.effort = effort
         self.maxStepsPerTask = maxStepsPerTask
@@ -218,10 +225,16 @@ public protocol AgentUI: AnyObject {
     func agentMetrics(_ metrics: TurnMetrics)
     /// A new task started (the panel may clear old messages).
     func agentTaskStarted(_ instruction: String)
+    /// Called when a prompt requires AI (not handled locally or by InstantCommands), but AI has not been activated yet.
+    func agentNeedsAISetup(for instruction: String)
+    /// The task ended with an error before this instruction was sent: keep the text, so the user can send it again.
+    func agentInstructionNotSent(_ instruction: String)
 }
 
 extension AgentUI {
     public func agentSaying(_ text: String?) {}
+    public func agentNeedsAISetup(for instruction: String) {}
+    public func agentInstructionNotSent(_ instruction: String) {}
 }
 
 /// The model backend: a long-lived `claude -p --input-format stream-json` process.
