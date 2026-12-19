@@ -18,6 +18,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let shortcuts: ShortcutCenter
     private let loginItem: LoginItemController
     private let navigation = SettingsNavigationModel()
+    private let aiCenter: AIProviderCenterState
     private var hasBeenShown = false
     private let autosavesFrame: Bool
 
@@ -25,21 +26,45 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     /// `shortcuts` registers changed shortcuts; nil (snapshots) accepts them without registering anything.
     init(settings: AppSettings, claudeStatus: @escaping () async -> ClaudeStatus, permissions: PermissionsProviding,
          shortcuts: ShortcutCenter? = nil, loginItem: LoginItemController? = nil,
+         keys: APIKeyStore? = nil,
+         codexStatusProvider: (@MainActor () -> CodexAccountStatus?)? = nil,
+         codexInstalledProvider: (@MainActor () -> Bool)? = nil,
+         makeProviderState: (@MainActor () -> UIProviderSetupState)? = nil,
          onLicenses: @escaping () -> Void = {}, autosavesFrame: Bool = true) {
         self.autosavesFrame = autosavesFrame
         permissionMonitor = UIPermissionMonitor(permissions: permissions)
-        self.claudeStatus = UIClaudeStatusModel(fetch: claudeStatus)
+        let claude = UIClaudeStatusModel(fetch: claudeStatus)
+        self.claudeStatus = claude
         self.audioDevices = AudioInputDeviceCatalog()
         let activeShortcuts = shortcuts ?? ShortcutCenter(settings: settings, registrar: InertHotKeyRegistrar())
         self.shortcuts = activeShortcuts
         let activeLoginItem = loginItem ?? LoginItemController(service: InertLoginItemService())
         self.loginItem = activeLoginItem
+        let resolvedKeys = keys ?? .shared
+        let resolvedCodexStatus = codexStatusProvider ?? { CodexAccountTracker.shared.snapshot.status }
+        let resolvedCodexInstalled = codexInstalledProvider ?? { AppSettings.codexLooksInstalled() }
+        let providerState = makeProviderState?() ?? UIProviderSetupState()
+        let center = AIProviderCenterState(
+            liveSettings: settings,
+            keys: resolvedKeys,
+            claude: claude,
+            providerState: providerState,
+            codexStatusProvider: resolvedCodexStatus,
+            codexInstalledProvider: resolvedCodexInstalled
+        )
+        self.aiCenter = center
         window = UIEditableWindow(
             contentRect: NSRect(origin: .zero, size: Self.defaultContentSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: true)
         super.init()
+
+        center.onCloseWindow = { [weak self] in self?.performWindowClose() }
+        center.onSwitchSection = { [weak self] section in
+            guard let self else { return }
+            self.navigation.select(section, canceling: self.shortcuts)
+        }
 
         window.title = SettingsBrand.wordmark
         window.isReleasedWhenClosed = false
@@ -51,26 +76,69 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let host = NSHostingView(rootView: SettingsView(
             settings: settings,
             permissions: permissionMonitor,
-            claude: self.claudeStatus,
+            claude: claude,
             audioDevices: audioDevices,
             shortcuts: activeShortcuts,
             loginItem: activeLoginItem,
             navigation: navigation,
+            aiCenter: center,
+            onSelectSection: { [weak self] section in self?.selectSection(section) },
             onLicenses: onLicenses,
-            onDone: { [weak window] in window?.close() }))
+            onDone: { [weak self] in _ = self?.requestClose() }))
         // Only enforce the minimum size; the user may resize the window freely.
         host.sizingOptions = [.minSize]
         window.contentView = host
         window.delegate = self
     }
 
-    /// Switches the active Settings section (canceling any in-progress shortcut recording).
+    /// Switches the active Settings section (guarding unsaved AI drafts and canceling shortcut recording).
     func selectSection(_ section: SettingsSection) {
-        navigation.select(section, canceling: shortcuts)
+        _ = aiCenter.requestSectionSwitch(to: section, currentlyInAI: navigation.selectedSection == .ai) { target in
+            navigation.select(target, canceling: shortcuts)
+        }
+    }
+
+    /// Navigates to the AI section on a specific target without showing/activating the window.
+    func navigateToAI(_ target: SettingsAITarget = .overview) {
+        if navigation.selectedSection != .ai {
+            navigation.select(.ai, canceling: shortcuts)
+        }
+        aiCenter.requestNavigation(to: target)
+    }
+
+    /// Opens the AI section on a specific target (hub, expanded catalog, connections, or a specific provider)
+    /// without creating a second window and while guarding any unsaved AI draft.
+    func openAI(_ target: SettingsAITarget = .overview) {
+        navigateToAI(target)
+        show()
+    }
+
+    var windowForTesting: NSWindow {
+        window
     }
 
     var selectedSection: SettingsSection {
         navigation.selectedSection
+    }
+
+    var hasUnsavedAIDraft: Bool {
+        aiCenter.hasUnsavedChanges
+    }
+
+    var pendingAIDiscardAction: AIProviderDiscardAction? {
+        aiCenter.pendingDiscardAction
+    }
+
+    var inspectedAIProviderID: String? {
+        aiCenter.inspectedProviderID
+    }
+
+    var isAICatalogExpanded: Bool {
+        aiCenter.isCatalogExpanded
+    }
+
+    var aiCenterForTesting: AIProviderCenterState {
+        aiCenter
     }
 
     /// Shows the window and activates Glide (it is a normal window).
@@ -115,9 +183,36 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.uiDebugSnapshot(to: url)
     }
 
-    func close() { window.close() }
+    func close() {
+        _ = requestClose()
+    }
+
+    /// Attempts to close the Settings window; prompts to discard when an AI draft has unsaved changes.
+    @discardableResult
+    func requestClose() -> Bool {
+        aiCenter.requestWindowClose { [weak self] in
+            self?.performWindowClose()
+        }
+    }
+
+    private func performWindowClose() {
+        window.close()
+    }
+
+    func forceCloseForTesting() {
+        aiCenter.cleanupOnWindowClose()
+        window.close()
+    }
 
     // MARK: - NSWindowDelegate
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if aiCenter.hasUnsavedChanges {
+            aiCenter.requestDiscard(.closeWindow)
+            return false
+        }
+        return true
+    }
 
     func windowWillClose(_ notification: Notification) {
         shortcuts.recorder.stop()
@@ -125,6 +220,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         permissionMonitor.setActive(false)
         audioDevices.stopObserving()
         loginItem.clearError()
+        aiCenter.cleanupOnWindowClose()
         // Don't leave Glide active without a window: typing (the user's and the agent's) would
         // go nowhere instead of to the app they were using.
         if !NSApp.windows.contains(where: { $0 !== window && $0.isVisible && $0.styleMask.contains(.titled) }) {
@@ -160,15 +256,46 @@ struct SettingsView: View {
     @ObservedObject var shortcuts: ShortcutCenter
     @ObservedObject var loginItem: LoginItemController
     @ObservedObject var navigation: SettingsNavigationModel
-    @ObservedObject private var keys = APIKeyStore.shared
+    @ObservedObject var aiCenter: AIProviderCenterState
     @ObservedObject private var voiceModel = VoiceModelStore.shared
     @ObservedObject private var l10n = AppLocalization.shared
-    @StateObject private var providerState = UIProviderSetupState()
     @State private var containerWidth: CGFloat = SettingsWindowController.defaultContentSize.width
+    var onSelectSection: ((SettingsSection) -> Void)? = nil
     /// Opens the Licenses window.
     var onLicenses: () -> Void = {}
     /// Closes the window (Done button, Esc).
     var onDone: () -> Void = {}
+
+    @MainActor
+    init(
+        settings: AppSettings,
+        permissions: UIPermissionMonitor,
+        claude: UIClaudeStatusModel,
+        audioDevices: AudioInputDeviceCatalog,
+        shortcuts: ShortcutCenter,
+        loginItem: LoginItemController,
+        navigation: SettingsNavigationModel,
+        aiCenter: AIProviderCenterState? = nil,
+        onSelectSection: ((SettingsSection) -> Void)? = nil,
+        onLicenses: @escaping () -> Void = {},
+        onDone: @escaping () -> Void = {}
+    ) {
+        self.settings = settings
+        self.permissions = permissions
+        self.claude = claude
+        self.audioDevices = audioDevices
+        self.shortcuts = shortcuts
+        self.loginItem = loginItem
+        self.navigation = navigation
+        self.aiCenter = aiCenter ?? AIProviderCenterState(
+            liveSettings: settings,
+            keys: .shared,
+            claude: claude
+        )
+        self.onSelectSection = onSelectSection
+        self.onLicenses = onLicenses
+        self.onDone = onDone
+    }
 
     /// Below this width the sidebar narrows and rows stack their text.
     static let compactWidth: CGFloat = 760
@@ -182,6 +309,7 @@ struct SettingsView: View {
                 permissions: permissions,
                 shortcuts: shortcuts,
                 compact: isCompactWidth,
+                onSelectSection: onSelectSection,
                 onLicenses: onLicenses,
                 onDone: onDone
             )
@@ -220,8 +348,9 @@ struct SettingsView: View {
             SettingsAISectionView(
                 settings: settings,
                 claude: claude,
-                keys: keys,
-                providerState: providerState
+                keys: aiCenter.keys,
+                providerState: aiCenter.providerState,
+                aiCenter: aiCenter
             )
         case .voice:
             SettingsVoiceSectionView(

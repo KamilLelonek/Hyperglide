@@ -414,7 +414,10 @@ final class CodexAccountDisplayTests: XCTestCase {
         .configurationRejected(setting: nil), .signedOut, .chatGPT, .apiKey, .otherAccount(.amazonBedrock),
         .otherAccount(.googleCloud), .otherAccount(.unknown), .unavailable,
     ]
-    private var all: [CodexAccountDisplay] { [.notChecked, .checking] + statuses.map { .status($0) } }
+    private var all: [CodexAccountDisplay] {
+        [.notChecked, .checking, .signingIn(browserOpened: false), .signingIn(browserOpened: true)]
+            + statuses.map { .status($0) } + CodexLoginProblem.allCases.map { .signInFailed($0) }
+    }
 
     func testEveryStateHasItsOwnTextInBothLanguages() {
         var perLanguage: [[String]] = []
@@ -424,7 +427,7 @@ final class CodexAccountDisplayTests: XCTestCase {
                 XCTAssertEqual(Set(texts).count, texts.count, "each state reads differently")
                 let labels = all.flatMap(\.actions).map(\.title)
                 for text in texts + labels {
-                    XCTAssertFalse(text.contains("codex.status.") || text.contains("provider.ui.") || text.contains("%@"), text)
+                    XCTAssertFalse(text.contains("codex.status.") || text.contains("codex.login.") || text.contains("provider.ui.") || text.contains("%@"), text)
                 }
                 perLanguage.append(texts)
             }
@@ -442,8 +445,27 @@ final class CodexAccountDisplayTests: XCTestCase {
             XCTAssertTrue(display.actions.contains(.checkAgain), "\(status)")
             XCTAssertEqual(display.actions.contains(.useOpenAIAPI), status == .apiKey, "only an API key suggests OpenAI API")
             XCTAssertEqual(display.isReady, status == .chatGPT)
-            XCTAssertEqual(display.signInCommand, status == .signedOut ? "codex login" : nil)
+            XCTAssertNil(display.signInCommand, "the browser comes first")
+            let canSignIn = display.actions.contains(.signIn)
+            switch status {
+            case .signedOut, .apiKey, .otherAccount: XCTAssertTrue(canSignIn, "\(status)")
+            default: XCTAssertFalse(canSignIn, "\(status)")
+            }
         }
+        for opened in [false, true] {
+            XCTAssertEqual(CodexAccountDisplay.signingIn(browserOpened: opened).actions, [.cancel])
+            XCTAssertTrue(CodexAccountDisplay.signingIn(browserOpened: opened).isBusy)
+        }
+        for problem in CodexLoginProblem.allCases {
+            let display = CodexAccountDisplay.signInFailed(problem)
+            XCTAssertFalse(display.isReady)
+            XCTAssertFalse(display.isBusy)
+            XCTAssertFalse(display.actions.isEmpty, "\(problem)")
+        }
+        XCTAssertEqual(CodexAccountDisplay.signInFailed(.updateRequired).actions, [.update, .checkAgain])
+        XCTAssertEqual(CodexAccountDisplay.signInFailed(.updateRequired).signInCommand, "codex login")
+        XCTAssertEqual(CodexAccountDisplay.signInFailed(.refused).signInCommand, "codex login")
+        XCTAssertNil(CodexAccountDisplay.signInFailed(.notConfirmed).signInCommand)
         XCTAssertFalse(CodexAccountDisplay.notChecked.isReady)
         XCTAssertFalse(CodexAccountDisplay.checking.isReady)
     }

@@ -692,6 +692,15 @@ final class AppSettings: ObservableObject {
         providerModels[preset.id] ?? preset.defaultModel
     }
 
+    /// Updates the remembered model for `providerID` without changing the active `model` or `aiActivationState`.
+    func setRememberedModel(_ modelName: String, for providerID: String) {
+        let trimmed = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if providerModels[providerID] != trimmed {
+            providerModels[providerID] = trimmed
+        }
+    }
+
     /// Whether a model of this provider was ever selected.
     func hasUsed(_ preset: ModelPreset) -> Bool { providerModels[preset.id] != nil }
 

@@ -275,6 +275,7 @@ final class CommandPanelController: PanelPresenting {
         model.onNewConversation = { [weak self] in self?.requestNewConversation() }
         model.onSettings = { [weak self] in self?.delegate?.panelRequestedSettings() }
         model.onOpenAISetup = { [weak self] in self?.delegate?.panelRequestedAISetup() }
+        model.onOpenAISetupTarget = { [weak self] target in self?.delegate?.panelRequestedAISetup(target: target) }
         model.onRetry = { [weak self] in
             guard let self, let instruction = self.model.retryInstruction else { return }
             self.model.errorDismissed = true

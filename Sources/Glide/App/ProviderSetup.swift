@@ -155,6 +155,26 @@ extension AppSettings {
         return sections
     }
 
+    /// Whether a provider has local evidence (prior use, saved/unreadable/env key, custom URL, or local CLI)
+    /// without probing networks or spawning CLI processes.
+    func hasLocalConnectionEvidence(for providerID: String, keys: APIKeyStore,
+                                    claudeReady: Bool, codexInstalled: Bool) -> Bool {
+        if providerID == Self.claudeProviderID {
+            return providerModels[Self.claudeProviderID] != nil || claudeReady
+        }
+        guard let preset = ModelPreset.preset(id: providerID) else { return false }
+        if hasUsed(preset) { return true }
+        if preset.usesSavedKey, keys.status(for: preset.id, address: keyAddress(for: preset)) != .absent {
+            return true
+        }
+        if preset.allowsCustomBaseURL,
+           !(providerBaseURLs[preset.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        if preset.backend == .codex && codexInstalled { return true }
+        return false
+    }
+
     /// Whether the Codex CLI sits at one of its usual install paths. On the main thread `locate` only checks
     /// files (it asks a login shell only off the main thread), so building the menu never runs a command.
     static func codexLooksInstalled() -> Bool {

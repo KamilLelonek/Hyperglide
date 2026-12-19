@@ -257,8 +257,12 @@ public protocol ClaudeSessioning: AnyObject {
     /// reads on its next turn. A session that drops or compacts older turns to fit a budget says false while
     /// it is close to doing so; then screens go out in full instead of as change lists (`ScreenListMemory`).
     var keepsEarlierScreens: Bool { get }
+    /// Whether the account behind the running conversation may be another one than it started with, as far as the
+    /// session can tell: a hint, not proof either way. Asked when a new task starts, never during one.
+    var accountMayHaveChanged: Bool { get }
 }
 
 extension ClaudeSessioning {
     public var keepsEarlierScreens: Bool { true }
+    public var accountMayHaveChanged: Bool { false }
 }

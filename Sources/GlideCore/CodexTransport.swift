@@ -121,31 +121,37 @@ enum CodexTransport {
         var accountRevision: UInt64
     }
 
-    /// Takes a new server to the point where it may be used, in a fixed order: `initialize`, then the
-    /// configuration, then the account. A configuration that sends data elsewhere stops everything before
-    /// Codex touches the account; anything but a ChatGPT account stops before content or a model list.
-    private static func openSession(_ connection: CodexConnection, tracker: CodexAccountTracker,
-                                    refreshingSession: Bool) async throws -> Session {
-        _ = try await connection.request("initialize", CodexAppServer.initializeParams(), limit: setupLimit)
+    /// The first steps on every new server: `initialize`, then the configuration. One that sends data
+    /// elsewhere stops everything before Codex touches the account.
+    static func prepare(_ connection: CodexConnection,
+                        limit: Duration = setupLimit) async throws -> (cwd: String, mcpServers: [String], plugins: [String]) {
+        _ = try await connection.request("initialize", CodexAppServer.initializeParams(), limit: limit)
         try connection.channel.send(CodexAppServer.notificationLine(method: "initialized"))
 
         let cwd = (connection.channel as? CodexProcessChannel)?.workDirectory.path ?? NSTemporaryDirectory()
         // Fails closed on a missing or malformed config: servers Glide can't name can't be switched off.
         let names = try CodexAppServer.configuredNames(
-            inConfigRead: try await connection.request(CodexAppServer.configReadMethod, ["cwd": cwd], limit: setupLimit))
+            inConfigRead: try await connection.request(CodexAppServer.configReadMethod, ["cwd": cwd], limit: limit))
+        return (cwd, names.mcpServers, names.plugins)
+    }
 
+    /// Takes a new server to the point where it may be used: prepared, then the account checked. Anything but
+    /// a ChatGPT account stops before content or a model list.
+    private static func openSession(_ connection: CodexConnection, tracker: CodexAccountTracker,
+                                    refreshingSession: Bool) async throws -> Session {
+        let server = try await prepare(connection)
         let refresh = refreshingSession || tracker.needsSessionRefresh
         let account = try await readAccount(connection, tracker: tracker, refreshingSession: refresh)
         try CodexAppServer.checkAccount(inAccountRead: account)
         let revision = tracker.confirmed(CodexAccountIdentity(accountRead: account), refreshed: refresh)
         connection.sessionConfirmed = true
-        return Session(cwd: cwd, mcpServers: names.mcpServers, plugins: names.plugins, accountRevision: revision)
+        return Session(cwd: server.cwd, mcpServers: server.mcpServers, plugins: server.plugins, accountRevision: revision)
     }
 
-    private static func readAccount(_ connection: CodexConnection, tracker: CodexAccountTracker,
-                                    refreshingSession: Bool) async throws -> [String: Any] {
+    static func readAccount(_ connection: CodexConnection, tracker: CodexAccountTracker, refreshingSession: Bool,
+                            limit: Duration = setupLimit) async throws -> [String: Any] {
         func read(refresh: Bool) async throws -> [String: Any] {
-            try await connection.request(CodexAppServer.accountReadMethod, ["refreshToken": refresh], limit: setupLimit)
+            try await connection.request(CodexAppServer.accountReadMethod, ["refreshToken": refresh], limit: limit)
         }
         guard refreshingSession else { return try await read(refresh: false) }
         do {
@@ -212,6 +218,9 @@ enum CodexTransport {
     /// as `.text` events as it streams; `.finished` once the turn completed.
     static func runTurn(_ request: CodexTurnRequest, launcher: CodexLauncher, tracker: CodexAccountTracker = .shared,
                         emit: (HTTPStreamEvent) -> Void) async throws {
+        // While it runs, the session it uses can't be replaced by a sign-in.
+        tracker.beginTurn()
+        defer { tracker.endTurn() }
         let ids = CodexTurnIDs()
         // Stop the model first (best effort), then end the process.
         let interrupt: @Sendable (CodexChannel) -> Void = { channel in
@@ -295,6 +304,8 @@ final class CodexConnection {
     private let deadline: ContinuousClock.Instant
     private let totalSeconds: Int
     private var nextID = 1
+    /// The id of the newest request.
+    var lastRequestID: Int { nextID - 1 }
 
     init(channel: CodexChannel, idleTimeout: Duration, totalTimeout: Duration) {
         self.channel = channel
@@ -322,14 +333,20 @@ final class CodexConnection {
         }
     }
 
+    /// Sends a request without waiting for its reply; returns its id.
+    func send(_ method: String, _ params: [String: Any]) throws -> Int {
+        let id = nextID
+        nextID += 1
+        try channel.send(CodexAppServer.requestLine(id: id, method: method, params: params))
+        return id
+    }
+
     /// Sends a request and waits for its reply, at most `limit` (whatever else arrives). Notifications that
     /// arrive first go to `onNotification`; server requests are rejected.
     func request(_ method: String, _ params: [String: Any], limit: Duration? = nil,
                  onNotification: (String, [String: Any]) throws -> Void = { _, _ in }) async throws -> [String: Any] {
-        let id = nextID
-        nextID += 1
         let start = ContinuousClock.now
-        try channel.send(CodexAppServer.requestLine(id: id, method: method, params: params))
+        let id = try send(method, params)
         while true {
             switch try await next(limit: limit, since: start) {
             case let .response(replyID, result) where replyID == id:
@@ -470,6 +487,10 @@ final class CodexTurnState {
         // Codex answers a method it doesn't know with -32600 and a list of those it does, so the variant it
         // names has to be exactly this method.
         if code == -32601 || (code == -32600 && message.contains("unknown variant `\(rpcMethod)`")) {
+            return .unsupportedMethod(rpcMethod)
+        }
+        // The method is there, but not the sign-in through the browser.
+        if rpcMethod == CodexAppServer.loginStartMethod, code == -32600, message.contains("unknown variant `chatgpt`") {
             return .unsupportedMethod(rpcMethod)
         }
         // Neither of these depends on the account: an error there is never a missing sign-in.

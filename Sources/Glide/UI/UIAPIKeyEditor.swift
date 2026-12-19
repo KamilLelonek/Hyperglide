@@ -67,6 +67,22 @@ final class UIProviderSetupState: ObservableObject {
         testModel = nil
     }
 
+    /// Cancels in-flight connection tests and model-list requests and clears secret/custom-model input drafts.
+    func cancelPendingOperations() {
+        testTask?.cancel()
+        testTask = nil
+        testGeneration &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
+        refreshGeneration &+= 1
+        keyDraft = ""
+        keyChange = nil
+        addressIsLocked = false
+        customModel = ""
+        refreshing = false
+        testing = false
+    }
+
     /// Sends a one-word request with `config` and shows the latency or the exact error.
     func test(_ config: HTTPModelConfig) {
         testTask?.cancel()
@@ -271,8 +287,15 @@ struct UIProviderSetup: View {
     // MARK: Key
 
     private var codexAuthRow: some View {
-        CodexAccountStatusView(compact: compact, helpURL: preset.keyHelpURL,
-                               onUseOpenAIAPI: { settings.selectProvider(ModelPreset.openai.id) })
+        let id = preset.id
+        let keys = self.keys
+        return CodexAccountStatusView(
+            compact: compact, helpURL: preset.keyHelpURL,
+            onUseOpenAIAPI: { settings.selectProvider(ModelPreset.openai.id) },
+            // Without the "Refresh models" row, a failed list and its retry are shown with the account.
+            models: CodexModelList(isLoading: state.refreshing, problem: showsRefreshModels ? nil : state.listError,
+                                   load: refreshModels),
+            isSessionInUse: { keys.isInUse(id) })
     }
 
     private var keyRow: some View {

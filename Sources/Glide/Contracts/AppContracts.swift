@@ -137,12 +137,17 @@ protocol PanelDelegate: AnyObject {
     func panelRequestedNewConversation()
     func panelRequestedSettings()
     func panelRequestedAISetup()
+    func panelRequestedAISetup(target: SettingsAITarget)
     func panelSelectedModel(_ modelID: String)
 }
 
 extension PanelDelegate {
     func panelRequestedAISetup() {
         panelRequestedSettings()
+    }
+
+    func panelRequestedAISetup(target: SettingsAITarget) {
+        panelRequestedAISetup()
     }
 }
 

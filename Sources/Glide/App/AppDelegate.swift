@@ -439,7 +439,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func repairAPIKey(_ repair: APIKeyRepair) {
         switch repair {
         case .enterKey:
-            openAISetup()
+            let target: SettingsAITarget = settings.apiPreset.map { .provider($0.id) } ?? .overview
+            openAISetup(target: target)
         case .retryRead:
             guard let presetID = settings.apiPreset?.id else { return }
             apiKeys.retry(presetID)
@@ -447,9 +448,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func openAISetup() {
-        settingsWindow.selectSection(.ai)
-        settingsWindow.show()
+    private func openAISetup(target: SettingsAITarget = .overview) {
+        settingsWindow.openAI(target)
     }
 
     /// Blocks AI prompts when AI is not activated yet without losing typed text, voice transcripts, or newer drafts.
@@ -1555,7 +1555,11 @@ extension AppDelegate: PanelDelegate {
     }
 
     func panelRequestedAISetup() {
-        openAISetup()
+        openAISetup(target: .catalog)
+    }
+
+    func panelRequestedAISetup(target: SettingsAITarget) {
+        openAISetup(target: target)
     }
 
     func panelSelectedModel(_ modelID: String) {

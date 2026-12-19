@@ -12,6 +12,12 @@ protocol CodexChannel: AnyObject, Sendable {
     /// Ends the server (stdin closed, SIGTERM, SIGKILL after 2 s) and removes its working directory.
     /// Idempotent; safe from any thread, also while `nextLine` is waiting.
     func close()
+    /// Like `close()`, with another time between SIGTERM and SIGKILL.
+    func close(killAfter seconds: TimeInterval)
+}
+
+extension CodexChannel {
+    func close(killAfter seconds: TimeInterval) { close() }
 }
 
 /// Opens channels: the real process, or a scripted fake in tests.
@@ -229,7 +235,9 @@ final class CodexProcessChannel: CodexChannel, @unchecked Sendable {
 
     /// Ends the process first: that also unblocks a write waiting on a full pipe (it fails with EPIPE), so
     /// closing never waits for a large clip to be written.
-    func close() {
+    func close() { close(killAfter: 2) }
+
+    func close(killAfter seconds: TimeInterval) {
         let first = stateLock.withLock { () -> Bool in
             guard !closed else { return false }
             closed = true
@@ -240,7 +248,7 @@ final class CodexProcessChannel: CodexChannel, @unchecked Sendable {
         if process.isRunning {
             process.terminate()
             let pid = process.processIdentifier
-            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [process] in
+            DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { [process] in
                 if process.isRunning {
                     codexLog.info("codex app-server ignored SIGTERM; killing it")
                     kill(pid, SIGKILL)

@@ -216,8 +216,26 @@ public enum CodexAppServer {
             && url.user == nil && url.password == nil && (url.port == nil || url.port == 443)
     }
 
+    /// The sign-in page Codex asks to open, when it is on one of OpenAI's two sign-in hosts: https, exactly
+    /// that host, no user data and the default port. nil for anything else.
+    static func loginURL(_ value: Any?) -> URL? {
+        guard let string = value as? String, string.lowercased().hasPrefix("https://"),
+              // Printable ASCII without the backslash: the characters every URL parser agrees about.
+              string.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value < 0x7F && $0 != "\\" }),
+              let url = URLComponents(string: string), let host = url.percentEncodedHost?.lowercased(),
+              ["auth.openai.com", "chatgpt.com"].contains(host) else { return nil }
+        // The raw text between `https://` and the path, so that nothing can hide next to the host.
+        let authority = string.dropFirst("https://".count).prefix { !"/?#".contains($0) }.lowercased()
+        guard authority == host || authority == host + ":443" else { return nil }
+        return url.url
+    }
+
     static let configReadMethod = "config/read"
     static let accountReadMethod = "account/read"
+    static let accountUpdatedMethod = "account/updated"
+    static let loginStartMethod = "account/login/start"
+    static let loginCompletedMethod = "account/login/completed"
+    static let loginCancelMethod = "account/login/cancel"
 
     /// Checks an `account/read` result before anything is sent: only a ChatGPT sign-in passes. No account,
     /// or an API key, Amazon Bedrock or Google Cloud account (whatever `requiresOpenaiAuth` says), throws.

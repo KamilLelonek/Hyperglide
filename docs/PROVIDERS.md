@@ -4,6 +4,22 @@ Hyperglide can drive the Mac with any of the providers below. This page has the 
 
 Model names change often. Everything here was checked against provider documentation in December 2026, but the model field in Settings always accepts any name, and **Refresh models** asks the provider for its current list. If a default below stops working, pick a current model and please open an issue or a pull request.
 
+## Choosing a provider in Settings
+
+Open **Settings → AI**, expand **Add provider** and click **Configure** next to a provider. The table lists the five groups.
+
+| Group | Providers |
+| --- | --- |
+| **Account** | Codex (ChatGPT sign-in), Claude Code |
+| **OpenCode** | OpenCode (free models) |
+| **Local** | Ollama, LM Studio |
+| **API Key** | OpenAI, Anthropic API, Google Gemini, OpenRouter, DeepSeek, MiniMax, Kimi (Moonshot), Groq |
+| **Custom server** | Other OpenAI-compatible API, Other Anthropic-compatible API |
+
+Opening a provider doesn't change your active model. **Use model** switches to it, and **Save** only keeps its configuration. For the active provider, the button is **Save & use**.
+
+In 0.6.0 Preview 4, the full API key setup flow is still in development. A provider being listed here doesn't mean that every one of its models has been tested.
+
 ## How Hyperglide talks to models
 
 There are six backends.
@@ -33,7 +49,7 @@ Some models can't read images. A preset lists them as text-only (the DeepSeek mo
 
 | Id | Title | Backend | Base URL | Auth header | Default model | Suggested models |
 | --- | --- | --- | --- | --- | --- | --- |
-| `codex` | Codex (ChatGPT sign-in) | `codex` | local CLI | `codex login` with ChatGPT | `gpt-6.3-astra` | Refresh models queries `model/list` |
+| `codex` | Codex (ChatGPT sign-in) | `codex` | local CLI | ChatGPT sign-in from Hyperglide or `codex login` | `gpt-6.3-astra` | Refresh models queries `model/list` |
 | `opencode` | OpenCode (free models) | `openCode` | a local server Hyperglide starts | Basic auth with a random password | `deepseek-v4.1-flash-free` | `deepseek-v4.1-flash-free`, `mimo-v2.6-flash-free`, `nemotron-3.5-super-vl-free`, `hy4-flash-free`, listed with `opencode models` |
 | `minimax` | MiniMax | `anthropicAPI` | `https://api.minimax.io/anthropic` | `x-api-key` | `DeepSeek-Flash` | `DeepSeek-Flash`, `MiniMax-M3.1-Flash`, `MiniMax-M3` |
 | `deepseek` | DeepSeek | `anthropicAPI` | `https://api.deepseek.com/anthropic` | `x-api-key` | `deepseek-flash` | `deepseek-flash`, `deepseek-v4-pro` |
@@ -52,22 +68,37 @@ All Anthropic-format requests also carry `anthropic-version`. Anthropic's own AP
 
 ## Per provider
 
+### Codex
+
+No API key in Hyperglide. It runs your local Codex CLI and uses the CLI's ChatGPT session.
+
+1. [Install the Codex CLI](https://developers.openai.com/codex/cli/). You also need a ChatGPT account with access to Codex.
+2. In **Settings → AI → Add provider**, click **Configure** next to **Codex (ChatGPT sign-in)**.
+3. Click **Sign in with ChatGPT** and finish in your browser within 5 minutes. If you see **Signed in with ChatGPT**, the CLI already has a session and you can skip this step.
+4. Choose a model and click **Use model**. **Refresh models** asks Codex for the account's current list.
+
+The Codex CLI handles the sign-in callback and keeps the tokens. Hyperglide opens the sign-in page. The session is shared, so a sign-in from Hyperglide also applies to the CLI on this Mac. If Codex uses an API key or another account, Hyperglide asks before replacing that session. You can't sign in while a task is using the session.
+
+To sign in manually, run `codex login` in Terminal, then click **Check again** in Hyperglide. Older CLI versions may not support sign-in from Hyperglide. Update the CLI or use the manual route.
+
+The new sign-in still needs a manual check on a separate profile before the stable 0.6.0.
+
 ### Claude Code
 
 Not an API preset: Hyperglide starts your local `claude` CLI and talks to it over stdin and stdout. It uses whatever the CLI is signed in with, normally a Claude Pro or Max subscription.
 
 1. Install Claude Code and run `claude` in Terminal once to sign in.
 2. Check that `claude -p "say hi"` prints a reply.
-3. In Hyperglide Settings, pick Claude Code. Choose Fastest (Haiku 5.5), Balanced (Sonnet 5.5) or Smartest (Opus 5.5).
+3. In **Settings → AI → Add provider**, click **Configure** next to Claude Code. Choose Fastest (Haiku 5.5), Balanced (Sonnet 5.5) or Smartest (Opus 5.5), then click **Use model**.
 
-Hyperglide looks for the binary in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin` and your `PATH`, and asks a login shell as a last resort. If it lives elsewhere, pick Claude Code as the provider and set Settings > Claude Code CLI > CLI path (the section only appears while Claude Code is selected). Apps opened from Finder don't see variables exported in your shell profile, so `ANTHROPIC_API_KEY` set there won't reach the CLI; signing in is the reliable route.
+Hyperglide looks for the binary in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin` and your `PATH`, and asks a login shell as a last resort. If it lives elsewhere, open Claude Code's configuration in **Settings → AI** and set **CLI path** under **Claude Code CLI**. Apps opened from Finder don't see variables exported in your shell profile, so `ANTHROPIC_API_KEY` set there won't reach the CLI. Sign in directly instead.
 
 ### OpenCode
 
 No API key. Hyperglide drives [OpenCode](https://opencode.ai)'s headless server, which gives free access to a few fast models (DeepSeek V4.1 Flash among them) and to any provider you have signed in to with OpenCode.
 
 1. Install OpenCode: `curl -fsSL https://opencode.ai/install | bash` or `brew install anomalyco/tap/opencode`.
-2. In Hyperglide Settings, pick **OpenCode (free models)** and click **Test connection**.
+2. In **Settings → AI → Add provider**, click **Configure** next to **OpenCode (free models)**. Click **Test connection**, then **Use model**.
 
 How it works:
 

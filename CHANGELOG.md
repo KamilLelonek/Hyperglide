@@ -2,6 +2,23 @@
 
 All notable changes to Hyperglide, and to Glide before the fork took its own name, are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.6.0 Preview 4 (build 18) - 2026-12-19
+
+### Added
+
+- ChatGPT sign-in for Codex from Hyperglide (`Settings` -> `AI` -> `Add provider` -> `Codex (ChatGPT sign-in)` -> `Configure` -> `Sign in with ChatGPT`). You finish in your browser, and the Codex CLI on the same Mac shares the session. The Codex CLI is still required, and `codex login` in Terminal still works.
+- A confirmation before a ChatGPT sign-in replaces a Codex session that uses an API key or another account.
+- A provider list in `Settings` -> `AI` with five groups for accounts, OpenCode, local models, API keys and custom servers. The command bar's model menu links to it with `+ Add provider…`.
+
+### Changed
+
+- Each provider has its own configuration page with its status, model and image support. Changes there are saved manually, and browsing providers doesn't change the active model.
+
+### Known limitations
+
+- The new Codex sign-in still needs a manual check on a separate profile before the stable 0.6.0.
+- The full API key setup flow is still in development.
+
 ## 0.6.0 Preview 3 (build 17) - 2026-12-19
 
 ### Added

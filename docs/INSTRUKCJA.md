@@ -4,13 +4,15 @@
 
 ## Instalacja
 
-**[Pobierz Hyperglide 0.6.0 Preview 3 (DMG)](https://drive.google.com/uc?id=1K3EwgcLnaILQSg5jGupehFAzsw5HhGD_&export=download)** · build 17 · Apple Silicon · macOS 14 lub nowszy
+**[Pobierz Hyperglide 0.6.0 Preview 4 (DMG)](https://drive.google.com/uc?id=1OVC8oh-VhNqM9kkwpHwy0VkDAfvKEsA1&export=download)** · build 18 · Apple Silicon · macOS 14 lub nowszy
 
-To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 3, build 17). Preview 3 nie zawiera jeszcze logowania do Codexa przez przeglądarkę.
+To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 4, build 18).
 
-Dysk Google może wyświetlić informację, że nie może przeskanować pliku. Suma SHA-256 instalatora wynosi `2e39e23953988670f14dd3b82d4e17d0130d76e413ae4f32fdf49be0287aa8c2`.
+Preview 4 dodaje logowanie do Codexa przez ChatGPT w przeglądarce i nową listę dostawców w **Ustawienia → AI**. Codex CLI nadal jest wymagane. Przed stabilną wersją 0.6.0 trzeba jeszcze ręcznie sprawdzić nowe logowanie na oddzielnym profilu. Pełny proces ustawiania kluczy API jest nadal rozwijany.
 
-1. Pobierz DMG z linku powyżej i zamknij działającą kopię Hyperglide. Jeśli [budujesz Preview 3 ze źródeł](../README.md#build-and-open), pomiń krok 2.
+Dysk Google może wyświetlić informację, że nie może przeskanować pliku. Suma SHA-256 instalatora wynosi `6bbcc19da7d46014c0973f73b6764cd6874af0a94cc302ebab55ad2fd7665a1e`.
+
+1. Pobierz DMG z linku powyżej i zamknij działającą kopię Hyperglide. Jeśli [budujesz Preview 4 ze źródeł](../README.md#build-and-open), pomiń krok 2.
 2. Otwórz obraz DMG i przeciągnij `Hyperglide.app` na skrót folderu `Applications`. Jeśli masz uruchomione starsze `Glide.app`, zamknij je wcześniej; przy pierwszym starcie Hyperglide przeniesie automatycznie Twoje ustawienia, klucze z Pęku kluczy, notatki i pobrane modele mowy (bez usuwania starych ustawień Glide).
 3. Pierwsze uruchomienie: otwórz **Hyperglide** z folderu Aplikacje. Aplikacja nie ma ikony w Docku - na pasku menu pojawi się ikona fali, a pasek poleceń otworzysz domyślnym skrótem **⌃⌥Space** (Control + Option + spacja).
 4. Uprawnienia macOS: przy pierwszym starcie Hyperglide i system macOS poproszą o nadanie uprawnień w **Ustawienia systemowe → Prywatność i ochrona**:
@@ -19,7 +21,7 @@ Dysk Google może wyświetlić informację, że nie może przeskanować pliku. S
    - **Mikrofon** i **Rozpoznawanie mowy** - przy pierwszym użyciu poleceń głosowych lub trybu rozmowy.
    Po przejściu z `Glide.app` trzeba nadać powyższe uprawnienia ponownie oraz ponownie włączyć **Uruchamiaj przy starcie systemu**, jeśli z niego korzystasz.
 
-### Pasek i schowek w nagraniach i transmisjach (Preview 3)
+### Pasek i schowek w nagraniach i transmisjach (od Preview 3)
 
 W sekcji **Ustawienia → Zachowanie → Nagrywanie i transmisje** znajdziesz dwie niezależne opcje.
 
@@ -103,7 +105,26 @@ W pasku kliknij nazwę modelu, aby go zmienić. Kliknij poziom obok, aby odsłon
 - „Przełącz na Astrę” wybiera **Codex · GPT-6.3 Astra**.
 - „Ustaw effort na wysoki” zmienia poziom na **High**. Dostępne wartości zależą od modelu.
 - „Wróć do Sonneta” przywraca Claude Code.
-- W **Settings → AI** wybierz **Codex (ChatGPT sign-in)**. **Refresh models** pobiera listę modeli z konta. **Test connection** wysyła krótkie zapytanie testowe. Jeśli CLI wymaga zalogowania, uruchom `codex login` w Terminalu i wybierz konto ChatGPT. Osobna opcja **OpenAI API** korzysta z klucza API i osobnego rozliczenia.
+
+### Wybór dostawcy AI
+
+1. Otwórz **Ustawienia → AI** i rozwiń **Dodaj dostawcę**. Możesz też wybrać **+ Dodaj dostawcę…** w menu modelu na pasku. Przeglądanie listy nie zmienia aktywnego modelu.
+2. Wybierz grupę **Konto**, **OpenCode**, **Lokalnie**, **Klucz API** lub **Własny serwer**. Kliknij **Konfiguruj**.
+3. Jeśli używasz własnego serwera, najpierw sprawdź jego adres. Jeśli dostawca wymaga klucza API, wklej go i kliknij **Zapisz** obok pola klucza. Wybierz model i kliknij **Testuj połączenie**, aby wysłać krótkie zapytanie testowe.
+4. Kliknij **Użyj modelu**, aby przełączyć się na tego dostawcę. **Zapisz** zachowuje konfigurację bez przełączania. Przy aktywnym dostawcy przycisk nazywa się **Zapisz i używaj**.
+
+### Logowanie do Codexa przez ChatGPT
+
+1. Zainstaluj [Codex CLI](https://developers.openai.com/codex/cli/). Hyperglide go nie zawiera. Potrzebujesz też konta ChatGPT z dostępem do Codexa.
+2. W **Ustawienia → AI → Dodaj dostawcę** znajdź **Codex (logowanie ChatGPT)** w grupie **Konto** i kliknij **Konfiguruj**.
+3. Kliknij **Zaloguj przez ChatGPT** i dokończ logowanie w przeglądarce. Masz na to 5 minut. Jeśli widzisz już **Zalogowano przez ChatGPT**, pomiń ten krok.
+4. Wybierz model i kliknij **Użyj modelu**. **Odśwież modele** pobiera listę modeli z konta.
+
+Hyperglide i Codex CLI na tym Macu korzystają ze wspólnej sesji. Jeśli Codex używa klucza API lub innego konta, Hyperglide zapyta przed zmianą sesji. Aby zalogować się ręcznie, uruchom `codex login` w Terminalu, a potem kliknij **Sprawdź ponownie** w Hyperglide.
+
+Dostawca **OpenAI** w grupie **Klucz API** korzysta z klucza i osobnego rozliczenia.
+
+### Astra Clips
 
 **Astra Clips** wymaga osobnej zgody w ustawieniach, wybranej Astry, dostępnego skrótu, dozwolonych zrzutów, wejścia obrazu i uprawnienia do nagrywania ekranu. Włącz klipy, odtwórz materiał i trzymaj **⌃⌥V**. Po zwolnieniu skrótu lub po 10 sekundach Hyperglide przesyła do OpenAI do 20 klatek z ekranu pod kursorem i dźwięk systemowy. Mogą być widoczne i słyszalne inne aplikacje. Klip nie zawiera mikrofonu. W czasie nagrywania **Esc** odrzuca materiał. Po wysłaniu zatrzymanie analizy nie cofa transmisji. Wynik jest opisem do czytania, bez wykonywania poleceń.
 

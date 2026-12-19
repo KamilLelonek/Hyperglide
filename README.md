@@ -1,10 +1,12 @@
 # Hyperglide
 
-**[Download Hyperglide 0.6.0 Preview 3 for Mac (DMG)](https://drive.google.com/uc?id=1K3EwgcLnaILQSg5jGupehFAzsw5HhGD_&export=download)**
+**[Download Hyperglide 0.6.0 Preview 4 for Mac (DMG)](https://drive.google.com/uc?id=1OVC8oh-VhNqM9kkwpHwy0VkDAfvKEsA1&export=download)**
 
-Apple Silicon · macOS 14+ · Build 17 · Signed with Developer ID and notarized by Apple
+Apple Silicon · macOS 14+ · Build 18 · Signed with Developer ID and notarized by Apple
 
-In **Settings → Behavior → Recording & streaming**, you can show the command bar and the Notes shelf independently. Both options reset when you quit Hyperglide. Check your recorder preview before going live, especially if your notes contain private text or screenshots. The public source on `main` matches this test release (0.6.0 Preview 3, build 17). Browser sign-in for Codex is not included in this preview.
+In **Settings → Behavior → Recording & streaming**, you can show the command bar and the Notes shelf independently. Both options reset when you quit Hyperglide. Check your recorder preview before going live, especially if your notes contain private text or screenshots. The public source on `main` matches this test release (0.6.0 Preview 4, build 18).
+
+Preview 4 adds ChatGPT sign-in for Codex through your browser and a new provider list in **Settings → AI**. The Codex CLI is still required. The full API key setup flow is still in development. Before the stable 0.6.0 release, we will verify browser sign-in manually on a separate macOS profile.
 
 [Installation and SHA-256](#install) · [Instrukcja po polsku](docs/INSTRUKCJA.md) · [Upstream Glide](https://github.com/kendrekaran/glide)
 
@@ -94,15 +96,15 @@ The dark Hyperglide capsule opens into a composer. Pick a model, click the reaso
 - **macOS 14+, Apple Silicon** (local speech models - Parakeet TDT v3 and Cohere Transcribe 2.0 Nano - run via Core ML on the Apple Neural Engine).
 - `scripts/build_app.sh` builds an `arm64`-only bundle and exits with an error on Intel (`x86_64`) Macs. Building directly from source with `swift build` on an Intel Mac has not been tested and is not supported.
 - Xcode 26 or later (Swift 6.2 or newer), or matching command line tools, to build with `scripts/build_app.sh` (selects `Package@swift-6.2.swift` for ASR-only FluidAudio and enables the `SpeechAnalyzer` live voice engine on macOS 26).
-- One of: the Codex CLI signed in with ChatGPT, the Claude Code CLI signed in to your Claude account, an API key from a supported provider, or Ollama or LM Studio running locally.
+- To use AI, choose the Codex CLI and a ChatGPT account with access to Codex (you can sign in from Hyperglide), the Claude Code CLI signed in to your Claude account, an API key from a supported provider, or Ollama or LM Studio running locally.
 
 ### Install
 
 Google Drive may say it can't scan the disk image. You can compare the downloaded file with this SHA-256 checksum.
 
-`2e39e23953988670f14dd3b82d4e17d0130d76e413ae4f32fdf49be0287aa8c2`
+`6bbcc19da7d46014c0973f73b6764cd6874af0a94cc302ebab55ad2fd7665a1e`
 
-1. [Download the signed Preview 3 DMG](https://drive.google.com/uc?id=1K3EwgcLnaILQSg5jGupehFAzsw5HhGD_&export=download) and quit any running copy of Hyperglide. To build Preview 3 from source instead, follow [Build and open](#build-and-open).
+1. [Download the signed Preview 4 DMG](https://drive.google.com/uc?id=1OVC8oh-VhNqM9kkwpHwy0VkDAfvKEsA1&export=download) and quit any running copy of Hyperglide. To build Preview 4 from source instead, follow [Build and open](#build-and-open).
 2. Open the DMG and drag `Hyperglide.app` onto the `Applications` shortcut. If an older `Glide.app` is running, quit it first; on first launch Hyperglide migrates your settings, Keychain keys, notes, and voice models automatically without deleting the old `Glide` preferences domain.
 3. Open **Hyperglide** from Applications. Hyperglide has no Dock icon - it lives in the menu bar, and **⌃⌥Space** (Control-Option-Space) opens the command bar.
 4. On first launch, follow the setup prompt to grant **Accessibility**, **Screen Recording**, and (for voice) **Microphone** and **Speech Recognition** in **System Settings → Privacy & Security** (see [Grant permissions](#grant-permissions)). Because Hyperglide uses its own bundle identifier (`app.hyperglide.mac`), re-grant permissions and re-enable **Launch at login** if you are upgrading from `Glide.app`.
@@ -140,13 +142,25 @@ The first launch opens a short setup window. macOS asks for each permission the 
 
 ### Pick a provider
 
-Open Settings from the menu-bar icon. Under **AI provider**, pick one, paste its API key if it needs one, choose a model, and click **Test connection**. Keys are saved in the macOS Keychain. The next section explains the choices.
+1. Open **Settings → AI** and expand **Add provider**. You can also choose **+ Add provider…** in the command bar's model menu. Browsing the list doesn't change your active model.
+2. Find your provider under **Account**, **OpenCode**, **Local**, **API Key** or **Custom server**, and click **Configure**.
+3. Check the base URL if you use a custom server. If your provider requires an API key, paste it and click **Save** next to the key field to store it in the macOS Keychain. Choose a model and click **Test connection**.
+4. Click **Use model** to switch to it. **Save** keeps the configuration without switching. For the provider you already use, the button is **Save & use**.
+
+#### Sign in to Codex with ChatGPT
+
+1. [Install the Codex CLI](https://developers.openai.com/codex/cli/). Hyperglide doesn't include it.
+2. In **Settings → AI → Add provider**, find **Codex (ChatGPT sign-in)** under **Account** and click **Configure**.
+3. Click **Sign in with ChatGPT** and finish in your browser within 5 minutes. If Codex is already signed in with ChatGPT, Hyperglide shows **Signed in with ChatGPT** and you can skip this step.
+4. Choose a model and click **Use model**.
+
+Hyperglide and the Codex CLI on this Mac share one session. If Codex uses an API key or another account, Hyperglide asks before replacing that session. You can also run `codex login` in Terminal, then click **Check again** in Hyperglide.
 
 ## Choose your AI
 
 | Provider | How to get access | Default model | Notes |
 | --- | --- | --- | --- |
-| Codex (ChatGPT sign-in) | [Install Codex](https://developers.openai.com/codex/cli/) and run `codex login` | `gpt-6.3-astra` | Choose **Refresh models** to query Codex or **Test connection** to send a short test. |
+| Codex (ChatGPT sign-in) | [Install Codex](https://developers.openai.com/codex/cli/) and [sign in with ChatGPT](#sign-in-to-codex-with-chatgpt) from Hyperglide, or run `codex login` | `gpt-6.3-astra` | Uses the Codex CLI's session. Choose **Refresh models** to query Codex or **Test connection** to send a short test. |
 | Claude Code | Install Claude Code, run `claude` in Terminal once and sign in | Claude Sonnet 5.5 | Uses your Claude Pro or Max subscription through the local CLI. No API key in Hyperglide. |
 | OpenCode (free models) | Install [OpenCode](https://opencode.ai/download) | `deepseek-v4.1-flash-free` | No key. Hyperglide runs `opencode serve` on this Mac and uses OpenCode's free models, which are rate-limited. Models you've signed in to with `opencode auth login` (for example `github-copilot/<model>`) work too. Steps take about 0.7 to 2 s once warm. |
 | MiniMax | [platform.minimax.io](https://platform.minimax.io) | `DeepSeek-Flash` | DeepSeek Flash on MiniMax is the fastest setup we have measured: about 0.8 to 1.3 s from instruction to first action. |
@@ -222,7 +236,7 @@ Drawings accept a color name or hex value at the end: `circle #4 "here" red`.
 
 ## Settings
 
-- **AI provider**: Claude Code, Codex or one of the API and local providers above, with its API key, model, base URL (for custom and local servers), **Refresh models** and **Test connection**. Test connection sends one tiny request and reports the time to the first token, or the same error a real task would show. To remove a saved key, click **Remove key** next to "Saved in your Keychain".
+- **AI** shows your active connection, other connections and **Add provider**. Choose **Configure** to edit the API key, model or server URL and access **Refresh models** and **Test connection**. Test connection sends one tiny request and reports the time to the first token, or the same error a real task would show. To remove a saved key, click **Remove key** next to "Saved in your Keychain".
 - **Image input** (API providers): Automatic sends screenshots unless the model is marked text-only; On always sends them, even to a model marked text-only; Off never does.
 - **Model**: for Claude Code, Fastest (Haiku 5.5), Balanced (Sonnet 5.5) or Smartest (Opus 5.5). The command bar's model menu switches between these and your configured API models.
 - **Effort**: how much thinking Claude Code does per turn. Low by default.
@@ -230,7 +244,7 @@ Drawings accept a color name or hex value at the end: `circle #4 "here" red`.
 - **Screenshots**: Auto (when the element list isn't enough, or the model asks), Always or Never, and the screenshot width (1024, 1280 or 1568 pixels).
 - **Max steps per task**: a safety limit on how many rounds one task may take (80 by default).
 - **Custom instructions**: preferences added to the system prompt, such as "I use Arc, not Safari".
-- **Claude Code CLI > CLI path** (shown while Claude Code is the selected provider): leave empty to detect it automatically. Hyperglide looks in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin` and your `PATH`.
+- **Claude Code CLI > CLI path** under **Settings → AI** can stay empty for automatic detection. Hyperglide looks in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin` and your `PATH`.
 - **Voice** selects the microphone for Hyperglide, recognition language and push-to-talk. The pause length applies to continuous listening (⌘D).
 - **Transcription** offers Apple Speech or one local model at a time. Installed voice models stay in `~/Library/Application Support/Hyperglide/Models`. Cohere uses roughly 600 MB, Parakeet roughly 640 MB. First load may take longer while Core ML prepares the Neural Engine.
 - **Speak replies**: read the model's messages aloud.
@@ -322,7 +336,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Troubleshooting
 
-Settings > AI provider > **Test connection** shows the provider's own error. The common ones:
+**Test connection** in a provider's settings (**Settings → AI → Configure**) shows the provider's own error. The table covers common errors.
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
@@ -335,7 +349,7 @@ Settings > AI provider > **Test connection** shows the provider's own error. The
 | "Couldn't connect to LM Studio at localhost:1234" | The local server isn't started | In LM Studio, load a model and start the server on port 1234 (Developer tab). |
 | Very slow local model | Model too large for your Mac's memory | Use a smaller or more quantized model. |
 | "Claude Code isn't signed in" | The CLI isn't signed in | Run `claude` in Terminal and sign in, then check that `claude -p "say hi"` prints a reply. Apps opened from Finder don't see `ANTHROPIC_API_KEY` exported in your shell profile, so signing in is the reliable route. |
-| "Claude Code CLI not found" | It's installed somewhere unusual | Pick Claude Code as the provider, then set Settings > Claude Code CLI > CLI path. |
+| "Claude Code CLI not found" | It's installed somewhere unusual | Open Claude Code's configuration in **Settings → AI** and set **CLI path** under **Claude Code CLI**. |
 
 **Hyperglide keeps asking for permissions after every rebuild.** The app is signed ad hoc, so each build looks like a new app to macOS. Sign with a development certificate (see [Quick start](#build-and-open)). To clear stale entries, remove Hyperglide from the lists in System Settings > Privacy & Security, or run `tccutil reset Accessibility app.hyperglide.mac` and `tccutil reset ScreenCapture app.hyperglide.mac`, then grant them again.
 

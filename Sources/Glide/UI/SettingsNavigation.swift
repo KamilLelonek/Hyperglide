@@ -82,6 +82,14 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
+/// Target within the AI Settings section when opened from the bar, setup hints, or shortcuts.
+enum SettingsAITarget: Equatable, Sendable {
+    case overview
+    case catalog
+    case connections
+    case provider(String)
+}
+
 /// Coordinates active section selection and cancels any in-progress shortcut recording when switching tabs.
 @MainActor
 final class SettingsNavigationModel: ObservableObject {

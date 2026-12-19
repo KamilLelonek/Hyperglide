@@ -87,6 +87,8 @@ public final class CodexAccountTracker: @unchecked Sendable {
     private var current = Snapshot()
     private var digest: Data?
     private var refreshPending = false
+    private var activeTurns = 0
+    private var loginRunning = false
     private let key = SymmetricKey(size: .bits256)
 
     init() {}
@@ -95,6 +97,22 @@ public final class CodexAccountTracker: @unchecked Sendable {
 
     /// OpenAI refused the session since the last refresh: the next `account/read` asks Codex to renew it.
     var needsSessionRefresh: Bool { lock.withLock { refreshPending } }
+
+    /// Whether a turn or a clip analysis is using the session right now.
+    var hasActiveTurn: Bool { lock.withLock { activeTurns > 0 } }
+    func beginTurn() { lock.withLock { activeTurns += 1 } }
+    func endTurn() { lock.withLock { activeTurns -= 1 } }
+
+    /// Claims the only sign-in there may be; false while another one runs. Balanced by `endLogin()`.
+    func beginLogin() -> Bool {
+        lock.withLock {
+            guard !loginRunning else { return false }
+            loginRunning = true
+            return true
+        }
+    }
+
+    func endLogin() { lock.withLock { loginRunning = false } }
 
     /// `account/read` found a ChatGPT account. Returns the account's revision.
     @discardableResult
@@ -182,15 +200,20 @@ public enum CodexAccountCheck {
             return .chatGPT
         } catch let failure as CodexFailure {
             codexLog.info("Codex account check: \(failure.logDescription, privacy: .public)")
-            if let status = CodexAccountStatus(failure) { return status }
-            switch failure {
-            case .launchFailed, .processExited: return .programFailed
-            default: return .unavailable
-            }
+            return status(of: failure)
         } catch {
             // Only a cancellation ends a check without a status.
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
             return .unavailable
+        }
+    }
+
+    /// The status to show for a check that ended with `failure`.
+    static func status(of failure: CodexFailure) -> CodexAccountStatus {
+        if let status = CodexAccountStatus(failure) { return status }
+        switch failure {
+        case .launchFailed, .processExited: return .programFailed
+        default: return .unavailable
         }
     }
 }
@@ -201,7 +224,9 @@ public enum CodexAccountAction: Sendable, Equatable {
     case check
     /// A retry the user asked for: `CodexAccountCheck.run(refreshingSession: true)`.
     case checkAgain
-    /// Cancels the task that runs the check.
+    /// Signs in through the browser: `CodexLogin.run`. Asks first when Codex uses another account.
+    case signIn
+    /// Cancels the task that runs the check or the sign-in.
     case cancel
     /// Opens the Codex CLI page.
     case install
@@ -214,6 +239,7 @@ public enum CodexAccountAction: Sendable, Equatable {
         switch self {
         case .check: return L10n.tr("codex.status.check")
         case .checkAgain: return L10n.tr("codex.status.check_again")
+        case .signIn: return L10n.tr("codex.login.start")
         case .cancel: return L10n.tr("codex.status.cancel")
         case .install: return L10n.tr("provider.ui.get_codex_cli")
         case .update: return L10n.tr("codex.status.update_cli")
@@ -227,18 +253,52 @@ public enum CodexAccountAction: Sendable, Equatable {
 public enum CodexAccountDisplay: Sendable, Equatable {
     case notChecked
     case checking
+    /// A sign-in is running: Codex prepares the page, then the user is in the browser.
+    case signingIn(browserOpened: Bool)
+    case signInFailed(CodexLoginProblem)
     case status(CodexAccountStatus)
 
-    /// What to run in Terminal to sign in (`signInCommand`).
+    /// What to run in Terminal when signing in from Glide doesn't work (`signInCommand`).
     public static let loginCommand = "codex login"
 
     /// Whether the account is confirmed: the only state in which Codex's models may be offered.
     public var isReady: Bool { self == .status(.chatGPT) }
 
+    /// Whether a check or a sign-in is running.
+    public var isBusy: Bool {
+        switch self {
+        case .checking, .signingIn: return true
+        case .notChecked, .signInFailed, .status: return false
+        }
+    }
+
+    /// What replacing the session of `status` means, to agree to before signing in with ChatGPT; nil when
+    /// there is no other account to replace.
+    public static func sessionChangeMessage(for status: CodexAccountStatus) -> String? {
+        switch status {
+        case .apiKey: return L10n.format("codex.login.replace.message", L10n.tr("codex.error.account.api_key"))
+        case let .otherAccount(account): return L10n.format("codex.login.replace.message", name(of: account))
+        default: return nil
+        }
+    }
+
+    private static func name(of account: CodexOtherAccount) -> String {
+        switch account {
+        case .amazonBedrock: return L10n.tr("codex.error.account.bedrock")
+        case .googleCloud: return L10n.tr("codex.error.account.gcp")
+        case .unknown: return L10n.tr("codex.error.account.other")
+        }
+    }
+
     public var title: String {
         switch self {
         case .notChecked: return L10n.tr("codex.status.not_checked")
         case .checking: return L10n.tr("codex.status.checking")
+        case .signingIn(browserOpened: false): return L10n.tr("codex.login.preparing")
+        case .signingIn(browserOpened: true): return L10n.tr("codex.login.browser")
+        case .signInFailed(.updateRequired): return L10n.tr("codex.status.update")
+        case .signInFailed(.sessionInUse), .signInFailed(.alreadyRunning): return L10n.tr("codex.login.busy")
+        case .signInFailed: return L10n.tr("codex.login.failed")
         case let .status(status):
             switch status {
             case .notInstalled: return L10n.tr("codex.status.not_installed")
@@ -258,6 +318,21 @@ public enum CodexAccountDisplay: Sendable, Equatable {
         switch self {
         case .notChecked: return L10n.tr("codex.status.not_checked.detail")
         case .checking: return L10n.tr("codex.status.checking.detail")
+        case .signingIn(browserOpened: false): return L10n.tr("codex.login.preparing.detail")
+        case .signingIn(browserOpened: true): return L10n.tr("codex.login.browser.detail")
+        case let .signInFailed(problem):
+            switch problem {
+            case .updateRequired: return L10n.tr("codex.login.problem.update")
+            case .refused: return L10n.tr("codex.login.problem.refused")
+            case .unsafeAddress: return L10n.tr("codex.login.problem.address")
+            case .browserNotOpened: return L10n.tr("codex.login.problem.browser")
+            case .browserTimedOut: return L10n.tr("codex.login.problem.timeout")
+            case .notCompleted: return L10n.tr("codex.login.problem.not_completed")
+            case .notConfirmed: return L10n.tr("codex.login.problem.not_confirmed")
+            case .interrupted: return L10n.tr("codex.login.problem.interrupted")
+            case .sessionInUse: return L10n.tr("codex.login.problem.in_use")
+            case .alreadyRunning: return L10n.tr("codex.login.problem.running")
+            }
         case let .status(status):
             switch status {
             case .notInstalled: return L10n.tr("codex.status.not_installed.detail")
@@ -269,13 +344,7 @@ public enum CodexAccountDisplay: Sendable, Equatable {
             case .chatGPT: return L10n.tr("codex.status.chatgpt.detail")
             case .apiKey: return L10n.tr("codex.status.api_key.detail")
             case let .otherAccount(account):
-                let name: String
-                switch account {
-                case .amazonBedrock: name = L10n.tr("codex.error.account.bedrock")
-                case .googleCloud: name = L10n.tr("codex.error.account.gcp")
-                case .unknown: name = L10n.tr("codex.error.account.other")
-                }
-                return L10n.format("codex.status.other.detail", name)
+                return L10n.format("codex.status.other.detail", Self.name(of: account))
             case .unavailable: return L10n.tr("codex.status.unavailable.detail")
             }
         }
@@ -285,18 +354,34 @@ public enum CodexAccountDisplay: Sendable, Equatable {
     public var actions: [CodexAccountAction] {
         switch self {
         case .notChecked: return [.check]
-        case .checking: return [.cancel]
+        case .checking, .signingIn: return [.cancel]
+        case let .signInFailed(problem):
+            switch problem {
+            case .updateRequired: return [.update, .checkAgain]
+            case .notConfirmed: return [.checkAgain, .signIn]
+            case .sessionInUse, .alreadyRunning: return [.signIn]
+            case .refused, .unsafeAddress, .browserNotOpened, .browserTimedOut, .notCompleted, .interrupted:
+                return [.signIn, .checkAgain]
+            }
         case let .status(status):
             switch status {
             case .notInstalled: return [.install, .checkAgain]
             case .updateRequired: return [.update, .checkAgain]
-            case .apiKey: return [.useOpenAIAPI, .checkAgain]
-            case .programFailed, .configurationRejected, .signedOut, .chatGPT, .otherAccount, .unavailable:
+            case .apiKey: return [.useOpenAIAPI, .signIn, .checkAgain]
+            case .signedOut, .otherAccount: return [.signIn, .checkAgain]
+            case .programFailed, .configurationRejected, .chatGPT, .unavailable:
                 return [.checkAgain]
             }
         }
     }
 
     /// The command to show next to the status, where the text refers to one.
-    public var signInCommand: String? { self == .status(.signedOut) ? Self.loginCommand : nil }
+    public var signInCommand: String? {
+        switch self {
+        case .signInFailed(.updateRequired), .signInFailed(.refused), .signInFailed(.unsafeAddress), .signInFailed(.browserNotOpened):
+            return Self.loginCommand
+        default:
+            return nil
+        }
+    }
 }

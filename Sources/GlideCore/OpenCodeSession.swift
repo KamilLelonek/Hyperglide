@@ -23,10 +23,15 @@ public final class OpenCodeSession: ClaudeSessioning {
     public private(set) var isRunning = false
 
     private let configProvider: @MainActor () -> HTTPModelConfig?
+    private let locate: @Sendable () async -> String?
+    private let supportDirectory: URL
+    private let signInFile: URL
     private let urlSession: URLSession
     private let streamSession: URLSession
 
     private var server: OpenCodeServerProcess?
+    /// The sign-ins as they were just before `server` was launched.
+    private var serverSignIns = OpenCodeSignInMark.unknown
     private var launchTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
     private var sessionID: String?
@@ -70,8 +75,18 @@ public final class OpenCodeSession: ClaudeSessioning {
         var durationMs: Int { HTTPModelSession.milliseconds(startedAt.duration(to: .now)) }
     }
 
-    public init(configProvider: @escaping @MainActor () -> HTTPModelConfig?) {
+    public convenience init(configProvider: @escaping @MainActor () -> HTTPModelConfig?) {
+        self.init(configProvider: configProvider, locate: { await OpenCodeCLI.resolve() },
+                  supportDirectory: OpenCodeCLI.supportDirectory(), signInFile: OpenCodeCLI.signInFile())
+    }
+
+    /// Designated initializer with the CLI and its folders replaceable (tests run a scripted server).
+    init(configProvider: @escaping @MainActor () -> HTTPModelConfig?, locate: @escaping @Sendable () async -> String?,
+         supportDirectory: URL, signInFile: URL) {
         self.configProvider = configProvider
+        self.locate = locate
+        self.supportDirectory = supportDirectory
+        self.signInFile = signInFile
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
@@ -126,7 +141,7 @@ public final class OpenCodeSession: ClaudeSessioning {
     }
 
     /// Drops the conversation and continues in a new OpenCode session (relaunching the server if the
-    /// prompt changed). The `ClaudeLaunchConfig` argument is ignored.
+    /// prompt or OpenCode's sign-ins changed). The `ClaudeLaunchConfig` argument is ignored.
     public func restart(config: ClaudeLaunchConfig?) throws {
         dropTurns()
         do {
@@ -137,7 +152,7 @@ public final class OpenCodeSession: ClaudeSessioning {
         }
         isRunning = true
         sessionID = nil
-        if let server, server.isRunning, server.agentPrompt == currentAgentPrompt() {
+        if let server, server.isRunning, server.agentPrompt == currentAgentPrompt(), !accountMayHaveChanged {
             createSession(generation: generation, server: server)
         } else {
             stopServer()
@@ -161,6 +176,14 @@ public final class OpenCodeSession: ClaudeSessioning {
 
     // MARK: Server
 
+    /// Whether OpenCode's sign-in file changed since the server was launched (`OpenCodeSignInMark`). The server keeps
+    /// API keys it read at its start, but reads ChatGPT and Copilot sign-ins again for every request: the old
+    /// server can go on with the old account, or hand this conversation to the new one. Only asked between tasks,
+    /// since a renewed token looks the same: a change during a task is noticed when the next one starts.
+    public var accountMayHaveChanged: Bool {
+        server != nil && !serverSignIns.isSame(as: OpenCodeSignInMark(file: signInFile))
+    }
+
     private func validConfig() throws -> HTTPModelConfig {
         guard let config = configProvider() else { throw HTTPModelSessionError.notConfigured }
         if config.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -181,10 +204,15 @@ public final class OpenCodeSession: ClaudeSessioning {
         let gen = generation
         let prompt = currentAgentPrompt()
         let owner = WeakOwner(self)
+        let locate = self.locate
+        let supportDirectory = self.supportDirectory
+        // Before the launch: a sign-in while the server starts counts as a change.
+        let signIns = OpenCodeSignInMark(file: signInFile)
         launchTask = Task { [weak self] in
             do {
-                guard let executable = await OpenCodeCLI.resolve() else { throw OpenCodeError.notInstalled }
-                let server = try await OpenCodeServerProcess.launch(executable: executable, agentPrompt: prompt) { detail in
+                guard let executable = await locate() else { throw OpenCodeError.notInstalled }
+                let server = try await OpenCodeServerProcess.launch(executable: executable, agentPrompt: prompt,
+                                                                    supportDirectory: supportDirectory) { detail in
                     Task { @MainActor in owner.value?.serverExited(generation: gen, detail: detail) }
                 }
                 guard let self, self.generation == gen else {
@@ -193,6 +221,7 @@ public final class OpenCodeSession: ClaudeSessioning {
                 }
                 self.launchTask = nil
                 self.server = server
+                self.serverSignIns = signIns
                 self.startEventStream(server: server, generation: gen)
                 self.createSession(generation: gen, server: server)
             } catch {

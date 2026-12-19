@@ -10,6 +10,7 @@ struct SettingsSidebarView: View {
     @ObservedObject var permissions: UIPermissionMonitor
     @ObservedObject var shortcuts: ShortcutCenter
     var compact: Bool = false
+    var onSelectSection: ((SettingsSection) -> Void)? = nil
     var onLicenses: () -> Void = {}
     var onDone: () -> Void = {}
 
@@ -77,14 +78,16 @@ struct SettingsSidebarView: View {
 
     private func select(_ section: SettingsSection) {
         withAnimation(reduceMotion ? nil : SettingsTheme.selectionSpring) {
-            navigation.select(section, canceling: shortcuts)
+            if let onSelectSection {
+                onSelectSection(section)
+            } else {
+                navigation.select(section, canceling: shortcuts)
+            }
         }
     }
 
     private func move(by delta: Int) {
-        withAnimation(reduceMotion ? nil : SettingsTheme.selectionSpring) {
-            navigation.moveSelection(by: delta, canceling: shortcuts)
-        }
+        select(navigation.selectedSection.stepped(by: delta))
     }
 
     private var brandHeader: some View {

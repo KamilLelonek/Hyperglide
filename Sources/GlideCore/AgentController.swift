@@ -464,14 +464,14 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     /// Launches the CLI for a new task, or restarts it for a fresh conversation when the current one
-    /// is stale, too long, or runs with other launch settings than `current` (e.g. a model picked just
-    /// before submitting, before the debounced `settingsChanged()` arrived).
+    /// is stale, too long, may belong to another account, or runs with other launch settings than `current`
+    /// (e.g. a model picked just before submitting, before the debounced `settingsChanged()` arrived).
     private func launchForTask(_ current: AgentSettings) throws {
         let wasRunning = session.isRunning
         let stale = lastActivity.map { Date().timeIntervalSince($0) > Self.staleConversationInterval } ?? false
         // Unknown launch settings: nothing says the running conversation was held with this connection.
         let launchedDifferently = launchSettings.map { !Self.sameLaunchSettings($0, current) } ?? true
-        if wasRunning && (needsRestart || stale || launchedDifferently || conversationIsTooLong) {
+        if wasRunning && (needsRestart || stale || launchedDifferently || conversationIsTooLong || session.accountMayHaveChanged) {
             try session.restart(config: nil)
             resetConversation()
         } else {

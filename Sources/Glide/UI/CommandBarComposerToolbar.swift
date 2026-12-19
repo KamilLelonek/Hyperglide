@@ -297,6 +297,8 @@ struct CommandBarModelPill: View {
                     }
                 }
                 Divider()
+                Button(l10n.tr("bar.menu.add_provider")) { model.onOpenAISetupTarget(.catalog) }
+                Divider()
                 Button(l10n.tr("bar.resting.new_thread")) { model.onNewConversation() }
                     .disabled(model.phase.isBusy)
                 Button(l10n.tr("bar.error.settings")) { model.onSettings() }

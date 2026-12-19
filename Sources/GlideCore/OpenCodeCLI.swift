@@ -68,6 +68,14 @@ public enum OpenCodeCLI {
         return base.appendingPathComponent("Hyperglide/OpenCode", isDirectory: true)
     }
 
+    /// Where OpenCode 1.x keeps its sign-ins. Glide never opens it, only looks at when it changed
+    /// (`OpenCodeSignInMark`).
+    static func signInFile(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        let data = environment["XDG_DATA_HOME"].flatMap { $0.isEmpty ? nil : $0 }
+            ?? (environment["HOME"] ?? NSHomeDirectory()) + "/.local/share"
+        return URL(fileURLWithPath: data).appendingPathComponent("opencode/auth.json")
+    }
+
     /// The agent's prompt: Glide's system prompt plus the example exchange (OpenCode keeps the
     /// conversation itself, so the example can't be sent as earlier messages).
     public static func agentPrompt(systemPrompt: String, exampleUser: String, exampleReply: String) -> String {
@@ -205,6 +213,29 @@ public enum OpenCodeError: Error, LocalizedError, Equatable, Sendable {
             return message
         }
     }
+}
+
+/// The state of OpenCode's sign-in file, from its metadata alone: the file holds keys and is never opened.
+/// A hint, not proof: different marks mean a sign-in, a sign-out or just a renewed token, and equal ones only that
+/// no change shows in the metadata (a file put back with its old times would look the same, and OpenCode 2 keeps
+/// its sign-ins elsewhere). Kept in memory only.
+enum OpenCodeSignInMark: Equatable {
+    case absent
+    case present(device: Int32, inode: UInt64, size: Int64, seconds: Int, nanoseconds: Int)
+    /// The file can't be looked at, so nothing says the account is still the same.
+    case unknown
+
+    init(file: URL) {
+        var info = stat()
+        guard stat(file.path, &info) == 0 else {
+            self = errno == ENOENT || errno == ENOTDIR ? .absent : .unknown
+            return
+        }
+        self = .present(device: info.st_dev, inode: info.st_ino, size: info.st_size,
+                        seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec)
+    }
+
+    func isSame(as other: OpenCodeSignInMark) -> Bool { self == other && self != .unknown }
 }
 
 /// One `opencode serve` process. Started with `launch`, which returns once the server listens; the pid is

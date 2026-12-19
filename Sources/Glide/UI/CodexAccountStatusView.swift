@@ -3,22 +3,33 @@ import Combine
 import SwiftUI
 import GlideCore
 
-/// The Codex account status one panel shows, and the check behind it. A check starts a local Codex process,
-/// never a conversation; it ends when the panel goes away or its window closes. Both windows that show the
-/// panel keep their views after closing, so the model can't rely on being released.
+/// The Codex account status one panel shows, and the check or sign-in behind it. Either starts a local Codex
+/// process, never a conversation, and ends when the panel goes away or its window closes. Both windows that
+/// show the panel keep their views after closing, so the model can't rely on being released.
 @MainActor
 final class CodexAccountStatusModel: ObservableObject {
     /// `true` asks Codex to renew the session first.
     typealias Checker = @Sendable (Bool) async throws -> CodexAccountStatus
+    /// Takes the account the user agreed to replace, whether a task uses the session, and what to call once
+    /// the browser shows the sign-in page.
+    typealias SignIn = @Sendable (CodexAccountStatus?, @escaping @Sendable () async -> Bool,
+                                  @escaping @Sendable () -> Void) async throws -> CodexLoginOutcome
 
     @Published private(set) var display: CodexAccountDisplay
-    /// The check shown was started with a button, so its result is worth announcing to VoiceOver.
+    /// The other account Codex uses, while the user is asked whether to replace it.
+    @Published private(set) var accountToReplace: CodexAccountStatus?
+    /// Goes up with every sign-in that ended with a confirmed ChatGPT account.
+    @Published private(set) var signInsCompleted = 0
+    /// What is shown was started with a button, so it is worth announcing to VoiceOver.
     private(set) var startedByUser = false
 
     private let runCheck: Checker
+    private let runSignIn: SignIn
+    private let isSessionInUse: @MainActor @Sendable () -> Bool
     private let knownStatus: () -> CodexAccountStatus?
     private let checksAutomatically: Bool
-    private var beforeCheck: CodexAccountDisplay = .notChecked
+    /// The newest status, whatever is shown: what a cancelled check or sign-in goes back to.
+    private var account: CodexAccountStatus?
     private var isInHierarchy = false
     private var isWindowOpen = false
     private var isShown = false
@@ -28,14 +39,26 @@ final class CodexAccountStatusModel: ObservableObject {
     private var task: Task<Void, Never>?
     private var changes: AnyCancellable?
 
-    /// - Parameter checksAutomatically: off in tests, so that a panel they draw never starts the real Codex.
+    /// - Parameters:
+    ///   - isSessionInUse: whether a running task uses the Codex session, which then can't be changed.
+    ///   - checksAutomatically: off in tests, so that a panel they draw never starts the real Codex.
     init(check: @escaping Checker = { try await CodexAccountCheck.run(refreshingSession: $0) },
+         signIn: @escaping SignIn = { replacing, inUse, browserOpened in
+             try await CodexLogin.run(replacing: replacing, isSessionInUse: inUse, openBrowser: { url in
+                 await MainActor.run { NSWorkspace.shared.open(url) }
+             }, browserOpened: browserOpened)
+         },
+         isSessionInUse: @escaping @MainActor @Sendable () -> Bool = { false },
          knownStatus: @escaping () -> CodexAccountStatus? = { CodexAccountTracker.shared.snapshot.status },
          checksAutomatically: Bool = NSClassFromString("XCTestCase") == nil) {
         runCheck = check
+        runSignIn = signIn
+        self.isSessionInUse = isSessionInUse
         self.knownStatus = knownStatus
         self.checksAutomatically = checksAutomatically
-        display = knownStatus().map { CodexAccountDisplay.status($0) } ?? .notChecked
+        let known = knownStatus()
+        account = known
+        display = known.map { CodexAccountDisplay.status($0) } ?? .notChecked
         // Turns, clips and model lists learn about the account too.
         changes = NotificationCenter.default.publisher(for: CodexAccountTracker.didChange)
             .receive(on: DispatchQueue.main)
@@ -57,68 +80,140 @@ final class CodexAccountStatusModel: ObservableObject {
     }
 
     /// Every time the panel shows up: one check that leaves the session's token alone, unless the user
-    /// cancelled the last one. When it goes away: the running check ends.
+    /// cancelled the last one. When it goes away: the running check or sign-in ends. Coming back from the
+    /// browser changes nothing here: the window was open all along.
     private func updateShown() {
         let shown = isInHierarchy && isWindowOpen
         guard shown != isShown else { return }
         isShown = shown
         if !shown {
+            accountToReplace = nil
             stop()
         } else if checksAutomatically, !cancelledByUser {
             check(refreshingSession: false, byUser: false)
         }
     }
 
-    /// Runs a step that belongs to the check; the view handles the others (links, another provider).
+    /// Runs a step that belongs to the check or the sign-in; the view handles the others (links, another provider).
     func perform(_ action: CodexAccountAction) {
         switch action {
         case .check: check(refreshingSession: false, byUser: true)
         case .checkAgain: check(refreshingSession: true, byUser: true)
+        case .signIn: askToSignIn()
         case .cancel:
-            guard display == .checking else { return }
-            cancelledByUser = true
+            // A cancelled sign-in may have finished in the browser, so the next visit does check.
+            if display == .checking { cancelledByUser = true }
             stop()
         case .install, .update, .useOpenAIAPI: break
         }
     }
 
     private func check(refreshingSession: Bool, byUser: Bool) {
-        guard display != .checking else { return }
-        cancelledByUser = false
-        startedByUser = byUser
-        beforeCheck = display
-        display = .checking
-        generation &+= 1
-        let current = generation
+        guard !display.isBusy else { return }
+        let current = begin(.checking, byUser: byUser)
         let run = runCheck
         task = Task { @MainActor [weak self] in
             let status = try? await run(refreshingSession)
             guard let self, self.generation == current else { return }
             self.task = nil
             // Without a status the check was cancelled.
-            self.display = status.map { CodexAccountDisplay.status($0) } ?? self.beforeCheck
+            if let status { self.show(status) } else { self.showAccount() }
         }
     }
 
-    /// Ends the running check, if any, and goes back to what was shown before; a late result is ignored.
+    private func begin(_ display: CodexAccountDisplay, byUser: Bool) -> UInt64 {
+        cancelledByUser = false
+        startedByUser = byUser
+        self.display = display
+        generation &+= 1
+        return generation
+    }
+
+    private func show(_ status: CodexAccountStatus) {
+        account = status
+        display = .status(status)
+    }
+
+    private func showAccount() {
+        display = account.map { CodexAccountDisplay.status($0) } ?? .notChecked
+    }
+
+    // MARK: Signing in
+
+    /// Codex's session is shared with the CLI, so replacing another account needs a yes first.
+    private func askToSignIn() {
+        guard !display.isBusy else { return }
+        if let account, CodexAccountDisplay.sessionChangeMessage(for: account) != nil {
+            accountToReplace = account
+        } else {
+            signIn(replacing: nil)
+        }
+    }
+
+    func keepAccount() { accountToReplace = nil }
+
+    /// - Parameter replacing: the account the user agreed to replace.
+    func signIn(replacing: CodexAccountStatus?) {
+        guard !display.isBusy else { return }
+        accountToReplace = nil
+        guard !isSessionInUse() else {
+            startedByUser = true
+            display = .signInFailed(.sessionInUse)
+            return
+        }
+        let current = begin(.signingIn(browserOpened: false), byUser: true)
+        let run = runSignIn
+        let sessionInUse = isSessionInUse
+        let inUse: @Sendable () async -> Bool = { await sessionInUse() }
+        let browserOpened: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor [weak self] in self?.browserOpened(current) }
+        }
+        task = Task { @MainActor [weak self] in
+            let outcome = try? await run(replacing, inUse, browserOpened)
+            guard let self, self.generation == current else { return }
+            self.task = nil
+            switch outcome {
+            case let .account(status)?:
+                self.show(status)
+                if status == .chatGPT { self.signInsCompleted += 1 }
+            case let .failed(problem)?:
+                // The attempt may have found another account than the one shown before.
+                if let known = self.knownStatus() { self.account = known }
+                self.display = .signInFailed(problem)
+            case nil:
+                self.showAccount()
+            }
+        }
+    }
+
+    private func browserOpened(_ attempt: UInt64) {
+        guard attempt == generation, display == .signingIn(browserOpened: false) else { return }
+        display = .signingIn(browserOpened: true)
+    }
+
+    // MARK: Ending
+
+    /// Ends the running check or sign-in, if any, and goes back to the last known status; a late result is
+    /// ignored.
     private func stop() {
-        guard display == .checking else { return }
+        guard display.isBusy else { return }
         generation &+= 1
         task?.cancel()
         task = nil
         // Not a result: nothing to announce.
         startedByUser = false
-        display = beforeCheck
+        showAccount()
     }
 
     private func showKnownStatus() {
         guard let status = knownStatus() else { return }
-        if display == .checking {
-            // The running check reports its own result; this is what a cancellation goes back to.
-            beforeCheck = .status(status)
-        } else {
-            display = .status(status)
-        }
+        let isNew = status != account
+        account = status
+        // A running check or sign-in reports its own result; this is what a cancellation goes back to.
+        if display.isBusy { return }
+        // Why a sign-in failed stays readable until something else is learned.
+        if case .signInFailed = display, !isNew { return }
+        display = .status(status)
     }
 }
 
@@ -164,6 +259,14 @@ struct CodexHostWindowObserver: NSViewRepresentable {
     }
 }
 
+/// The account's model list, loaded by the panel around the Codex row.
+struct CodexModelList {
+    var isLoading = false
+    /// Why the last attempt failed, where the panel doesn't say so itself.
+    var problem: String?
+    var load: @MainActor () -> Void = {}
+}
+
 /// The ChatGPT row of the Codex provider: name, account status and the next step on the right, with the
 /// explanation underneath. The steps move below the status when they don't fit beside it.
 struct CodexAccountStatusView: View {
@@ -171,17 +274,21 @@ struct CodexAccountStatusView: View {
     /// The Codex CLI page, for installing and updating.
     let helpURL: URL?
     let onUseOpenAIAPI: () -> Void
+    /// Loaded once a sign-in ended with a confirmed account.
+    let models: CodexModelList
 
     @StateObject private var status: CodexAccountStatusModel
     @ObservedObject private var l10n = AppLocalization.shared
     @Environment(\.openURL) private var openURL
 
     @MainActor
-    init(compact: Bool, helpURL: URL?, onUseOpenAIAPI: @escaping () -> Void, model: CodexAccountStatusModel? = nil) {
+    init(compact: Bool, helpURL: URL?, onUseOpenAIAPI: @escaping () -> Void, models: CodexModelList = CodexModelList(),
+         isSessionInUse: @escaping @MainActor @Sendable () -> Bool = { false }, model: CodexAccountStatusModel? = nil) {
         self.compact = compact
         self.helpURL = helpURL
         self.onUseOpenAIAPI = onUseOpenAIAPI
-        _status = StateObject(wrappedValue: model ?? CodexAccountStatusModel())
+        self.models = models
+        _status = StateObject(wrappedValue: model ?? CodexAccountStatusModel(isSessionInUse: isSessionInUse))
     }
 
     private var display: CodexAccountDisplay { status.display }
@@ -209,6 +316,7 @@ struct CodexAccountStatusView: View {
             if let command = display.signInCommand {
                 UICommandSnippet(command: command)
             }
+            if display.isReady, let problem = models.problem, !models.isLoading { modelListProblem(problem) }
         }
         .padding(compact ? 10 : 12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -225,15 +333,39 @@ struct CodexAccountStatusView: View {
         .onAppear { status.setInHierarchy(true) }
         .onDisappear { status.setInHierarchy(false) }
         .onChange(of: status.display) { old, new in
-            guard old == .checking, new != .checking, status.startedByUser else { return }
+            guard status.startedByUser, new.isWorthAnnouncing(after: old) else { return }
             AccessibilityNotification.Announcement("\(new.title). \(new.detail)").post()
+        }
+        .onChange(of: status.signInsCompleted) { _, _ in models.load() }
+        .confirmationDialog(l10n.tr("codex.login.replace.title"), isPresented: asksToReplace, titleVisibility: .visible,
+                            presenting: status.accountToReplace) { account in
+            Button(l10n.tr("codex.login.replace.confirm")) { status.signIn(replacing: account) }
+            Button(l10n.tr("codex.status.cancel"), role: .cancel) {}
+        } message: { account in
+            Text(CodexAccountDisplay.sessionChangeMessage(for: account) ?? "")
+        }
+    }
+
+    private var asksToReplace: Binding<Bool> {
+        Binding(get: { status.accountToReplace != nil }, set: { if !$0 { status.keepAccount() } })
+    }
+
+    private func modelListProblem(_ problem: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(problem)
+                .font(.system(size: 11.5))
+                .foregroundStyle(SettingsBadgeTone.warning.foreground)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(l10n.tr("provider.ui.refresh_models")) { models.load() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
         }
     }
 
     private func heading(wraps: Bool) -> some View {
         HStack(spacing: 10) {
             Group {
-                if display == .checking {
+                if display.isBusy {
                     ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: display.symbol)
@@ -278,8 +410,10 @@ struct CodexAccountStatusView: View {
     }
 
     private func perform(_ action: CodexAccountAction) {
+        // "Cancel" takes the place of the button that was just pressed: a double click isn't a cancellation.
+        if action == .cancel, let event = NSApp.currentEvent, event.type == .leftMouseUp, event.clickCount > 1 { return }
         switch action {
-        case .check, .checkAgain, .cancel: status.perform(action)
+        case .check, .checkAgain, .signIn, .cancel: status.perform(action)
         case .install, .update: if let helpURL { openURL(helpURL) }
         case .useOpenAIAPI: onUseOpenAIAPI()
         }
@@ -289,18 +423,27 @@ struct CodexAccountStatusView: View {
 extension CodexAccountDisplay {
     var tone: SettingsBadgeTone {
         switch self {
-        case .notChecked, .checking: return .neutral
+        case .notChecked, .checking, .signingIn: return .neutral
         case .status(.chatGPT): return .positive
-        case .status: return .warning
+        case .status, .signInFailed: return .warning
         }
     }
 
-    /// Whether the first step gets the accent: not while checking, nor once everything works.
-    var leadsToFix: Bool { self != .checking && !isReady }
+    /// Whether the first step gets the accent: not while something runs, nor once everything works.
+    var leadsToFix: Bool { !isBusy && !isReady }
+
+    /// A result, or the moment the user has to go on in the browser.
+    func isWorthAnnouncing(after old: CodexAccountDisplay) -> Bool {
+        if self == .signingIn(browserOpened: true) { return true }
+        if case .signInFailed = self { return true }
+        return old.isBusy && !isBusy
+    }
 
     var symbol: String {
         switch self {
-        case .notChecked, .checking: return "person.crop.circle"
+        case .notChecked, .checking, .signingIn: return "person.crop.circle"
+        case .signInFailed(.updateRequired): return "arrow.down.circle"
+        case .signInFailed: return "person.crop.circle.badge.exclamationmark"
         case let .status(status):
             switch status {
             case .chatGPT: return "checkmark.circle.fill"

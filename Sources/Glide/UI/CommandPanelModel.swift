@@ -354,6 +354,7 @@ final class CommandPanelModel: ObservableObject {
     var onOpenNotes: () -> Void = {}
     var onSettings: () -> Void = {}
     var onOpenAISetup: () -> Void = {}
+    var onOpenAISetupTarget: (SettingsAITarget) -> Void = { _ in }
     var onSelectModel: (String) -> Void = { _ in }
     var onSelectEffort: (String) -> Void = { _ in }
     var onConfirm: (Bool) -> Void = { _ in }
