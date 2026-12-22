@@ -171,6 +171,10 @@ final class ScreenStudioURLSessionTransport: ScreenStudioHTTPTransport, @uncheck
 ///
 /// Calls only the tools in `allowedTools`. Read-only tools are repeated once after an expired session;
 /// tools that change the recording are sent exactly once, whatever happens.
+///
+/// Cancellation: a cancelled task sends nothing, and a late reply never leads to the next request. A control
+/// tool already sent is not repeated: `CancellationError` while it is in flight means its outcome is
+/// unknown; a reply that arrived is returned, since its change happened.
 @MainActor
 final class ScreenStudioMCPClient {
     nonisolated static let endpoint = URL(string: "http://127.0.0.1:38240/mcp")!
@@ -212,6 +216,7 @@ final class ScreenStudioMCPClient {
             "clientInfo": ["name": "glide", "version": "1.0"],
         ]
         let (message, response) = try await rpc(method: "initialize", params: params, timeout: timeout, useSession: false)
+        try Task.checkCancellation() // a late reply opens no session
         if let error = message["error"] as? [String: Any] {
             throw ScreenStudioError.protocolFailure(L10n.format("ss.state.init_error", error["message"] as? String ?? L10n.tr("ss.state.unknown_error")))
         }
@@ -235,15 +240,19 @@ final class ScreenStudioMCPClient {
         let readOnly = Self.readOnlyTools.contains(name)
         let params: [String: Any] = ["name": name, "arguments": arguments]
 
+        try Task.checkCancellation()
         // Opening the session sends nothing to the tool, so its failures stay transport errors.
         try await connect(timeout: timeout)
+        try Task.checkCancellation() // connect swallows a cancelled notify
         let message: [String: Any]
         do {
             message = try await rpc(method: "tools/call", params: params, timeout: timeout, useSession: true).0
         } catch ScreenStudioSessionGone.gone {
             resetSession()
             guard readOnly else { throw ScreenStudioError.sessionExpired(action: action) }
+            try Task.checkCancellation()
             try await connect(timeout: timeout)
+            try Task.checkCancellation()
             do {
                 message = try await rpc(method: "tools/call", params: params, timeout: timeout, useSession: true).0
             } catch ScreenStudioSessionGone.gone {
@@ -259,6 +268,7 @@ final class ScreenStudioMCPClient {
             case .bodyTooLarge: throw ScreenStudioError.protocolFailure(L10n.tr("ss.state.body_too_large"))
             }
         }
+        if readOnly { try Task.checkCancellation() } // a late read drives no next step
         return try Self.decodeToolResult(message, action: action)
     }
 
@@ -303,7 +313,11 @@ final class ScreenStudioMCPClient {
         let transport = self.transport
         let nanoseconds = UInt64(max(0.001, request.timeout) * 1_000_000_000)
         return try await withThrowingTaskGroup(of: ScreenStudioHTTPResponse.self) { group in
-            group.addTask { try await transport.send(request) }
+            group.addTask {
+                // A child may start already cancelled, and a transport may not check on entry.
+                try Task.checkCancellation()
+                return try await transport.send(request)
+            }
             group.addTask {
                 try await Task.sleep(nanoseconds: nanoseconds)
                 throw ScreenStudioTransportError.timedOut

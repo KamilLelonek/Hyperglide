@@ -78,10 +78,31 @@ final class OpenCodeTests: XCTestCase {
     }
 
     func testUserMessages() {
-        XCTAssertTrue(OpenCodeSession.userMessage("Free usage exceeded, subscribe to Go").contains("free usage limit"))
-        XCTAssertTrue(OpenCodeSession.userMessage("Free usage limit reached. Free models work in OpenCode").contains("Try again later"))
-        XCTAssertEqual(OpenCodeSession.userMessage("invalid api key"), "OpenCode: invalid api key")
-        XCTAssertEqual(OpenCodeSession.userMessage("OpenCode is busy"), "OpenCode is busy")
+        let freeLimit = L10n.tr("opencode.error.free_limit")
+        XCTAssertEqual(OpenCodeSession.userMessage("Free usage exceeded, subscribe to Go"), freeLimit)
+        XCTAssertEqual(OpenCodeSession.userMessage("Free usage limit reached. Free models work in OpenCode"), freeLimit)
+        XCTAssertEqual(OpenCodeSession.userMessage("Too many requests"), L10n.format("http.error.429", "OpenCode", ""))
+        XCTAssertEqual(OpenCodeSession.userMessage("invalid api key"), L10n.tr("opencode.error.auth"))
+        XCTAssertEqual(OpenCodeSession.userMessage("HTTP 403"), L10n.tr("opencode.error.auth"))
+        XCTAssertEqual(OpenCodeSession.userMessage("401"), L10n.tr("opencode.error.auth"))
+        XCTAssertEqual(OpenCodeSession.userMessage("Error 429: slow down"), L10n.format("http.error.429", "OpenCode", ""))
+        XCTAssertEqual(OpenCodeSession.userMessage("status code: 503"), L10n.format("http.error.529", "OpenCode"))
+        // Digits inside an id or a path are no status code.
+        XCTAssertEqual(OpenCodeSession.userMessage("request req-4401-403x failed at /v1/429/run id 5040"),
+                       L10n.format("http.error.reported", "OpenCode", ""))
+        XCTAssertEqual(OpenCodeSession.userMessage("Model not found: x"), L10n.format("opencode.error.prefix", L10n.tr("opencode.error.check_model")))
+        XCTAssertEqual(OpenCodeSession.userMessage("OpenCode is busy"), L10n.format("http.error.529", "OpenCode"))
+        XCTAssertEqual(OpenCodeSession.userMessage("request timed out"), L10n.tr("opencode.error.timed_out"))
+        XCTAssertEqual(OpenCodeSession.userMessage("something else"), L10n.format("http.error.reported", "OpenCode", ""))
+    }
+
+    /// Whatever OpenCode's error quotes (a key, an address, a sign-in link, a reply) stays out of the message.
+    func testAnErrorsOwnWordsNeverReachTheMessage() {
+        let secret = "SYNTH-SECRET-7Q sk-synthetic-0000 someone@example.invalid https://auth.example.invalid/login?code=SYNTH"
+        for message in ["invalid api key \(secret)", "Rate limit: \(secret)", "\(secret)", "OpenCode \(secret)"] {
+            let shown = OpenCodeSession.userMessage(message)
+            for part in ["SYNTH", "sk-synthetic", "example.invalid", "code="] { XCTAssertFalse(shown.contains(part)) }
+        }
     }
 
     func testModelSplitAndListParsing() {
@@ -90,12 +111,36 @@ final class OpenCodeTests: XCTestCase {
         XCTAssertTrue(OpenCodeCLI.split(model: " opencode/big-pickle ") == ("opencode", "big-pickle"))
         let list = "opencode/gpt-5.4\nopencode/deepseek-v4.1-flash-free\nminimax/DeepSeek-Flash\nnot a model\n"
         XCTAssertEqual(OpenCodeCLI.parseModelList(list), ["deepseek-v4.1-flash-free", "gpt-5.4", "minimax/DeepSeek-Flash"])
+
+        // Empty parts, paths and sign-in links with a query are no models; a group or region keeps its provider.
+        let messy = ["opencode//x", "opencode/", "/x", "/Users/someone/models/x", "https://auth.example.invalid/login?code=SYNTH",
+                     "auth.example.invalid/login?code=SYNTH", "opencode/team/x", "openrouter/team/x:free",
+                     "amazon-bedrock/eu.anthropic.claude-x", "opencode/y-free"].joined(separator: "\n")
+        let listed = OpenCodeCLI.parseModelList(messy)
+        XCTAssertEqual(listed, ["y-free", "opencode/team/x", "openrouter/team/x:free", "amazon-bedrock/eu.anthropic.claude-x"])
+        XCTAssertTrue(OpenCodeCLI.split(model: "y-free") == ("opencode", "y-free"))
+        XCTAssertTrue(OpenCodeCLI.split(model: "opencode/team/x") == ("opencode", "team/x"), "still OpenCode's own")
+        XCTAssertTrue(OpenCodeCLI.split(model: "openrouter/team/x:free") == ("openrouter", "team/x:free"))
+        XCTAssertTrue(OpenCodeCLI.split(model: "amazon-bedrock/eu.anthropic.claude-x") == ("amazon-bedrock", "eu.anthropic.claude-x"))
     }
 
     func testListeningURLIsLoopbackOnly() {
         XCTAssertEqual(OpenCodeCLI.listeningURL(in: "opencode server listening on http://127.0.0.1:52811")?.port, 52811)
         XCTAssertNil(OpenCodeCLI.listeningURL(in: "opencode server listening on http://10.0.0.5:52811"))
         XCTAssertNil(OpenCodeCLI.listeningURL(in: "Warning: OPENCODE_SERVER_PASSWORD is not set"))
+        XCTAssertEqual(OpenCodeCLI.listeningURL(in: "OpenCode Server Listening On http://localhost:4096\r\n")?.absoluteString,
+                       "http://localhost:4096")
+        for line in ["Warning: see http://127.0.0.1:52811 for help", "note: opencode server listening on http://127.0.0.1:52811",
+                     "opencode server listening on http://127.0.0.1:0", "opencode server listening on http://127.0.0.1:65536",
+                     "opencode server listening on http://127.0.0.1:", "opencode server listening on https://127.0.0.1:52811",
+                     "opencode server listening on http://user:pw@127.0.0.1:52811",
+                     "opencode server listening on http://127.0.0.1:52811/path",
+                     "opencode server listening on http://127.0.0.1:52811?code=x",
+                     "opencode server listening on http://127.0.0.1:52811#x",
+                     "opencode server listening on http://127.0.0.1:52811 and more",
+                     "opencode server listening on http://127.0.0.1.example.invalid:52811"] {
+            XCTAssertNil(OpenCodeCLI.listeningURL(in: line), line)
+        }
     }
 
     func testServerEnvironmentKeepsUserSetupOut() {
@@ -166,6 +211,148 @@ final class OpenCodeTests: XCTestCase {
         XCTAssertEqual(preset.backend, .openCode)
         XCTAssertFalse(preset.makeConfig(model: preset.defaultModel, systemPrompt: "").requiresAPIKey)
         XCTAssertEqual(ModelPreset.preset(id: "opencode"), preset)
+    }
+
+    // MARK: Pid files and connection test folders
+
+    private func scratchFolder() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("glide-opencode-pid-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return folder
+    }
+
+    func testAPidRecordNeedsTheNumberAndTheStartTime() throws {
+        XCTAssertNil(OpenCodeProcessRecord(line: "4242"), "a bare number (Glide 0.5) proves nothing")
+        XCTAssertNil(OpenCodeProcessRecord(line: "1 2 3"))
+        XCTAssertNil(OpenCodeProcessRecord(line: "x 2 3"))
+        XCTAssertEqual(OpenCodeProcessRecord(line: " 4242 17 18\n")?.line, "4242 17 18")
+        let me = try XCTUnwrap(OpenCodeProcessRecord.running(pid: getpid())?.record)
+        XCTAssertTrue(me.isRunning)
+        XCTAssertFalse(OpenCodeProcessRecord(pid: me.pid, startSeconds: me.startSeconds + 1, startMicroseconds: me.startMicroseconds).isRunning,
+                       "the same number with another start is another process")
+    }
+
+    func testALeftoverServerIsStoppedOnlyWhenTheFileNamesThatVeryOrphan() async throws {
+        let pidFile = try scratchFolder().appendingPathComponent("server.pid")
+        // As a crashed Hyperglide leaves its server: started by a parent that is gone.
+        let orphan = try orphanProcess("/bin/sleep 30")
+        // Another process of the user's, whose parent (this test) runs.
+        let bystander = Process()
+        bystander.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        bystander.arguments = ["30"]
+        try bystander.run()
+        defer { bystander.terminate() }
+        let owned = try XCTUnwrap(OpenCodeProcessRecord.running(pid: bystander.processIdentifier)?.record)
+
+        func leftover(_ text: String) throws -> Bool {
+            try Data(text.utf8).write(to: pidFile)
+            return OpenCodeServerProcess.stopLeftover(pidFile: pidFile)
+        }
+        XCTAssertTrue(try leftover("\(orphan.pid)"))
+        XCTAssertTrue(try leftover("\(orphan.pid) \(orphan.startSeconds + 1) \(orphan.startMicroseconds)"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pidFile.path))
+        XCTAssertTrue(orphan.isRunning, "a number alone stops nothing")
+
+        XCTAssertFalse(try leftover(owned.line))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pidFile.path), "a running app's file stays")
+        XCTAssertTrue(bystander.isRunning)
+
+        try FileManager.default.removeItem(at: pidFile)
+        try FileManager.default.createSymbolicLink(at: pidFile, withDestinationURL: URL(fileURLWithPath: "/dev/null"))
+        XCTAssertTrue(OpenCodeServerProcess.stopLeftover(pidFile: pidFile), "a link is never followed")
+        XCTAssertNil(try? FileManager.default.attributesOfItem(atPath: pidFile.path))
+
+        XCTAssertTrue(try leftover(orphan.line))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pidFile.path))
+        XCTAssertFalse(orphan.isRunning, "gone before its file is")
+        XCTAssertTrue(bystander.isRunning)
+
+        // An orphan that ignores SIGTERM gets a SIGKILL once it is checked again.
+        let stubborn = try orphanProcess("(trap '' TERM; exec /bin/sleep 30)")
+        try Data(stubborn.line.utf8).write(to: pidFile)
+        XCTAssertTrue(OpenCodeServerProcess.stopLeftover(pidFile: pidFile, grace: 0.3))
+        XCTAssertFalse(stubborn.isRunning)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pidFile.path))
+        XCTAssertTrue(bystander.isRunning)
+    }
+
+    /// Starts `command` in the background of a shell that ends at once, as a crashed Hyperglide leaves its server.
+    private func orphanProcess(_ command: String) throws -> OpenCodeProcessRecord {
+        let shell = try XCTUnwrap(ClaudeProcessRunner.run("/bin/sh", ["-c", "\(command) </dev/null >/dev/null 2>&1 & echo $!"], timeout: 5))
+        let pid = try XCTUnwrap(pid_t(shell.stdout.trimmingCharacters(in: .whitespacesAndNewlines)))
+        let deadline = Date().addingTimeInterval(5)
+        while OpenCodeProcessRecord.running(pid: pid)?.parent != 1, Date() < deadline { usleep(10_000) }
+        let found = try XCTUnwrap(OpenCodeProcessRecord.running(pid: pid))
+        XCTAssertEqual(found.parent, 1)
+        addTeardownBlock { if found.record.isRunning { kill(found.record.pid, SIGKILL) } }
+        return found.record
+    }
+
+    func testAMissingBinaryStartsNothingAndAFolderInThePidFilesPlaceStays() async throws {
+        let support = try scratchFolder()
+        let pidFile = support.appendingPathComponent("server.pid")
+        try FileManager.default.createDirectory(at: pidFile, withIntermediateDirectories: true)
+        let inside = pidFile.appendingPathComponent("keep")
+        try Data("someone's".utf8).write(to: inside)
+        XCTAssertTrue(OpenCodeServerProcess.stopLeftover(pidFile: pidFile))
+        OpenCodeServerProcess.removePIDFile(pidFile, ifItNames: "someone's")
+        let started = Date()
+        do {
+            _ = try await OpenCodeServerProcess.launch(executable: support.appendingPathComponent("missing").path, agentPrompt: "",
+                                                       supportDirectory: support, onExit: {})
+            XCTFail("no binary, no server")
+        } catch {
+            guard case OpenCodeError.launchFailed = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5, "nothing to wait for")
+        XCTAssertEqual(try String(contentsOf: inside, encoding: .utf8), "someone's", "a folder there is left as it is")
+    }
+
+    func testAServerRemovesOnlyAPidFileThatStillNamesIt() throws {
+        let pidFile = try scratchFolder().appendingPathComponent("server.pid")
+        try Data("4242 17 18".utf8).write(to: pidFile)
+        OpenCodeServerProcess.removePIDFile(pidFile, ifItNames: "4343 17 18")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pidFile.path), "another server's file")
+        OpenCodeServerProcess.removePIDFile(pidFile, ifItNames: "4242 17 18")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pidFile.path))
+
+        let target = pidFile.deletingLastPathComponent().appendingPathComponent("elsewhere")
+        try Data("4242 17 18".utf8).write(to: target)
+        try FileManager.default.createSymbolicLink(at: pidFile, withDestinationURL: target)
+        OpenCodeServerProcess.removePIDFile(pidFile, ifItNames: "4242 17 18")
+        XCTAssertNotNil(try? FileManager.default.attributesOfItem(atPath: pidFile.path), "a link is not read through")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    func testOnlyTheConnectionTestFoldersOfAGoneHyperglideAreRemoved() throws {
+        let root = try scratchFolder()
+        let probes = root.appendingPathComponent("probes")
+        let mine = try XCTUnwrap(OpenCodeServerProcess.makeProbeFolder(in: probes))
+        let fm = FileManager.default
+        func folder(_ name: String) throws -> URL {
+            let url = probes.appendingPathComponent(name)
+            try fm.createDirectory(at: url.appendingPathComponent("workdir"), withIntermediateDirectories: true)
+            return url
+        }
+        let gone = try folder("4242-1-2-\(UUID().uuidString)")
+        let lowercase = try folder("4242-1-2-\(UUID().uuidString.lowercased())")
+        let padded = try folder("04242-1-2-\(UUID().uuidString)")
+        let notes = try folder("notes")
+        let elsewhere = try folder("../elsewhere")
+        let link = probes.appendingPathComponent("4242-1-3-\(UUID().uuidString)")
+        try fm.createSymbolicLink(at: link, withDestinationURL: elsewhere)
+
+        OpenCodeServerProcess.removeAbandonedProbes(in: probes)
+        XCTAssertTrue(fm.fileExists(atPath: mine.path), "this Hyperglide runs")
+        XCTAssertFalse(fm.fileExists(atPath: gone.path))
+        for kept in [lowercase, padded, notes] { XCTAssertTrue(fm.fileExists(atPath: kept.path), kept.lastPathComponent) }
+        XCTAssertNotNil(try? fm.attributesOfItem(atPath: link.path), "a link is left alone")
+        XCTAssertTrue(fm.fileExists(atPath: elsewhere.appendingPathComponent("workdir").path))
+
+        let linkedProbes = root.appendingPathComponent("linked")
+        try fm.createSymbolicLink(at: linkedProbes, withDestinationURL: probes)
+        XCTAssertNil(OpenCodeServerProcess.makeProbeFolder(in: linkedProbes), "no folder through a link")
     }
 
     // MARK: DeepSeek tool-call markup

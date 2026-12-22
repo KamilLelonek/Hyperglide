@@ -12,10 +12,6 @@ final class ConversationFixedPauseTests: XCTestCase {
     private var recognizer: ConversationRecognizer!
     private var microphone: ConversationMicrophone!
     private var heard: [(text: String, at: TimeInterval)] = []
-    /// When each text of `play` really reached the listener (a busy machine plays late).
-    private var recognized: [TimeInterval] = []
-    /// The listener's waits that ended later than it asked for.
-    private var oversleeps: [(began: TimeInterval, late: TimeInterval)] = []
 
     override func setUp() async throws {
         suite = "app.glide.tests.fixed-pause-\(UUID())"
@@ -23,6 +19,8 @@ final class ConversationFixedPauseTests: XCTestCase {
         defaults.set("fixed", forKey: "voiceCommitMode")
         defaults.set(1.5, forKey: "voiceCommitPause")
         let settings = AppSettings(defaults: defaults)
+        // The recognizer below plays Apple Speech, a recipient of the voice (R6): answered for here, in this suite only.
+        settings.setAppleSpeechConsent(.granted)
         settings.voiceLocale = "pl-PL"
         settings.voiceAccuracy = .parakeetV3
         let store = VoiceModelStore(selection: .parakeetV3, root: FileManager.default.temporaryDirectory,
@@ -35,13 +33,7 @@ final class ConversationFixedPauseTests: XCTestCase {
             openMicrophone: { _, sink, _ in opened.open(sink) },
             makeRecognizer: { _ in recognizer },
             makeRecorder: { UtteranceRecorder() },
-            perf: PerfTrace(file: FileManager.default.temporaryDirectory.appendingPathComponent(suite), isEnabled: { false }),
-            sleep: { [weak self] seconds in
-                let began = ProcessInfo.processInfo.systemUptime
-                try? await Task.sleep(for: .seconds(seconds))
-                let late = ProcessInfo.processInfo.systemUptime - began - seconds
-                if late > 0 { self?.oversleeps.append((began, late)) }
-            }))
+            perf: PerfTrace(file: FileManager.default.temporaryDirectory.appendingPathComponent(suite), isEnabled: { false })))
         speech.onUtterance = { [weak self] in self?.heard.append(($0, ProcessInfo.processInfo.systemUptime)) }
         try await speech.start(mode: .continuous)
         microphone = try XCTUnwrap(opened.microphone)
@@ -60,7 +52,6 @@ final class ConversationFixedPauseTests: XCTestCase {
         for index in 0..<Int((total * 10).rounded()) {
             let time = Double(index) / 10
             while let next = pending.first, next.at <= time + 0.001 {
-                recognized.append(ProcessInfo.processInfo.systemUptime)
                 recognizer.onText?(next.words)
                 pending.removeFirst()
             }
@@ -76,11 +67,7 @@ final class ConversationFixedPauseTests: XCTestCase {
             (0.5, "otwórz"), (1.0, "otwórz safari"), (1.6, "Otwórz Safari."), // Punctuation is not a new word.
         ])
         XCTAssertEqual(heard.map(\.text), ["Otwórz Safari."])
-        // From when "safari" really arrived, less only what the system's timer overslept.
-        let sent = try XCTUnwrap(heard.first).at
-        let lastNewWord = recognized[1]
-        let overslept = oversleeps.filter { $0.began >= lastNewWord && $0.began < sent }.map(\.late).reduce(0, +)
-        XCTAssertEqual(sent - lastNewWord - overslept, 1.5, accuracy: 0.25)
+        XCTAssertEqual(try XCTUnwrap(times.first), 2.5, accuracy: 0.25)
         print("K5 fixed pause, after the last word:", times.map { String(format: "%.2f", $0) })
     }
 
@@ -117,10 +104,16 @@ final class ConversationMicrophone: OpenMicrophone, @unchecked Sendable {
     final class Box: @unchecked Sendable {
         private let lock = NSLock()
         private var _microphone: ConversationMicrophone?
+        private var _count = 0
         var microphone: ConversationMicrophone? { lock.withLock { _microphone } }
+        /// How many the listener opened.
+        var count: Int { lock.withLock { _count } }
         func open(_ sink: SpeechAudioSink) -> ConversationMicrophone {
             let microphone = ConversationMicrophone(sink)
-            lock.withLock { _microphone = microphone }
+            lock.withLock {
+                _microphone = microphone
+                _count += 1
+            }
             return microphone
         }
     }

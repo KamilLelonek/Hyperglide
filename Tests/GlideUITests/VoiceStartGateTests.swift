@@ -34,6 +34,14 @@ private final class FakeRecognizer {
 
 @MainActor
 final class VoiceStartGateTests: XCTestCase {
+    /// A real listener, for the tests about the recipient of the voice (R6).
+    private var rig: ConversationRig?
+
+    override func tearDown() async throws {
+        await rig?.cleanUp()
+        rig = nil
+    }
+
     private func waitForPendingStarts(_ recognizer: FakeRecognizer, count: Int) async {
         for _ in 0..<200 where recognizer.pendingStarts < count { await Task.yield() }
         XCTAssertEqual(recognizer.pendingStarts, count)
@@ -112,6 +120,71 @@ final class VoiceStartGateTests: XCTestCase {
         XCTAssertFalse(goesOn)
         XCTAssertEqual(stops, 1)
         XCTAssertFalse(listening)
+    }
+
+    // MARK: Recipient of the voice (R6), with a real listener
+
+    private func startSession(_ gate: VoiceStartGate, _ rig: ConversationRig) -> (UInt64, Task<Bool, Error>) {
+        let token = gate.claim()
+        let task = Task { @MainActor in
+            try await gate.run(token, start: { try await rig.speech.start(mode: .continuous) },
+                               isListening: { rig.speech.isListening },
+                               stop: { rig.speech.stop() })
+        }
+        return (token, task)
+    }
+
+    /// A start without the user's answer reaches whoever pressed, so the bar can say why; nothing is stopped.
+    func testAStartWithoutAnAnswerReachesTheCallerAndStopsNothing() async throws {
+        let rig = try ConversationRig(appleSpeech: .undecided)
+        self.rig = rig
+        let gate = VoiceStartGate()
+        var stops = 0
+        let token = gate.claim()
+        do {
+            _ = try await gate.run(token, start: { try await rig.speech.start(mode: .continuous) },
+                                   isListening: { rig.speech.isListening },
+                                   stop: { stops += 1; rig.speech.stop() })
+            XCTFail("a start without an answer went on")
+        } catch SpeechListenerError.appleSpeechConsentRequired {
+            // Refused before anything was asked of macOS.
+        } catch {
+            XCTFail("expected appleSpeechConsentRequired, got \(error)")
+        }
+        XCTAssertTrue(gate.owns(token))
+        XCTAssertEqual(stops, 0)
+        XCTAssertFalse(rig.speech.isListening)
+        XCTAssertEqual(rig.microphonesOpened, 0)
+    }
+
+    /// The answer is withdrawn while a conversation sets up its recognizer and given again at once; the user starts
+    /// again. The first start, coming back last, neither listens nor stops the newer session, whose words go out.
+    func testARevocationDuringAStartLeavesTheNewerSessionListening() async throws {
+        let rig = try ConversationRig(mode: .fixed)
+        self.rig = rig
+        let gate = VoiceStartGate()
+        rig.holdsRecognizerSetup = true
+
+        let (_, first) = startSession(gate, rig)
+        try await rig.waitForSetups(1)
+        rig.settings.setAppleSpeechConsent(.denied)
+        XCTAssertFalse(rig.speech.isListening)
+        rig.settings.setAppleSpeechConsent(.granted)
+
+        let (_, second) = startSession(gate, rig)
+        try await rig.waitForSetups(2)
+        try rig.resumeSetup(at: 1) // The newer start finishes first.
+        let secondGoesOn = try await second.value
+        XCTAssertTrue(secondGoesOn)
+        try rig.resumeSetup(at: 0) // The revoked one comes back late.
+        if case .success(let firstGoesOn) = await first.result { XCTAssertFalse(firstGoesOn) }
+        XCTAssertTrue(rig.speech.isListening, "the newer session keeps listening")
+        XCTAssertEqual(rig.microphonesOpened, 1, "only the newer session opened a microphone")
+
+        try await rig.listen(0.3)
+        try await rig.say("pokaż notatki")
+        try await rig.listen(3)
+        XCTAssertEqual(rig.texts, ["pokaż notatki"])
     }
 
     func testEveryClaimSupersedesTheLastOwner() {

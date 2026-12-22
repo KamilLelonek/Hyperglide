@@ -8,7 +8,7 @@ import GlideCore
 /// show the panel keep their views after closing, so the model can't rely on being released.
 @MainActor
 final class CodexAccountStatusModel: ObservableObject {
-    /// `true` asks Codex to renew the session first.
+    /// `true` (only `.checkAgain`) asks Codex to renew the session first; `false` never does.
     typealias Checker = @Sendable (Bool) async throws -> CodexAccountStatus
     /// Takes the account the user agreed to replace, whether a task uses the session, and what to call once
     /// the browser shows the sign-in page.
@@ -18,7 +18,7 @@ final class CodexAccountStatusModel: ObservableObject {
     @Published private(set) var display: CodexAccountDisplay
     /// The other account Codex uses, while the user is asked whether to replace it.
     @Published private(set) var accountToReplace: CodexAccountStatus?
-    /// Goes up with every sign-in that ended with a confirmed ChatGPT account.
+    /// Goes up with every check or sign-in in this panel that confirmed a ChatGPT account.
     @Published private(set) var signInsCompleted = 0
     /// What is shown was started with a button, so it is worth announcing to VoiceOver.
     private(set) var startedByUser = false
@@ -35,6 +35,9 @@ final class CodexAccountStatusModel: ObservableObject {
     private var isShown = false
     /// The user pressed Cancel: coming back to the panel doesn't start the check again.
     private var cancelledByUser = false
+    /// What the tracker knew when the running check or sign-in began, and whether it told of a change since.
+    private var knownAtStart: CodexAccountStatus?
+    private var changedMeanwhile = false
     private var generation: UInt64 = 0
     private var task: Task<Void, Never>?
     private var changes: AnyCancellable?
@@ -42,10 +45,14 @@ final class CodexAccountStatusModel: ObservableObject {
     /// - Parameters:
     ///   - isSessionInUse: whether a running task uses the Codex session, which then can't be changed.
     ///   - checksAutomatically: off in tests, so that a panel they draw never starts the real Codex.
-    init(check: @escaping Checker = { try await CodexAccountCheck.run(refreshingSession: $0) },
+    init(check: @escaping Checker = { renewing in
+             // `run(false)` would still renew after a refusal: only the user's retry may.
+             renewing ? try await CodexAccountCheck.run(refreshingSession: true)
+                      : try await CodexAccountCheck.forQuickSelection()
+         },
          signIn: @escaping SignIn = { replacing, inUse, browserOpened in
              try await CodexLogin.run(replacing: replacing, isSessionInUse: inUse, openBrowser: { url in
-                 await MainActor.run { NSWorkspace.shared.open(url) }
+                 await CodexAccountStatusModel.openBrowser(url)
              }, browserOpened: browserOpened)
          },
          isSessionInUse: @escaping @MainActor @Sendable () -> Bool = { false },
@@ -63,6 +70,17 @@ final class CodexAccountStatusModel: ObservableObject {
         changes = NotificationCenter.default.publisher(for: CodexAccountTracker.didChange)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.showKnownStatus() }
+    }
+
+    /// Opens the sign-in page on the main actor only if the sign-in task was not cancelled on the way there.
+    nonisolated static func openBrowser(
+        _ url: URL,
+        open: @escaping @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    ) async -> Bool {
+        await MainActor.run {
+            guard !Task.isCancelled else { return false }
+            return open(url)
+        }
     }
 
     deinit { task?.cancel() }
@@ -114,15 +132,17 @@ final class CodexAccountStatusModel: ObservableObject {
         let run = runCheck
         task = Task { @MainActor [weak self] in
             let status = try? await run(refreshingSession)
-            guard let self, self.generation == current else { return }
+            guard let self, !Task.isCancelled, self.generation == current else { return }
             self.task = nil
             // Without a status the check was cancelled.
-            if let status { self.show(status) } else { self.showAccount() }
+            if let status { self.accept(status) } else { self.showAccount() }
         }
     }
 
     private func begin(_ display: CodexAccountDisplay, byUser: Bool) -> UInt64 {
         cancelledByUser = false
+        knownAtStart = knownStatus()
+        changedMeanwhile = false
         startedByUser = byUser
         self.display = display
         generation &+= 1
@@ -132,6 +152,18 @@ final class CodexAccountStatusModel: ObservableObject {
     private func show(_ status: CodexAccountStatus) {
         account = status
         display = .status(status)
+        if status == .chatGPT { signInsCompleted += 1 }
+    }
+
+    /// The answer of this panel's check or sign-in. Codex's own check and sign-in record a ChatGPT account in
+    /// the tracker before they return, so a ChatGPT answer stands only while the tracker still holds one, or
+    /// when it is unchanged since the start and told of nothing. Otherwise the account was signed out, replaced
+    /// or ended after the answer was read: what is known now is shown, nothing is confirmed or loaded.
+    private func accept(_ status: CodexAccountStatus) {
+        let now = knownStatus()
+        guard status == .chatGPT, now != .chatGPT, now != knownAtStart || changedMeanwhile else { return show(status) }
+        account = now
+        showAccount()
     }
 
     private func showAccount() {
@@ -170,12 +202,11 @@ final class CodexAccountStatusModel: ObservableObject {
         }
         task = Task { @MainActor [weak self] in
             let outcome = try? await run(replacing, inUse, browserOpened)
-            guard let self, self.generation == current else { return }
+            guard let self, !Task.isCancelled, self.generation == current else { return }
             self.task = nil
             switch outcome {
             case let .account(status)?:
-                self.show(status)
-                if status == .chatGPT { self.signInsCompleted += 1 }
+                self.accept(status)
             case let .failed(problem)?:
                 // The attempt may have found another account than the one shown before.
                 if let known = self.knownStatus() { self.account = known }
@@ -205,15 +236,20 @@ final class CodexAccountStatusModel: ObservableObject {
         showAccount()
     }
 
+    /// nil after a change: the account ended (`CodexAccountTracker.endAccount`) and none is known yet, so an
+    /// earlier confirmation no longer holds.
     private func showKnownStatus() {
-        guard let status = knownStatus() else { return }
+        let status = knownStatus()
         let isNew = status != account
         account = status
         // A running check or sign-in reports its own result; this is what a cancellation goes back to.
-        if display.isBusy { return }
+        if display.isBusy {
+            changedMeanwhile = true
+            return
+        }
         // Why a sign-in failed stays readable until something else is learned.
         if case .signInFailed = display, !isNew { return }
-        display = .status(status)
+        display = status.map { CodexAccountDisplay.status($0) } ?? .notChecked
     }
 }
 
@@ -274,7 +310,7 @@ struct CodexAccountStatusView: View {
     /// The Codex CLI page, for installing and updating.
     let helpURL: URL?
     let onUseOpenAIAPI: () -> Void
-    /// Loaded once a sign-in ended with a confirmed account.
+    /// Loaded once a check or sign-in in this panel confirmed a ChatGPT account.
     let models: CodexModelList
 
     @StateObject private var status: CodexAccountStatusModel

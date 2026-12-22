@@ -248,7 +248,7 @@ final class ProductNameOnScreenTests: XCTestCase {
     }
 
     func testDictatedWordsKeepTheNameAsSaid() {
-        XCTAssertEqual(LocalCommand.recognize("Zapisz notatkę: Glide to teraz hajper glajd."),
+        XCTAssertEqual(LocalCommand.recognize("Zapisz na półce: Glide to teraz hajper glajd."),
                        .glide(.note(.save(.text, "Glide to teraz hajper glajd."))))
         XCTAssertEqual(LocalCommand.recognize("Wpisz w T3 Code: zmień Glide na Hyper Glide"),
                        .glide(.draftT3("zmień Glide na Hyper Glide")))

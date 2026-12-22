@@ -34,6 +34,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: StatusItemController!
     private var loginItem: LoginItemController!
     private var localCommands: LocalCommandRouter!
+    /// Where the user works. The reading starts in the hold timer's task (the shortcut), at the first recognized words (a
+    /// conversation) or just before the bar takes the keyboard; the app's answers come later.
+    private var commandTargets: CommandTargetTracker!
+    /// Stop, cancellation and Apple Speech consent (R6) where the settings, the bar, the local router and the microphone meet.
+    private var speechAndStopCoordinator: SpeechAndStopCoordinator!
     private lazy var notes = NoteShelf(settings: settings, screenCapture: perception.capture)
     private let studio = GlideStudioMode.shared
     private let cue = ZergCue()
@@ -60,10 +65,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The API model the HTTP backend's conversation started with (and its provider), so a model picked
     /// in the middle of a task applies to the next task instead of the rest of this one.
     private let launchedAPI = APIConnectionPin()
+    /// `agent.mayStartAI`, with the last status check's answer for the active connection.
+    private let startGate = ModelStartGate()
+    /// The connection of the interpretation's own requests; it shares nothing with the agent's session.
+    private lazy var interpretationSession = HTTPModelSession.makeURLSession()
+    /// Disposable Claude CLI interpretation runner (separate from `session` and `AgentController`).
+    private var claudeShelfInterpreter: ClaudeShelfInterpreter?
+    /// The connection the shown conversation was last seen with, to notice a change of account or key between tasks.
+    private var lastSeenConnection: ConnectionIdentity?
     /// Whether the panel shows a setup hint, and when it was last re-checked because the panel opened
     /// or a task ended.
     private var showsSetupHint = false
     private var lastHintRefresh: ContinuousClock.Instant?
+    /// Goes up with every `setSetupHint`, so a slow `checkLocalServer` never overwrites a newer hint.
+    private var setupHintRevision: UInt64 = 0
 
     // MARK: Launch
 
@@ -143,6 +158,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel = CommandPanelController(settings: settings, studioMode: studio)
         speaker = ReplySpeaker(settings: settings)
         speech = SpeechListener(settings: settings, voiceModel: VoiceModelStore.shared)
+        commandTargets = CommandTargetTracker(barHasKeyboard: { [weak self] in self?.panelIsKey ?? false })
+        panel.onWillTakeKeyboard = { [weak self] in self?.commandTargets.barWillTakeKeyboard() }
+        panel.onLostKeyboard = { [weak self] in self?.commandTargets.barLostKeyboard() }
+        speech.targetForUtterance = { [weak self] mode in
+            guard let self else { return nil }
+            guard mode == .pushToTalk else { return self.commandTargets.target() }
+            guard case .starting(let session) = self.ptt.state else { return nil }
+            return self.commandTargets.takeHold(session: session)
+        }
         uiFanout = AgentUIFanout(panel: panel, speaker: speaker) { [weak self] in
             // Don't speak into the microphone, nor into the system sound of an Astra clip.
             guard let self else { return false }
@@ -154,15 +178,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         session = ModelSessionRouter(
             wantsAPI: { settings.apiPreset != nil },
             makeClaude: { [weak self] in ClaudeSession(configProvider: { [weak self] in self?.claudeLaunchConfig() }) },
-            makeHTTP: { [weak self] in HTTPModelSession(configProvider: { [weak self] in try self?.httpSessionConfig() }) },
+            makeHTTP: { [weak self] in
+                let http = HTTPModelSession(configProvider: { [weak self] in try self?.httpSessionConfig() })
+                http.onDataRetentionRefusal = { [weak self] config in
+                    self?.settings.handleAnthropicDataRetentionRefusal(for: config)
+                }
+                return http
+            },
             wantsOpenCode: { settings.apiPreset?.backend == .openCode },
             makeOpenCode: { [weak self] in OpenCodeSession(configProvider: { [weak self] in try? self?.httpSessionConfig() }) })
         agent = AgentController(session: session, perception: perception, executor: executor, ui: uiFanout,
                                 settings: { [apiKeys] in settings.agentSettings(keys: apiKeys) })
-        // The key and address of the connection a task runs on stay as they are until it ends.
-        let isInUse: @MainActor (String) -> Bool = { [weak self] in self?.agent?.connectionInUse?.provider == $0 }
+        // The key and address of the connection a task, a pause or a clip uses stay as they are until it ends; no
+        // model is activated meanwhile (a clip counts until its analysis is back, also after a cancel).
+        // Only `self`, weakly: the settings and the key store keep these closures.
+        let isInUse: @MainActor (String) -> Bool = { [weak self] id in
+            guard let self, let agent = self.agent else { return false }
+            let active = self.settings.isAIActivated ? self.settings.providerID : nil
+            return ModelStartGate.isInUse(id, agentBusy: agent.phase.isBusy, taskProvider: agent.connectionInUse?.provider,
+                                          activeProvider: active,
+                                          clipHoldsConnection: self.astraClip?.isConnectionInUse ?? false)
+        }
         apiKeys.isInUse = isInUse
         settings.isConnectionInUse = isInUse
+        settings.isActivationBusy = { [weak self] in
+            guard let self, let agent = self.agent else { return false }
+            return agent.phase.isBusy || (self.astraClip?.isConnectionInUse ?? false)
+        }
+        settings.onModelActivated = { [weak self] in self?.modelActivated() }
+        agent.mayStartAI = { [weak self] current in
+            guard let self else { return false }
+            return self.startGate.refusal(current, settings: self.settings, keys: self.apiKeys) == nil
+        }
         // Instant shortcuts go to the app in front. When that is Glide itself (after Settings), the
         // keys would land here: nil sends the request to the model, which hands activation back first.
         agent.frontmostBundleID = {
@@ -198,8 +245,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         agent.onPhaseChange = { [weak self] phase in self?.agentPhaseChanged(phase) }
         uiFanout.onTaskStarted = { [weak self] in self?.taskStarted() }
         uiFanout.onNeedsAISetup = { [weak self] instruction in self?.handleAISetupRequired(for: instruction) }
+        uiFanout.guardRetry { [weak self] in self?.agent.mayRepeatWhatIsShown() ?? false }
+        lastSeenConnection = settings.agentSettings(keys: apiKeys).connection
+        uiFanout.onConnectionChanged = { [weak self] in
+            self?.overlay.clearAnnotations()
+            self?.overlay.hideAgentCursor()
+        }
 
         wireLocalCommands()
+        wireSpeechAndStop()
         wireSpeech()
         setUpAstraClip()
         prepareVoiceModelIfVoiceIsUsed()
@@ -232,10 +286,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             loginItem: loginItem,
             onLoginItemNeedsAttention: { [weak self] in self?.openLoginItemSettings() }
         )
+        // Stop Task also ends a local command (or its question) running without a task, or withdraws the Apple Speech card.
+        statusItem.hasOtherStoppableWork = { [weak self] in self?.speechAndStopCoordinator?.hasOtherStoppableWork ?? false }
 
         settingsWindow = SettingsWindowController(
             settings: settings,
-            claudeStatus: { await ClaudeCLI.status(override: settings.claudePath) },
+            // A choice about to be made: the path as given, confirmed by `claude auth status` only.
+            claudeCheck: { path in await ClaudeCLI.status(override: path, exactPath: true) },
             permissions: permissions,
             shortcuts: shortcuts,
             loginItem: loginItem,
@@ -270,6 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
         sleepObserver = nil
         localCommands?.cancel()
+        FieldPaste.restorePendingClipboards()
         cue.stop()
         handlePTTEffects(ptt.resetAll())
         cancelAstraClip(reset: true)
@@ -281,6 +339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activity?.stop()
         perception?.stop()
         session?.shutdown()
+        claudeShelfInterpreter?.shutdown()
         shortcuts?.releaseAll()
     }
 
@@ -302,14 +361,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showPanel() {
         panel.focusInput()
+        checkRestoredCodexIfNeeded()
         prewarmAgentIfReady()
-        if settings.isAIActivated { session.warmUp() }
+        if modelMayStartNow { session.warmUp() }
         refreshSetupHintIfStale()
     }
 
     private func prewarmAgentIfReady() {
-        guard settings.isAIActivated else { return }
+        guard modelMayStartNow else { return }
         claudeStartup.prewarmIfReady(usesClaudeCode: settings.usesClaudeCode)
+    }
+
+    /// After a restart, the Codex model activated earlier is checked once (`startGate.takesRestoredCodexCheck`): the bar
+    /// shows the check and its Cancel. Ready, it stays active; not ready, the bar offers "Check account" and nothing
+    /// opens by itself. Returns whether the check started.
+    @discardableResult
+    private func checkRestoredCodexIfNeeded() -> Bool {
+        guard startGate.takesRestoredCodexCheck(settings: settings) else { return false }
+        settings.requestModelSelection(settings.model, keys: apiKeys) { [weak self] problem in
+            guard let self, let problem, self.settings.activationBusyProblem() == nil else { return }
+            self.showCodexAccountHint(problem)
+        }
+        return true
+    }
+
+    /// `agent.mayStartAI` for the active model now: nothing is launched or warmed up for a model that may not start.
+    private var modelMayStartNow: Bool {
+        let current = settings.agentSettings(keys: apiKeys)
+        return current.aiActivated && startGate.refusal(current, settings: settings, keys: apiKeys) == nil
     }
 
     /// The global shortcut. Hides the panel only when it already has the keyboard; when it is on
@@ -323,14 +402,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Every stop (the bar's Stop, Esc twice anywhere, the menu's Stop Task) goes through here. The bar stays open.
+    /// Every stop (the bar's Stop, Esc twice anywhere, the menu's Stop Task) goes through here. The bar stays open. The
+    /// agent's task and a local command are stopped together, with their questions (`SpeechAndStopCoordinator.stop`).
     private func stopTask() {
-        if localCommands.isBusy && !agent.phase.isBusy {
-            localCommands.cancel()
-            return
-        }
-        panel.noteStopRequested()
-        agent.stop()
+        speechAndStopCoordinator.stop()
     }
 
     /// Whether the command panel is the key window. CommandPanelController keeps its window private;
@@ -346,6 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        localCommands.supersedeInterpretation()
         if localCommands.isBusy {
             panel.showLocalFeedback(LocalCommandRouter.Messages.busy, error: true)
             return
@@ -362,7 +438,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showOnboarding() {
         let controller = OnboardingWindowController(
             settings: settings,
-            claudeStatus: { [settings] in await ClaudeCLI.status(override: settings.claudePath) },
+            // A choice about to be made: the path as given, confirmed by `claude auth status` only.
+            claudeCheck: { path in await ClaudeCLI.status(override: path, exactPath: true) },
             permissions: permissions,
             hotKeyName: settings.hotKey.displayName
         )
@@ -387,6 +464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshClaudeStatus() async {
         guard settings.isAIActivated else {
+            recordStatusCheck(nil)
             setSetupHint(
                 L10n.tr("app.hint.choose_ai"),
                 actionTitle: L10n.tr("bar.hint.choose_ai"),
@@ -395,6 +473,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if let preset = settings.apiPreset {
+            // The key and address are asked again before every task (`startGate`): nothing to remember of them here.
+            recordStatusCheck(nil)
             if let problem = settings.apiSetupProblem(keys: apiKeys, menubarHint: true) {
                 let repair = settings.apiKeyRepair(keys: apiKeys)
                 setSetupHint(problem, actionTitle: repair?.title,
@@ -402,12 +482,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                              action: repair.map { repair in { [weak self] in self?.repairAPIKey(repair) } })
                 return
             }
+            // The active Codex without a confirmed account keeps its "Check account" (the rule of `startGate`).
+            if preset.backend == .codex, syncCodexAccountHint() { return }
             setSetupHint(nil)
             if preset.backend == .openCode {
                 let model = settings.model
+                let revision = setupHintRevision
                 if await OpenCodeCLI.resolve() == nil, settings.model == model {
-                    setSetupHint(L10n.tr("app.hint.opencode_missing"))
-                } else if settings.model == model {
+                    applyStatusCheck(L10n.tr("app.hint.opencode_missing"), since: revision)
+                } else if settings.model == model, modelMayStartNow {
                     session.warmUp() // Start OpenCode now: its first launch takes a moment.
                 }
                 return
@@ -416,35 +499,114 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let model = settings.model
+        let path = settings.claudePath
+        let revision = setupHintRevision
+        claudeShelfInterpreter?.syncConfiguration()
         await claudeStartup.waitForLookup()
-        let status = await ClaudeCLI.status(override: settings.claudePath)
-        // The lookup can take seconds; a provider picked meanwhile has its own hint.
-        guard settings.model == model else { return }
-        if !status.isInstalled {
-            setSetupHint(L10n.tr("app.hint.claude_missing"))
-        } else if !status.loggedIn {
-            setSetupHint(L10n.tr("app.hint.claude_signed_out"))
-        } else {
-            setSetupHint(nil)
+        let status = await ClaudeCLI.status(override: path)
+        // The lookup can take seconds; a provider, path or skip chosen meanwhile has its own hint, and a late answer
+        // about the previous configuration never replaces it.
+        guard settings.model == model, settings.claudePath == path, settings.isAIActivated,
+              settings.apiPreset == nil else { return }
+        claudeShelfInterpreter?.syncConfiguration()
+        let problem = !status.isInstalled ? L10n.tr("app.hint.claude_missing")
+            : !status.loggedIn ? L10n.tr("app.hint.claude_signed_out") : nil
+        applyStatusCheck(problem, since: revision)
+    }
+
+    /// A status check's answer, unless something newer was said since it started (`revision`, e.g. an activation):
+    /// a late "not ready" never comes back over it; a late "ready" still clears what stood against the model.
+    private func applyStatusCheck(_ problem: String?, since revision: UInt64) {
+        let isLatest = setupHintRevision == revision
+        guard isLatest || problem == nil else { return }
+        recordStatusCheck(problem)
+        if isLatest { setSetupHint(problem) }
+    }
+
+    /// Any activation, the model already active included, follows a check that passed (`AppSettings.onModelActivated`):
+    /// an older "not ready" answer and its hint no longer stand, and a check still under way can't bring them back.
+    private func modelActivated() {
+        recordStatusCheck(nil)
+        setSetupHint(nil)
+        connectionMayHaveChanged() // At once, not after the settings' debounce: a task may follow right away.
+    }
+
+    /// The bar's way to Codex's account in Settings; nothing opens by itself.
+    private func showCodexAccountHint(_ message: String) {
+        let target = SettingsAITarget.provider(ModelPreset.codex.id)
+        setSetupHint(message, actionTitle: L10n.tr("codex.status.check"),
+                     action: { [weak self] in self?.openAISetup(target: target) })
+    }
+
+    private var showsCodexAccountHint: Bool { panel.model.setupHintActionTitle == L10n.tr("codex.status.check") }
+
+    /// What the bar says of the active Codex's account follows `startGate`'s rule, without a request: "Check account"
+    /// while it isn't confirmed; once it is, that hint goes (and only that one). Returns whether the hint is shown.
+    @discardableResult
+    private func syncCodexAccountHint() -> Bool {
+        if let refusal = startGate.refusal(settings.agentSettings(keys: apiKeys), settings: settings, keys: apiKeys),
+           refusal.repair == .codexAccount {
+            showCodexAccountHint(refusal.message)
+            return true
         }
+        if showsCodexAccountHint, CodexMedia.accountBinding(startGate.codexAccount()) != nil { setSetupHint(nil) }
+        return false
+    }
+
+    /// Codex's account was read or changed: the shown conversation and the bar's account hint follow. Another
+    /// repair the bar offers stays.
+    private func codexAccountChanged() {
+        connectionMayHaveChanged()
+        guard settings.isAIActivated, settings.apiPreset?.backend == .codex,
+              !showsSetupHint || showsCodexAccountHint else { return }
+        syncCodexAccountHint()
+    }
+
+    /// Another account or key of the same service, noticed between tasks: what was said with the earlier one leaves
+    /// the bar now, not only at the next task (`mayRepeatWhatIsShown` clears only what may belong to it). A task in
+    /// progress ends on its own; another service picked on purpose keeps the bar until the next task.
+    private func connectionMayHaveChanged() {
+        guard !agent.phase.isBusy else { return }
+        let now = settings.agentSettings(keys: apiKeys).connection
+        defer { lastSeenConnection = now }
+        guard let before = lastSeenConnection, let now, before.provider == now.provider,
+              !ConnectionIdentity.continues(before, now) else { return }
+        _ = agent.mayRepeatWhatIsShown()
+    }
+
+    /// What the last status check found for the active connection, for `agent.mayStartAI`.
+    private func recordStatusCheck(_ problem: String?) {
+        startGate.recordCheck(problem, for: settings.agentSettings(keys: apiKeys))
     }
 
     private func setSetupHint(_ hint: String?, actionTitle: String? = nil,
                               actionHintKey: String = CommandPanelController.opensAISettingsHintKey,
                               action: (() -> Void)? = nil) {
+        setupHintRevision &+= 1 // A local server check started before this no longer owns the hint.
         showsSetupHint = hint != nil
         panel.setSetupHint(hint, actionTitle: actionTitle, actionHintKey: actionHintKey, action: action)
     }
 
     private func repairAPIKey(_ repair: APIKeyRepair) {
+        guard let id = settings.apiPreset?.id else {
+            if repair == .enterKey { openAISetup(target: .overview) }
+            return
+        }
+        repairKey(repair, provider: id)
+    }
+
+    /// The key of `id`, the active service or one just picked: entered in its settings, or read again.
+    private func repairKey(_ repair: APIKeyRepair, provider id: String) {
         switch repair {
         case .enterKey:
-            let target: SettingsAITarget = settings.apiPreset.map { .provider($0.id) } ?? .overview
-            openAISetup(target: target)
+            openAISetup(target: .provider(id))
         case .retryRead:
-            guard let presetID = settings.apiPreset?.id else { return }
-            apiKeys.retry(presetID)
-            Task { await refreshClaudeStatus() } // Gone, the same again, or "enter key" when there is none.
+            apiKeys.retry(id)
+            if settings.apiPreset?.id == id {
+                Task { await refreshClaudeStatus() } // Gone, the same again, or "enter key" when there is none.
+            } else {
+                setSetupHint(nil) // Read again: picking the model again checks it.
+            }
         }
     }
 
@@ -452,17 +614,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindow.openAI(target)
     }
 
-    /// Blocks AI prompts when AI is not activated yet without losing typed text, voice transcripts, or newer drafts.
+    /// Blocks AI prompts when AI is not activated yet or the model may not start (`startGate`), without losing typed
+    /// text, voice transcripts, or newer drafts. Nothing is sent again by itself once it is fixed.
     private func handleAISetupRequired(for instruction: String) {
+        // Refused after the task had begun (it waited for the CLI): it ends as Stopped, never as Done.
+        if agent.phase.isBusy { panel.noteStopRequested() }
         cancelVoiceForBlockedAI()
         panel.clearVoiceTranscribing()
+        let refusal = startGate.refusal(settings.agentSettings(keys: apiKeys), settings: settings, keys: apiKeys)
+        // A picked model is checked, or Codex's account is checked now after a restart (once): nothing goes out or is
+        // promised, the words wait in the field and are never sent by themselves.
+        if refusal?.repair == .waitForCheck || (refusal?.repair == .codexAccount && checkRestoredCodexIfNeeded()) {
+            if !panel.holdDraftWhileCheckingModel(instruction) { panel.preserveDraftIfEmpty(instruction) }
+            return
+        }
         panel.preserveDraftIfEmpty(instruction)
-        setSetupHint(
-            L10n.tr("app.hint.choose_ai"),
-            actionTitle: L10n.tr("bar.hint.choose_ai"),
-            action: { [weak self] in self?.openAISetup() }
-        )
-        openAISetup()
+        guard settings.isAIActivated else {
+            setSetupHint(
+                L10n.tr("app.hint.choose_ai"),
+                actionTitle: L10n.tr("bar.hint.choose_ai"),
+                action: { [weak self] in self?.openAISetup() }
+            )
+            openAISetup()
+            return
+        }
+        guard let refusal else { return }
+        showRepair(for: refusal)
+    }
+
+    /// The hint and settings that fix what keeps the active model from starting.
+    private func showRepair(for refusal: ModelStartGate.Refusal) {
+        switch refusal.repair {
+        case .waitForCheck:
+            return
+        case .key(let repair, let id):
+            setSetupHint(refusal.message, actionTitle: repair.title, actionHintKey: repair.hintKey,
+                         action: { [weak self] in self?.repairKey(repair, provider: id) })
+            // A key the Keychain didn't give is read again from the hint; a missing one is entered in Settings.
+            if repair == .enterKey { repairKey(repair, provider: id) }
+        case .codexAccount:
+            showCodexAccountHint(refusal.message)
+            openAISetup(target: .provider(ModelPreset.codex.id))
+        case .provider(let id), .recheck(let id):
+            setSetupHint(refusal.message, actionTitle: L10n.tr("bar.hint.choose_ai"),
+                         action: { [weak self] in self?.openAISetup(target: .provider(id)) })
+            openAISetup(target: .provider(id))
+            // The answer may be old: checked again when due (at most every few seconds), never on every prompt.
+            if case .recheck = refusal.repair { refreshSetupHintIfStale() }
+        }
     }
 
     private func cancelVoiceForBlockedAI() {
@@ -508,17 +707,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                isBusy: agent.phase.isBusy)
     }
 
-    /// A local server (Ollama, LM Studio) that isn't running gets a hint now rather than an error on the
-    /// first task. Only asks this Mac (or the user's own server); the hint is dropped if the model changed.
+    /// A local server (Ollama, LM Studio) at its built-in address on this Mac that isn't running gets a hint now
+    /// rather than an error on the first task. An address the user entered is listed only on request, never here.
+    /// A late answer is dropped once the hint was set again (a newer check, retry or decision) or the provider,
+    /// address, key, model or activation changed, even back to the same model name.
     private func checkLocalServer(_ preset: ModelPreset) async {
-        guard let config = apiModelConfig() else { return }
-        let model = settings.model
+        guard let check = settings.automaticLocalServerCheck(keys: apiKeys), let config = apiModelConfig() else { return }
+        let hintRevision = setupHintRevision
         do {
             _ = try await HTTPModelSession.listModels(config)
         } catch {
-            guard settings.model == model else { return }
+            guard setupHintRevision == hintRevision,
+                  settings.automaticLocalServerCheck(keys: apiKeys) == check else { return }
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            setSetupHint(L10n.format("app.hint.local_unreachable", preset.localizedTitle, message))
+            let hint = L10n.format("app.hint.local_unreachable", preset.localizedTitle, message)
+            recordStatusCheck(hint)
+            setSetupHint(hint)
         }
     }
 
@@ -539,9 +743,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func wireLocalCommands() {
+        notes.onAttachToT3 = { [weak self] in
+            guard let self else { return }
+            let request = "Wklej screen z półki do nowego wątku w T3 Code"
+            _ = self.localCommands.handle(request, agentBusy: self.agent.phase.isBusy, target: self.commandTargets.target())
+        }
         panel.model.onOpenNotes = { [weak self] in
             guard let self else { return }
-            _ = self.localCommands.handle("Pokaż notatki", agentBusy: self.agent.phase.isBusy)
+            _ = self.localCommands.handle("Pokaż półkę", agentBusy: self.agent.phase.isBusy,
+                                          target: self.commandTargets.target())
         }
         studio.onClearDrawings = { [weak self] in self?.overlay.clearAnnotations() }
         studio.isActivePublisher.sink { [weak self] active in
@@ -569,40 +779,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             setConversation: { [weak self] in self?.setConversation($0) },
             feedback: { [weak self] text, error in self?.panel.showLocalFeedback(text, error: error) },
             actions: .live(screenStudio: control, notes: notes),
-            modelSwitchBlocker: { [weak self] modelID in
-                guard let self else { return nil }
-                if let problem = self.settings.setupProblem(forModel: modelID, keys: self.apiKeys) {
-                    self.openAISetup()
-                    return problem
-                }
-                return nil
-            },
+            keys: apiKeys,
+            // A model the one activation rule refused: handled as a refused pick from the bar.
+            openAISetup: { [weak self] target, problem in self?.modelChoiceFailed(problem, target: target) },
             shouldHideBarOnRecordingStart: { [weak self] in
                 !(self?.studio.showCommandBarInCapture ?? false)
-            })
+            },
+            interpretation: ShelfInterpretationSource(
+                contents: { [notes] in try await notes.interpretationContents() },
+                channel: { [weak self] in self?.shelfInterpretationChannel() }))
     }
 
-    /// Sends an instruction to the agent. If Claude Code is still being located (just after launch)
-    /// and is needed to start, waits for that first so the task doesn't fail with "not found".
-    private func submitToAgent(_ input: String, source: InputSource) {
+    /// The way to the active model for one request about the Shelf, outside the agent and its session.
+    private func shelfInterpretationChannel() -> ShelfInterpretationChannel? {
+        let claude: ClaudeShelfInterpreter?
+        if settings.usesClaudeCode, claudeShelfLaunchConfig() != nil {
+            let instance = claudeShelfInterpreter ?? ClaudeShelfInterpreter(configProvider: { [weak self] in
+                self?.claudeShelfLaunchConfig()
+            })
+            claudeShelfInterpreter = instance
+            claude = instance
+        } else {
+            claude = nil
+        }
+        return settings.shelfInterpretationChannel(keys: apiKeys, urlSession: interpretationSession,
+                                                   claudeInterpreter: claude) { [weak self] in
+            self?.mayInterpretNow ?? false
+        }
+    }
+
+    /// Launch settings for the disposable Claude CLI interpretation process (fixed prompt, user's selected model).
+    /// Uses only an already known CLI path; never triggers background lookup or `agent.prewarm()`.
+    private func claudeShelfLaunchConfig() -> ClaudeShelfLaunchConfig? {
+        guard settings.usesClaudeCode, settings.modelInterpretsCommands else { return nil }
+        guard let path = claudeStartup.knownPath(override: settings.claudePath) else { return nil }
+        let model = settings.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else { return nil }
+        return ClaudeShelfLaunchConfig(executablePath: path, model: model)
+    }
+
+    /// No task runs, no question waits, and a task could start now (`agent.mayStartAI`).
+    private var mayInterpretNow: Bool {
+        !agent.phase.isBusy && !panel.hasPendingConfirmation && !panel.hasPendingAppleSpeechConsent && modelMayStartNow
+    }
+
+    /// Stop, cancellation and Apple Speech consent (R6) across the app: Stop ends the task and a local command together,
+    /// and a withdrawn yes for Apple Speech ends listening immediately.
+    private func wireSpeechAndStop() {
+        speechAndStopCoordinator = SpeechAndStopCoordinator(
+            settings: settings, panel: panel, localCommands: localCommands,
+            agentIsBusy: { [weak self] in self?.agent.phase.isBusy ?? false },
+            stopAgent: { [weak self] in self?.agent.stop() },
+            dropVoice: { [weak self] in self?.dropVoice() })
+        // "Użyj tylko modelu na Macu" on the Apple Speech card (R6): the hold on the on-Mac model, or Settings → Głos.
+        panel.onUseLocalSpeech = { [weak self] in
+            guard let self else { return }
+            self.speechAndStopCoordinator.useLocalSpeech(
+                modelReady: { SpeechAndStopCoordinator.localModelReady($0, in: VoiceModelStore.shared) },
+                openVoiceSettings: {
+                    self.settingsWindow.selectSection(.voice)
+                    self.settingsWindow.show()
+                })
+        }
+    }
+
+    /// Sends an instruction to the agent. If Claude Code is still being located (just after launch) and is needed to
+    /// start, the agent waits for that itself, so that a stop or another choice of AI meanwhile counts. `target` is where
+    /// the user worked when they gave it, for a local command.
+    private func submitToAgent(_ input: String, source: InputSource, target: CommandTargetReading?) {
         PerfTrace.shared.submitted(voice: source == .voice, characters: input.count)
-        supersedeAstraClip()
-        let text = settings.expandedCommand(input)
-        if localCommands.handle(text, agentBusy: agent.phase.isBusy) {
+        localCommands.supersedeInterpretation() // Also when this request is refused below.
+        let text: String
+        switch settings.commandRequest(for: input) {
+        case .text(let expanded):
+            text = expanded
+        case .refused(let refusal): // Turned off, replaced or a shortcut that can't run: ends here, never at the model.
+            panel.clearVoiceTranscribing()
+            panel.preserveDraftIfEmpty(input)
+            panel.showLocalFeedback(refusal, error: true)
+            PerfTrace.shared.finish(PerfTrace.shared.takeSubmitted(.local), .refused)
+            return
+        }
+        // A spoken model choice is still checked (the router waits for it): free words would be turned away as
+        // "busy" and lost. They wait in the field instead and listening stops; commands (help, Stop's cancel) go on.
+        if localCommands.isBusy, LocalCommand.recognize(text) == nil, panel.holdDraftWhileCheckingModel(text) {
+            PerfTrace.shared.finish(PerfTrace.shared.takeSubmitted(.local), .refused)
+            cancelVoiceForBlockedAI()
+            return
+        }
+        // A choice of model or level meets a clip still running, and the one activation rule refuses it; anything
+        // else takes the bar and ends the clip quietly.
+        if !LocalCommand.changesModelOrEffort(text) { supersedeAstraClip() }
+        if localCommands.handle(text, agentBusy: agent.phase.isBusy, target: target,
+                                isFromAssistantShortcut: settings.isAssistantShortcut(input),
+                                preserveDraft: panel.preserveDraftIfEmpty) {
             panel.clearVoiceTranscribing()
             return
         }
         if source == .voice { panel.voiceCommitted(text) }
-        guard settings.usesClaudeCode, claudeStartup.isLookingUp, !session.isRunning,
-              claudeStartup.knownPath(override: settings.claudePath) == nil
-        else {
-            agent.submit(text, source: source)
-            return
-        }
-        Task { [weak self] in
-            await self?.claudeStartup.waitForLookup()
-            self?.agent.submit(text, source: source)
-        }
+        agent.submit(text, source: source)
     }
 
     // MARK: Agent state
@@ -610,7 +885,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func agentPhaseChanged(_ phase: AgentPhase) {
         // A task acts on the screen (it must not end up in a clip being recorded) and takes the bar: a clip
         // still being recorded or analyzed ends without a word, so its late description can't cover the task.
-        if phase.isBusy { supersedeAstraClip() }
+        if phase.isBusy {
+            supersedeAstraClip()
+            localCommands?.supersedeInterpretation() // A task repeated from the bar never goes through `submitToAgent`.
+        }
         perception.updateCapture(phase: phase, policy: settings.screenshotPolicy)
         activity.agentActive = phase.isBusy
         statusItem?.setBusy(phase.isBusy)
@@ -631,6 +909,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func taskStarted() {
         overlay.clearAnnotations()
+        lastSeenConnection = settings.agentSettings(keys: apiKeys).connection // What the bar shows is said on it.
     }
 
     // MARK: Voice
@@ -649,7 +928,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !trimmed.isEmpty else { return }
             self.activeTranscribingHideIfEmpty = false
             self.panel.setLiveTranscript(nil)
-            self.submitToAgent(trimmed, source: .voice)
+            self.submitToAgent(trimmed, source: .voice, target: self.speech.deliveredTarget)
         }
         speech.onCommitEmpty = { [weak self] in
             guard let self else { return }
@@ -711,9 +990,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 panel.beginVoiceTranscribing(preview: preview)
             }
         } else {
+            // No listening while the card for Apple Speech (R6) waits: only its buttons answer it.
+            guard !panel.hasPendingAppleSpeechConsent else {
+                panel.focusInput()
+                return
+            }
             PerfTrace.shared.beginCapture(.conversation)
-            // Dictation takes the bar: a clip still being analyzed ends quietly.
-            supersedeAstraClip()
+            // A clip still being analyzed goes on: what is said decides (`submitToAgent`), so a choice of model
+            // meets it and is refused instead of ending it.
             speaker.stop()
             let token = voiceGate.claim()
             manualVoiceStarting = true
@@ -726,9 +1010,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // A start superseded meanwhile (by push-to-talk, a second click, Esc) must not stop
                     // the recognizer: it may already belong to the newer session.
                     let speech = self.speech!
-                    guard try await self.voiceGate.run(token, start: { try await speech.start(mode: .continuous) },
-                                                       isListening: { speech.isListening },
-                                                       stop: { speech.stop() }) else { return }
+                    guard try await self.voiceGate.run(token, start: {
+                        // Superseded before this task's turn (a withdrawn yes for Apple Speech, Esc, a hold): the
+                        // listener is never asked, so a yes given again meanwhile starts nothing.
+                        guard self.voiceGate.owns(token) else { return }
+                        try await speech.start(mode: .continuous)
+                    }, isListening: { speech.isListening }, stop: { speech.stop() }) else { return }
                     // Still ours, but a push-to-talk press is under way: it takes the microphone.
                     guard !self.ptt.isSessionActive else {
                         speech.stop()
@@ -736,7 +1023,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     self.manualVoiceStarting = false
                     self.panel.setListening(true)
-                    if self.settings.isAIActivated {
+                    if self.modelMayStartNow {
                         self.agent.prewarm()
                         self.session.warmUp() // The session may already be running: still open the API connection.
                     }
@@ -745,6 +1032,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     PerfTrace.shared.discardCapture()
                     self.manualVoiceStarting = false
                     self.panel.setListening(false)
+                    // The recipient of the voice (R6) or a missing on-Mac model: the card or the field, not an error.
+                    if self.speechAndStopCoordinator.voiceStartRefused(error) { return }
                     self.panel.agentError(error.localizedDescription)
                 }
             }
@@ -772,6 +1061,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// A withdrawn yes for Apple Speech (R6) ends the microphone's state immediately (`SpeechAndStopCoordinator`).
+    /// Listening ends (a hold sends nothing, its pre-roll is erased), a start still under way never begins,
+    /// and transcripts not yet delivered are dropped. An Astra clip is left alone: it only describes, never acts.
+    private func dropVoice() {
+        SpeechAndStopCoordinator.dropCapture(
+            cancelHold: { ptt.cancel() },
+            handle: { handlePTTEffects($0) },
+            conversationActive: { manualVoiceStarting || speech.isListening },
+            stopConversation: {
+                PerfTrace.shared.discardCapture()
+                speech.stop() // Also makes a start still waiting for the recognizer return without listening.
+                panel.setListening(false)
+            })
+        voiceGate.claim()
+        manualVoiceStarting = false
+        pttOpenedPanel = false
+        activeTranscribingHideIfEmpty = false
+        speech.cancelPendingDeliveries()
+        // Whatever was read above: the listener may have ended its session first (a withdrawn yes for Apple Speech), and
+        // the bar must not go on showing a microphone. A clip's row is separate and stays.
+        panel.setListening(false)
+        panel.setLiveTranscript(nil)
+        panel.clearVoiceTranscribing()
+    }
+
     private func cancelVoiceForModelChange() {
         MicrophoneCheck.shared.cancel()
         if isVoiceCaptureActive { cancelVoice() }
@@ -782,6 +1096,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func resetVoiceForSleep() {
         MicrophoneCheck.shared.cancel()
         localCommands.cancel()
+        // The card for Apple Speech closes unanswered through sleep and asks again at the next attempt.
+        panel.cancelAppleSpeechConsent()
         cue.stop()
         handlePTTEffects(ptt.resetAll())
         cancelAstraClip(reset: true)
@@ -805,14 +1121,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func conversationShortcutPressed() {
         // A clip is taking the screen and sound, or a hold of the main shortcut has the microphone.
         guard !isAstraClipCapturing, !ptt.isSessionActive else { return }
+        // The card for Apple Speech (R6) waits: the bar takes the keyboard, the microphone stays off.
+        if panel.hasPendingAppleSpeechConsent { panel.focusInput(); return }
         panel.toggleConversation()
     }
 
     /// „Włącz rozmowę” and „zakończ rozmowę”. On the next turn: the words arrive while the utterance they
-    /// came in is still being finished (a released hold sets the bar to not listening after it).
+    /// came in is still being finished (a released hold sets the bar to not listening after it). Voice claimed meanwhile
+    /// (a withdrawn yes for Apple Speech, Esc, a new hold) cancels the command: it is never carried out late.
     private func setConversation(_ on: Bool) {
+        let token = voiceGate.current
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.isAstraClipCapturing, !self.ptt.isSessionActive,
+            guard let self, self.voiceGate.owns(token), !self.isAstraClipCapturing, !self.ptt.isSessionActive,
                   (self.manualVoiceStarting || self.speech.isListening) != on else { return }
             if on {
                 self.panel.show()
@@ -837,22 +1157,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 speech.preRoll(for: effect, allowed: !manualVoiceStarting && !speaker.isSpeaking)
                 pttHoldTimer?.cancel()
                 pttHoldTimer = Task { @MainActor [weak self] in
-                    do { try await Task.sleep(for: PushToTalkTuning.holdThreshold) } catch { return }
+                    // The threshold runs from here, as with `sleep(for:)`: the target is read within it, not before it.
+                    let end = ContinuousClock.now + PushToTalkTuning.holdThreshold
+                    if !Task.isCancelled { self?.commandTargets.holdBegan(session: sessionID) }
+                    do { try await Task.sleep(until: end, clock: .continuous) } catch { return }
                     guard let self else { return }
                     self.pttHoldTimer = nil
                     self.handlePTTEffects(self.ptt.holdThresholdElapsed(sessionID: sessionID))
                 }
             case .cancelHoldTimer:
+                commandTargets.holdEnded(opensBar: effects.contains(.togglePanel))
                 PerfTrace.shared.discardCapture() // A tap.
                 speech.preRoll(for: effect, allowed: false)
                 pttHoldTimer?.cancel()
                 pttHoldTimer = nil
             case .togglePanel:
                 togglePanel()
+                commandTargets.tapEnded()
             case .beginListening(let sessionID):
                 PerfTrace.mark(.holdElapsed)
                 beginPTTListening(sessionID: sessionID)
             case .cancelListening:
+                commandTargets.holdEnded()
                 PerfTrace.shared.discardCapture()
                 cancelPTTListening()
             case .commitListening:
@@ -863,6 +1189,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func beginPTTListening(sessionID: UInt64) {
+        // A clip took the screen and sound since the press: no listening into it.
+        guard !isAstraClipCapturing else {
+            PerfTrace.shared.discardCapture()
+            _ = ptt.listeningFailed(sessionID: sessionID)
+            commandTargets.holdEnded()
+            speech.cancelPendingDeliveries()
+            speech.stop() // The hold's pre-roll.
+            return
+        }
         // PTT takes priority over any active or starting continuous listening session.
         let token = voiceGate.claim()
         manualVoiceStarting = false
@@ -874,15 +1209,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activeTranscribingHideIfEmpty = false
 
         speaker.stop()
-        // A clip being analyzed ends quietly (push-to-talk takes the bar); if it opened the bar, push-to-talk
-        // now owns that and hides it again when nothing is said.
+        // A clip being analyzed goes on until the words decide (`submitToAgent`): a choice of model meets it and
+        // is refused. If the clip opened the bar, push-to-talk now owns that and hides it again when nothing is said.
         pttOpenedPanel = !panel.isVisible || astraClipOpenedPanel
-        supersedeAstraClip()
+        astraClipOpenedPanel = false
         panel.clearVoiceTranscribing()
         panel.setLiveTranscript(nil)
         panel.setListening(true, pushToTalk: true)
         panel.show()
-        if settings.isAIActivated {
+        if modelMayStartNow {
             agent.prewarm()
             session.warmUp()
         }
@@ -892,9 +1227,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             do {
                 // A start cancelled and superseded by the next hold must not stop the newer session's listening.
                 let speech = self.speech!
-                guard try await self.voiceGate.run(token, start: { try await speech.start(mode: .pushToTalk) },
-                                                   isListening: { speech.isListening },
-                                                   stop: { speech.stop() }) else { return }
+                guard try await self.voiceGate.run(token, start: {
+                    // Superseded before this task's turn (a withdrawn yes for Apple Speech, a release): never asked.
+                    guard self.voiceGate.owns(token) else { return }
+                    try await speech.start(mode: .pushToTalk)
+                }, isListening: { speech.isListening }, stop: { speech.stop() }) else { return }
                 self.handlePTTEffects(self.ptt.listeningStarted(sessionID: sessionID))
                 if self.ptt.state == .recording(sessionID: sessionID), self.studio.shouldPlayCues {
                     self.cue.play(.start)
@@ -903,9 +1240,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard !Task.isCancelled, self.voiceGate.owns(token) else { return }
                 PerfTrace.shared.discardCapture()
                 _ = self.ptt.listeningFailed(sessionID: sessionID)
+                self.commandTargets.holdEnded()
                 self.pttOpenedPanel = false
                 self.panel.setListening(false)
                 self.panel.setLiveTranscript(nil)
+                // The recipient of the voice (R6) or a missing on-Mac model: the card or the field, not an error.
+                if self.speechAndStopCoordinator.voiceStartRefused(error) { return }
                 self.panel.agentError(error.localizedDescription)
             }
         }
@@ -988,14 +1328,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.astraCapture?.cancel()
                 self?.astraCapture = nil
             },
-            // Checked again at the moment of sending: consent, model, Screenshots or Codex's Image input may
-            // have changed while the key was held, and the change is only seen on the next main-queue turn.
-            analyze: AstraClipPolicy.guardedAnalyze(
+            // Bound at the press to the Codex account confirmed then (no account, nothing captured), and checked
+            // again at the moment of sending: consent, model, Screenshots or Codex's Image input may have changed
+            // while the key was held, and the change is only seen on the next main-queue turn.
+            bindAnalysis: AstraClipPolicy.bindAnalysis(
                 settings: settings,
-                analyze: { [settings] prompt, frames, audioWAV in
+                analyze: { [settings] account, prompt, frames, audioWAV in
                     // The level picked for Astra in the bar, read when the clip is sent.
                     let effort = settings.reasoningEffort(for: AppSettings.astraClipModelID)
-                    return try await CodexMedia.analyze(prompt: prompt, frames: frames, audioWAV: audioWAV, effort: effort)
+                    return try await CodexMedia.analyze(prompt: prompt, frames: frames, audioWAV: audioWAV,
+                                                        effort: effort, account: account)
                 }),
             onStatus: { [weak self] status in self?.astraClipStatusChanged(status) },
             onResult: { [weak self] text in self?.astraClipDescribed(text) },
@@ -1010,6 +1352,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let refusal {
             panel.show()
             panel.agentError(refusal)
+            return
+        }
+        // A picked model is still checked: no clip meanwhile; the bar shows the check and how to cancel it.
+        guard settings.checkingModelID == nil else {
+            panel.show()
+            return
+        }
+        // No Codex account confirmed now: nothing is captured or sent, nothing is checked from this press (a check
+        // would start another process under the same shortcut); the bar leads to Codex's account in Settings.
+        if CodexMedia.currentAccountBinding() == nil {
+            astraClipNeedsCodexAccount(AstraClipPolicy.accountRefusal(CodexAccountTracker.shared.snapshot))
             return
         }
         speaker.stop() // The reply being read would end up in the clip's sound.
@@ -1080,8 +1433,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func astraClipFailed(_ error: Error) {
         astraClipOpenedPanel = false
         guard !astraClipWasSuperseded else { return }
+        // Refused at the press without a confirmed account, or the account changed before or while it was sent.
+        if clipNeedsCodexAccount(error) {
+            astraClipNeedsCodexAccount((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+            return
+        }
         panel.show()
         panel.agentError(AstraClipPolicy.errorText(error))
+    }
+
+    private func clipNeedsCodexAccount(_ error: Error) -> Bool {
+        if error is AstraClipPolicy.Blocked {
+            return settings.astraClipBlocker == nil && CodexMedia.currentAccountBinding() == nil
+        }
+        switch error as? CodexFailure {
+        case .accountChanged?, .accountChangedDuringTurn?, .notSignedIn?, .notChatGPTAccount?: return true
+        default: return false
+        }
+    }
+
+    /// A clip without a confirmed Codex account: said, with the way to Codex's account in Settings. Consent stays
+    /// as it is and nothing is checked or sent from here.
+    private func astraClipNeedsCodexAccount(_ message: String) {
+        panel.show()
+        panel.agentError(AstraClipPolicy.errorText(AstraClipPolicy.Blocked(message: message)))
+        showCodexAccountHint(message)
     }
 
     /// Another task or dictation takes the bar: the clip ends (nothing more is sent, a late description is
@@ -1124,6 +1500,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         activity.onEscape = { [weak self] in
             guard let self else { return }
+            // The card for Apple Speech closes unanswered: nothing is saved, nothing else ends (R6).
+            if self.panel.hasPendingAppleSpeechConsent {
+                if !self.panelIsKey { self.panel.cancelAppleSpeechConsent() }
+                return
+            }
             if self.localCommands.isBusy && self.panel.hasPendingConfirmation {
                 self.localCommands.cancel()
                 return
@@ -1138,7 +1519,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.cancelVoice()
         }
         activity.onDoubleEscape = { [weak self] in
-            guard let self, self.agent.phase.isBusy else { return }
+            // A local command running without a task is stopped too.
+            guard let self, self.agent.phase.isBusy || self.localCommands.isBusy else { return }
             self.stopTask()
         }
         activity.start()
@@ -1213,6 +1595,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         .debounce(for: .milliseconds(600), scheduler: RunLoop.main)
         .sink { [weak self] in
             guard let self else { return }
+            self.connectionMayHaveChanged() // Also another address or key for the same model, or another service.
             self.panel.setModel(self.settings.barModelID)
             self.agent.settingsChanged()
             if !self.settings.isAIActivated && !self.agent.phase.isBusy {
@@ -1236,13 +1619,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
+        // Close the waiting Claude CLI interpretation standby right away on model, path, activation or switch changes.
+        Publishers.MergeMany(
+            settings.$model.map { _ in () }.eraseToAnyPublisher(),
+            settings.$aiActivationState.map { _ in () }.eraseToAnyPublisher(),
+            settings.$claudePath.map { _ in () }.eraseToAnyPublisher(),
+            settings.$modelInterpretsCommands.map { _ in () }.eraseToAnyPublisher()
+        )
+        .dropFirst(4)
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] in
+            self?.claudeShelfInterpreter?.syncConfiguration()
+        }
+        .store(in: &cancellables)
+
         // A saved or removed API key changes the setup hint (each request reads the key itself).
         apiKeys.$revision
             .dropFirst()
             .sink { [weak self] _ in
                 guard let self else { return }
-                DispatchQueue.main.async { Task { await self.refreshClaudeStatus() } }
+                DispatchQueue.main.async {
+                    self.connectionMayHaveChanged()
+                    Task { await self.refreshClaudeStatus() }
+                }
             }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: CodexAccountTracker.didChange, object: CodexAccountTracker.shared)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.codexAccountChanged() } }
             .store(in: &cancellables)
 
         // Shortcuts normally change through ShortcutCenter (Settings), which registers them itself; this
@@ -1477,7 +1882,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let defaults = UserDefaults(suiteName: suite) else { exit(1) }
         defaults.removePersistentDomain(forName: suite)
         let scratch = AppSettings(defaults: defaults)
-        let status: () async -> ClaudeStatus = { [settings] in await ClaudeCLI.status(override: settings.claudePath) }
+        let status: (String) async -> ClaudeStatus = { path in await ClaudeCLI.status(override: path, exactPath: true) }
         let cases: [(name: String, model: String, onboarding: Bool)] = [
             ("settings", "openrouter/deepseek/deepseek-v4.1-flash", false),
             ("settings-custom", "custom-openai/", false),
@@ -1493,13 +1898,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .map { "\($0.title) [\($0.choices.map(\.menuTitle).joined(separator: ", "))]" }
             print("\(item.name) menu: " + menu.joined(separator: " | ") + "; pill: \(ModelChoice.named(scratch.model).name)")
             if item.onboarding {
-                let window = OnboardingWindowController(settings: scratch, claudeStatus: status,
+                let window = OnboardingWindowController(settings: scratch, claudeCheck: status,
                                                         permissions: permissions, hotKeyName: scratch.hotKey.displayName)
                 window.show()
                 await pause(1.2)
                 save(item.name) { window.debugSnapshot(to: $0) }
             } else {
-                let window = SettingsWindowController(settings: scratch, claudeStatus: status, permissions: permissions,
+                let window = SettingsWindowController(settings: scratch, claudeCheck: status, permissions: permissions,
                                                       autosavesFrame: false)
                 window.show()
                 await pause(1.2)
@@ -1528,7 +1933,7 @@ extension AppDelegate: PanelDelegate {
     func panelSubmitted(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        submitToAgent(trimmed, source: .typed)
+        submitToAgent(trimmed, source: .typed, target: commandTargets.target())
     }
 
     func panelRequestedStop() {
@@ -1562,9 +1967,11 @@ extension AppDelegate: PanelDelegate {
         openAISetup(target: target)
     }
 
+    /// A model picked in either bar goes through the one activation rule: the previous model stays until the check
+    /// confirms the new one. During a task, a pause or a clip it is only refused.
     func panelSelectedModel(_ modelID: String) {
-        guard !agent.phase.isBusy else {
-            panel.showLocalFeedback(L10n.tr("local_cmd.busy_task"), error: true)
+        if let busy = settings.activationBusyProblem() {
+            panel.showLocalFeedback(busy, error: true)
             panel.setModel(settings.barModelID)
             return
         }
@@ -1572,18 +1979,25 @@ extension AppDelegate: PanelDelegate {
             openAISetup()
             return
         }
-        if let problem = settings.setupProblem(forModel: modelID, keys: apiKeys) {
-            panel.setModel(settings.barModelID)
-            setSetupHint(
-                problem,
-                actionTitle: L10n.tr("bar.hint.choose_ai"),
-                action: { [weak self] in self?.openAISetup() }
-            )
-            openAISetup()
-            return
+        settings.requestModelSelection(modelID, keys: apiKeys) { [weak self] problem in
+            guard let self else { return }
+            self.panel.setModel(self.settings.barModelID)
+            guard let problem else { return } // Activated: `modelActivated` clears what stood against it.
+            if self.settings.activationBusyProblem() != nil {
+                self.panel.showLocalFeedback(problem, error: true) // A task, a pause or a clip: nothing to set up.
+            } else {
+                self.modelChoiceFailed(problem, target: LocalCommandRouter.setupTarget(for: modelID))
+            }
         }
-        settings.activateAI(model: modelID)
-        panel.setModel(settings.barModelID)
+    }
+
+    /// A model picked in a bar or by a command that isn't ready: listening stops (words heard so far go into an empty
+    /// field, a newer draft stays), and the reason stays in the bar with the step for that service.
+    private func modelChoiceFailed(_ problem: String, target: SettingsAITarget) {
+        let heard = panel.model.liveTranscript ?? panel.model.settlingTranscript
+        cancelVoiceForBlockedAI()
+        if let heard { panel.preserveDraftIfEmpty(heard) }
+        showRepair(for: ModelStartGate.choiceRefusal(problem, target: target, settings: settings, keys: apiKeys))
     }
 }
 
@@ -1598,6 +2012,8 @@ final class AgentUIFanout: AgentUI {
     private let isVoiceCaptureActive: @MainActor () -> Bool
     var onTaskStarted: (() -> Void)?
     var onNeedsAISetup: ((String) -> Void)?
+    /// What the agent drew or is saying belongs to a conversation that ended with its connection.
+    var onConnectionChanged: (() -> Void)?
 
     init(panel: CommandPanelController, speaker: ReplySpeaker, isVoiceCaptureActive: @escaping @MainActor () -> Bool) {
         self.panel = panel
@@ -1618,6 +2034,7 @@ final class AgentUIFanout: AgentUI {
     }
 
     func agentError(_ text: String) { panel.agentError(text) }
+
     func agentConfirm(_ question: String) async -> Bool { await panel.agentConfirm(question) }
     func agentMetrics(_ metrics: TurnMetrics) { panel.agentMetrics(metrics) }
 
@@ -1631,8 +2048,163 @@ final class AgentUIFanout: AgentUI {
         onNeedsAISetup?(instruction)
     }
 
+    /// Asks `mayRetry` before the error card's Try Again takes the instruction from the conversation on show: that may
+    /// have been said on another connection. When it may not, the agent has the conversation cleared instead. While a
+    /// picked model is checked nothing is asked and nothing is sent: the card and the field stay as they are.
+    func guardRetry(_ mayRetry: @escaping @MainActor () -> Bool) {
+        let retry = panel.model.onRetry
+        // The model keeps this closure: the panel only weakly.
+        panel.model.onRetry = { [weak panel] in
+            guard let panel, !panel.isCheckingModel, mayRetry() else { return }
+            retry()
+        }
+    }
+
+    func agentConnectionChanged(unsent: String?) {
+        speaker.stop()
+        // The conversation goes, with words put back for the earlier connection that nobody edited; the user's draft,
+        // words kept for setup and the notes stay. What was never sent stays, so the card can offer exactly that again.
+        panel.connectionChanged(unsent: unsent)
+        onConnectionChanged?()
+    }
+
     func agentInstructionNotSent(_ instruction: String) {
-        // Back into the field for the user to send again, unless something newer is there.
-        if panel.model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { panel.model.input = instruction }
+        // Back into an empty field for the user to send on their own; a newer draft wins.
+        panel.instructionNotSent(instruction)
+    }
+}
+
+// MARK: - Stop & Apple Speech (R6)
+
+/// Stop, cancellation and Apple Speech consent (R6) where the app's parts meet. The app delegate builds it once;
+/// tests build it with the real settings, bar and router on isolated defaults and stand-ins for the agent and the microphone.
+@MainActor
+final class SpeechAndStopCoordinator {
+    private let settings: AppSettings
+    private let panel: CommandPanelController
+    private let localCommands: LocalCommandRouter
+    private let agentIsBusy: @MainActor () -> Bool
+    private let stopAgent: @MainActor () -> Void
+    /// Ends listening, a hold's pre-roll, a start under way and transcripts not yet delivered, sending nothing.
+    private let dropVoice: @MainActor () -> Void
+    /// The answer for Apple Speech as last heard (R6). `$appleSpeechConsent` publishes before the setting changes.
+    private var appleSpeechConsent: AppleSpeechConsent
+    private var subscriptions = Set<AnyCancellable>()
+
+    init(settings: AppSettings, panel: CommandPanelController, localCommands: LocalCommandRouter,
+         agentIsBusy: @escaping @MainActor () -> Bool,
+         stopAgent: @escaping @MainActor () -> Void,
+         dropVoice: @escaping @MainActor () -> Void) {
+        self.settings = settings
+        self.panel = panel
+        self.localCommands = localCommands
+        self.agentIsBusy = agentIsBusy
+        self.stopAgent = stopAgent
+        self.dropVoice = dropVoice
+        appleSpeechConsent = settings.appleSpeechConsent
+        // Synchronously, on the main actor where `setAppleSpeechConsent` publishes: nothing heard for Apple outlives the
+        // change by a turn of the run loop.
+        settings.$appleSpeechConsent
+            .dropFirst()
+            .sink { [weak self] consent in MainActor.assumeIsolated { self?.appleSpeechConsentChanged(to: consent) } }
+            .store(in: &subscriptions)
+    }
+
+    /// Stop from the bar, the menu or Esc twice. The agent's task and a local command end together, with their questions,
+    /// and a pending Apple Speech card is withdrawn unanswered.
+    func stop() {
+        let agentBusy = agentIsBusy()
+        panel.cancelAppleSpeechConsent() // Unanswered: nothing saved, it asks again at the next attempt (R6).
+        localCommands.cancel()
+        // No task ran (only a local command, a card, or nothing): there is none to mark as stopped.
+        guard agentBusy else { return }
+        panel.noteStopRequested()
+        stopAgent()
+    }
+
+    /// What Stop Task in the menu can end besides the agent's task: a local command (or its question) or the card for
+    /// Apple Speech waiting alone in the bar.
+    var hasOtherStoppableWork: Bool {
+        localCommands.isBusy || panel.hasPendingAppleSpeechConsent
+    }
+
+    // MARK: Apple Speech as the voice's recipient (R6)
+
+    /// The yes for Apple Speech was taken back, from anywhere: the microphone's state of this moment ends immediately
+    /// (`dropVoice`): listening, a hold (also one still under its threshold) with its pre-roll, a start under way,
+    /// words on show and transcripts not yet delivered. The listener ends its own session and the bar withdraws its card.
+    /// The agent, earlier instructions, clips, recordings and other consents stay; a yes given again starts nothing.
+    private func appleSpeechConsentChanged(to consent: AppleSpeechConsent) {
+        let previous = appleSpeechConsent
+        appleSpeechConsent = consent
+        guard previous == .granted, consent != .granted else { return }
+        dropVoice()
+        // Here as well, not only in `dropVoice`: the listener may already have stopped (its subscription can run first),
+        // so what `dropVoice` reads as active may say nothing is. The bar's microphone, live words and words being
+        // finished go regardless; the draft, a clip's row and a task stay, and the keyboard is not taken.
+        panel.setListening(false)
+        panel.setLiveTranscript(nil)
+        panel.clearVoiceTranscribing()
+    }
+
+    /// A voice start (a held shortcut or a conversation) the listener refused before it opened anything, because of the
+    /// voice's recipient or a missing on-Mac model. The microphone stays off and nothing is tried again by itself.
+    /// Without an answer, the bar's card asks (a card already asking stays as it is). After a no, or without a model the
+    /// hold may use, the reason (pointing to Settings → Głos) and the field take over, the draft kept; nothing asks again
+    /// and no settings open by themselves.
+    /// - Returns: false for any other error, which the caller shows as before.
+    @discardableResult
+    func voiceStartRefused(_ error: Error) -> Bool {
+        guard let refusal = error as? SpeechListenerError else { return false }
+        switch refusal {
+        case .appleSpeechConsentRequired, .appleSpeechDenied:
+            switch settings.appleSpeechConsent {
+            case .undecided: panel.requestAppleSpeechConsent()
+            case .denied: returnToTyping(SpeechListenerError.appleSpeechDenied.localizedDescription)
+            case .granted: break // Allowed meanwhile: the next attempt is the user's own.
+            }
+            return true
+        case .localModelNotReady:
+            returnToTyping(refusal.localizedDescription)
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// The reason as an error line (unlike a result, it leaves a clip's row alone), then the field with its draft.
+    private func returnToTyping(_ reason: String) {
+        panel.agentError(reason)
+        panel.focusInput()
+    }
+
+    /// "Użyj tylko modelu na Macu" on the Apple Speech card, `.denied` already saved: from now on a held shortcut uses the
+    /// model on this Mac alone, never Apple (`localPushToTalk`, as the user's own choice), and holding is on. Without a
+    /// model that covers the speech language and is ready now (not one only on disk, still loading or failed), Settings
+    /// opens on Głos to fix the choice: no other model is picked, nothing is downloaded, nothing listens and no AI is
+    /// activated.
+    func useLocalSpeech(modelReady: (VoiceAccuracy) -> Bool, openVoiceSettings: () -> Void) {
+        if !settings.localPushToTalk || !settings.localPushToTalkWasChosen { settings.localPushToTalk = true }
+        if !settings.pushToTalk { settings.pushToTalk = true }
+        let ready = settings.voiceModelLanguage != nil && modelReady(settings.voiceAccuracy)
+        if !ready { openVoiceSettings() }
+    }
+
+    /// `kind` is the model `store` has loaded and ready now. On disk only, loading, downloading, failed or another
+    /// selection is not ready. Reads only: nothing loads or downloads.
+    static func localModelReady(_ kind: VoiceAccuracy, in store: VoiceModelStore) -> Bool {
+        store.selection == kind && store.isReady && store.state == .ready
+    }
+
+    /// The microphone's part of `dropVoice`, in this order: a hold of the shortcut first (`cancelHold`, its effects
+    /// handled: a hold under its threshold erases its pre-roll, one listening ends without sending), then, read again
+    /// on its own, a conversation or its start. A hold pressed during a conversation must not leave it listening.
+    static func dropCapture(cancelHold: () -> [PushToTalkEffect],
+                            handle: ([PushToTalkEffect]) -> Void,
+                            conversationActive: () -> Bool,
+                            stopConversation: () -> Void) {
+        let effects = cancelHold()
+        if !effects.isEmpty { handle(effects) }
+        if conversationActive() { stopConversation() }
     }
 }

@@ -32,7 +32,8 @@ enum AppLauncherError: LocalizedError {
 /// 2. Exact app name (case/diacritic-insensitive): running apps first, then installed apps. This
 ///    runs before domain detection so apps named like domains ("zoom.us") still open.
 /// 3. A bundle id (`com.apple.Safari`).
-/// 4. A bare domain or domain/path (`apple.com`, `github.com/x`) → `https://…`.
+/// 4. A bare domain or domain/path (`apple.com`, `github.com/x`) → `https://…`, but never a file
+///    name (`raport.pdf`, `README.md`: `FileNameCheck`), which needs a scheme to open as a site.
 /// 5. Fuzzy app name: the name or a word of it starts with the query, else a substring match;
 ///    within each group running apps win, then the shortest name.
 ///
@@ -50,6 +51,7 @@ final class AppLauncher {
     /// Common names that don't share a substring with the real app name.
     static let aliases: [String: String] = [
         "system preferences": "System Settings",
+        "notatki apple": "Notes",
         "preferences": "System Settings",
         "settings": "System Settings",
         "vscode": "Visual Studio Code",
@@ -107,6 +109,9 @@ final class AppLauncher {
     private var installedApps: [InstalledApp] = []
     private var installedAppsBuiltAt: TimeInterval?
     private var indexTask: Task<[InstalledApp], Never>?
+
+    /// Tests only: replaces the system call that opens a URL (the URL, then the app to open it with), so nothing opens.
+    var openURLForTesting: ((URL, URL?, @escaping @Sendable (NSRunningApplication?, Error?) -> Void) -> Void)?
 
     /// Nonisolated so it can serve as a default argument; it touches no main-actor state.
     nonisolated init() {}
@@ -180,6 +185,9 @@ final class AppLauncher {
             wasRunning = false
             pid = try await openApplication(at: url, name: name)
         }
+        // A Stop or a mode change during the launch. `configuration.activates` may already have brought the app
+        // forward, and that is not undone; only the unhide and activate below are skipped.
+        try Task.checkCancellation()
 
         if let app = NSRunningApplication(processIdentifier: pid) {
             if app.isHidden { app.unhide() }
@@ -204,10 +212,13 @@ final class AppLauncher {
 
     /// Opens `url` with its default app, or with the app at `appURL`.
     private func openURL(_ url: URL, withApplicationAt appURL: URL? = nil) async throws -> OpenResult {
+        // Callers may arrive here after a wait (an approval, the address bar that never took focus).
+        try Task.checkCancellation()
         let display = url.isFileURL ? url.path : url.absoluteString
         let shortDisplay = display.truncatedForDisplay(80)
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
+        let openForTesting = openURLForTesting
         let pid: pid_t = try await withCheckedThrowingContinuation { continuation in
             let completion: @Sendable (NSRunningApplication?, Error?) -> Void = { app, error in
                 if let app {
@@ -216,7 +227,9 @@ final class AppLauncher {
                     continuation.resume(throwing: AppLauncherError.openFailed(shortDisplay, reason: error?.localizedDescription))
                 }
             }
-            if let appURL {
+            if let openForTesting {
+                openForTesting(url, appURL, completion)
+            } else if let appURL {
                 NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: configuration, completionHandler: completion)
             } else {
                 NSWorkspace.shared.open(url, configuration: configuration, completionHandler: completion)
@@ -232,6 +245,7 @@ final class AppLauncher {
     }
 
     private func openApplication(at url: URL, name: String) async throws -> pid_t {
+        try Task.checkCancellation()
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         return try await withCheckedThrowingContinuation { continuation in
@@ -517,6 +531,7 @@ final class AppLauncher {
     private static func bareDomainURL(from query: String) -> URL? {
         guard !query.contains(where: \.isWhitespace), query.contains(".") else { return nil }
         if query.lowercased().hasSuffix(".app") { return nil } // an app bundle name
+        if FileNameCheck.looksLikeFileName(query) { return nil } // "raport.pdf", "README.md": a file, not a site
         var host = Substring(query[..<(query.firstIndex(where: { "/?#".contains($0) }) ?? query.endIndex)])
         if let at = host.lastIndex(of: "@") { host = host[host.index(after: at)...] }
         if let colon = host.firstIndex(of: ":") { host = host[..<colon] }

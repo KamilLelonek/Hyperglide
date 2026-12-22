@@ -174,6 +174,14 @@ final class LoopChecksTests: XCTestCase {
 
     // MARK: Prompt
 
+    func testPromptNeverEntersPasswordsAndHandsOver() {
+        let prompt = SystemPrompt.base
+        XCTAssertTrue(prompt.contains("Never enter a password with any command (`type`, `set`, `key`, pasting), even if the user dictates it"))
+        XCTAssertTrue(prompt.contains("typing the password and submitting the form is the user's step, then `done`"))
+        XCTAssertFalse(prompt.contains("Never type passwords, payment card numbers"), "dictated passwords used to be allowed")
+        XCTAssertTrue(prompt.contains("Never type payment card numbers or other secrets unless the user dictated them"))
+    }
+
     func testPromptRules() {
         let prompt = SystemPrompt.base
         XCTAssertTrue(prompt.contains("Use only ids from the latest <screen>; never guess one"))

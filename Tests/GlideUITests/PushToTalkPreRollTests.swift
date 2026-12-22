@@ -64,6 +64,7 @@ final class PushToTalkPreRollTests: XCTestCase {
         rig.settle()
         XCTAssertEqual(rig.openInputs, 0, "after Esc")
 
+        rig.settings.setAppleSpeechConsent(.granted) // A conversation goes to Apple Speech: the user said yes (R6).
         try await rig.speech.start(mode: .continuous)
         XCTAssertEqual(rig.openInputs, 1)
         rig.speech.stop()
@@ -229,6 +230,8 @@ final class PushToTalkPreRollTests: XCTestCase {
         await rig.waitForErrors(1)
         XCTAssertEqual(rig.errors, [SpeechListener.localFailureMessage])
         XCTAssertEqual(rig.heard, [], "nothing is sent")
+        XCTAssertEqual(rig.appleRecognizers, 0, "the failure is not covered by another recipient")
+        XCTAssertEqual(rig.speechPermissionRequests, 0)
     }
 
     func testALocalHoldWithNothingSaidStaysQuiet() async throws {
@@ -296,6 +299,7 @@ final class PushToTalkPreRollTests: XCTestCase {
     func testAModelThatIsNotReadyFallsBackToAppleAsBefore() async throws {
         rig = try Rig(modelReady: false)
         XCTAssertFalse(rig.settings.localPushToTalkWasChosen)
+        rig.settings.setAppleSpeechConsent(.granted) // Apple as the fallback is a recipient: the user said yes (R6).
         _ = rig.press()
         rig.settle()
         XCTAssertEqual(rig.microphones.count, 0, "as before: opened once the press is a hold")
@@ -315,6 +319,7 @@ final class PushToTalkPreRollTests: XCTestCase {
 
     func testASavedChoiceOfLiveWordsKeepsApple() async throws {
         rig.settings.localPushToTalk = false
+        rig.settings.setAppleSpeechConsent(.granted)
         _ = rig.press()
         rig.settle()
         XCTAssertEqual(rig.microphones.count, 0)
@@ -326,6 +331,7 @@ final class PushToTalkPreRollTests: XCTestCase {
 
     func testAppleAsTheModelKeepsApple() async throws {
         rig.settings.voiceAccuracy = .appleOnly
+        rig.settings.setAppleSpeechConsent(.granted)
         _ = rig.press()
         _ = rig.thresholdElapses(session: 1)
         await rig.startTask?.value
@@ -348,6 +354,7 @@ final class PushToTalkPreRollTests: XCTestCase {
     }
 
     func testConversationStillUsesAppleAndIsLeftAloneByAPress() async throws {
+        rig.settings.setAppleSpeechConsent(.granted)
         try await rig.speech.start(mode: .continuous)
         XCTAssertTrue(rig.speech.isListening)
         XCTAssertEqual(rig.appleRecognizers, 1)
@@ -386,6 +393,282 @@ final class PushToTalkPreRollTests: XCTestCase {
             XCTAssertNotNil(found)
         }
         XCTAssertEqual(lookups, 3, "a language that works is always asked about")
+    }
+
+    // MARK: Recipient of the voice (R6)
+
+    /// The on-device model needs no answer about Apple Speech, and keeps working after a refusal.
+    func testTheLocalHoldNeedsNoAnswerAndSurvivesARefusal() async throws {
+        for consent in [AppleSpeechConsent.undecided, .denied] {
+            rig.cleanUp()
+            rig = try Rig()
+            if consent == .denied { rig.settings.setAppleSpeechConsent(.denied) }
+            try await rig.hold(Self.speech(seconds: 0.6))
+            _ = rig.release()
+            await rig.waitForWords(1)
+            XCTAssertEqual(rig.heard, ["gotowe"], "\(consent)")
+            XCTAssertEqual(rig.appleRecognizers, 0, "\(consent)")
+            XCTAssertEqual(rig.speechPermissionRequests, 0, "\(consent)")
+            XCTAssertEqual(rig.settings.appleSpeechConsent, consent, "\(consent): a local hold answers nothing")
+        }
+    }
+
+    /// A new profile whose model isn't downloaded, and a profile from before 0.6.0 that chose live words with
+    /// microphone access and AI on: neither has answered, so a hold that would go to Apple asks the system nothing
+    /// and opens nothing. A tap still opens the bar for typing. Apple is used once the user says yes.
+    func testWithoutAnAnswerAHoldThatNeedsAppleAsksNothingAndOpensNothing() async throws {
+        let profiles: [(String, Bool, (UserDefaults) -> Void)] = [
+            ("new profile", false, { _ in }),
+            ("older profile", true, { defaults in
+                defaults.set(false, forKey: "localPushToTalk")
+                defaults.set(true, forKey: "hasCompletedOnboarding")
+                defaults.set("activated", forKey: "aiActivationState")
+            }),
+        ]
+        for (name, modelReady, profile) in profiles {
+            rig.cleanUp()
+            rig = try Rig(modelReady: modelReady, profile: profile)
+            XCTAssertEqual(rig.settings.appleSpeechConsent, .undecided, name)
+            XCTAssertEqual(rig.press(), [.scheduleHoldTimer(sessionID: 1)], name)
+            XCTAssertEqual(rig.release(), [.cancelHoldTimer, .togglePanel], "\(name): a tap opens the bar")
+            _ = rig.press()
+            _ = rig.thresholdElapses(session: 2)
+            await rig.startTask?.value
+            guard case SpeechListenerError.appleSpeechConsentRequired? = rig.startError else {
+                XCTFail("\(name): expected appleSpeechConsentRequired, got \(String(describing: rig.startError))")
+                continue
+            }
+            rig.settle()
+            XCTAssertFalse(rig.speech.isListening, name)
+            XCTAssertFalse(rig.store.capturing, name)
+            XCTAssertEqual(rig.speechPermissionRequests, 0, "\(name): no system prompt before the user's answer")
+            XCTAssertEqual(rig.microphonePermissionRequests, 0, name)
+            XCTAssertEqual(rig.appleRecognizers, 0, name)
+            XCTAssertEqual(rig.microphones.count, 0, name)
+            XCTAssertEqual(rig.settings.appleSpeechConsent, .undecided, "\(name): asking is not answering")
+            _ = rig.release()
+
+            rig.settings.setAppleSpeechConsent(.granted)
+            _ = try await rig.appleHold()
+            XCTAssertEqual(rig.speechPermissionRequests, 1, "\(name): the system prompt comes after the yes")
+            XCTAssertEqual(rig.appleRecognizers, 1, name)
+            _ = rig.escape()
+        }
+    }
+
+    /// After a refusal, nothing that needs Apple starts and nothing falls back to Apple; a tap still opens the bar.
+    func testARefusedAppleHoldAsksNothingAndATapStillOpensTheBar() async throws {
+        let cases: [(String, Bool, (Rig) -> Void)] = [
+            ("model not downloaded", false, { _ in }),
+            ("live words chosen", true, { $0.settings.localPushToTalk = false }),
+            ("Apple chosen as the engine", true, { $0.settings.voiceAccuracy = .appleOnly }),
+        ]
+        for (name, modelReady, choose) in cases {
+            rig.cleanUp()
+            rig = try Rig(modelReady: modelReady)
+            choose(rig)
+            rig.settings.setAppleSpeechConsent(.denied)
+            XCTAssertEqual(rig.press(), [.scheduleHoldTimer(sessionID: 1)], name)
+            XCTAssertEqual(rig.release(), [.cancelHoldTimer, .togglePanel], "\(name): a tap opens the bar for typing")
+            _ = rig.press()
+            _ = rig.thresholdElapses(session: 2)
+            await rig.startTask?.value
+            guard case SpeechListenerError.appleSpeechDenied? = rig.startError else {
+                XCTFail("\(name): expected appleSpeechDenied, got \(String(describing: rig.startError))")
+                continue
+            }
+            rig.settle()
+            XCTAssertFalse(rig.speech.isListening, name)
+            XCTAssertEqual(rig.speechPermissionRequests, 0, name)
+            XCTAssertEqual(rig.microphonePermissionRequests, 0, name)
+            XCTAssertEqual(rig.appleRecognizers, 0, name)
+            XCTAssertEqual(rig.microphones.count, 0, name)
+            _ = rig.release()
+        }
+    }
+
+    /// A model that is on disk but failed to load is a local failure, unlike one never downloaded: with the
+    /// default switch and even with a yes for Apple, the hold says so instead of handing the voice to Apple.
+    func testAModelThatFailedToLoadIsNotReplacedByAppleEvenWithAYes() async throws {
+        rig.cleanUp()
+        rig = try Rig(modelFails: true)
+        rig.settings.setAppleSpeechConsent(.granted)
+        rig.store.prepare()
+        await rig.store.waitForPreparation()
+        guard case .failed = rig.store.state else { return XCTFail("expected a failed model, got \(rig.store.state)") }
+        XCTAssertFalse(rig.settings.localPushToTalkWasChosen, "the default switch, as after an update")
+        _ = rig.press()
+        _ = rig.thresholdElapses(session: 1)
+        await rig.startTask?.value
+        guard case SpeechListenerError.localModelNotReady? = rig.startError else {
+            return XCTFail("expected localModelNotReady, got \(String(describing: rig.startError))")
+        }
+        rig.settle()
+        XCTAssertFalse(rig.speech.isListening)
+        XCTAssertEqual(rig.appleRecognizers, 0)
+        XCTAssertEqual(rig.speechPermissionRequests, 0)
+        XCTAssertTrue(rig.microphones.allSatisfy(\.isClosed))
+    }
+
+    /// The way out of a failed model on the same profile, without a restart: choosing Apple in the voice settings
+    /// (as `VoiceModelChoices` does) is not a yes for it, so a hold still asks nothing. After the yes, the next hold
+    /// uses the chosen Apple at once; the AI model is untouched.
+    func testAfterAFailedModelChoosingAppleStillNeedsAYesThenWorksAtOnce() async throws {
+        rig.cleanUp()
+        rig = try Rig(modelFails: true)
+        rig.store.prepare()
+        await rig.store.waitForPreparation()
+        guard case .failed = rig.store.state else { return XCTFail("expected a failed model, got \(rig.store.state)") }
+        let aiModel = rig.settings.model
+
+        // The "Apple" row's button; its `prepare(allowDownload:)` ends at once for `.appleOnly`, so it is left out.
+        rig.settings.voiceAccuracy = .appleOnly
+        rig.store.select(.appleOnly)
+        _ = rig.press()
+        _ = rig.thresholdElapses(session: 1)
+        await rig.startTask?.value
+        guard case SpeechListenerError.appleSpeechConsentRequired? = rig.startError else {
+            return XCTFail("expected appleSpeechConsentRequired, got \(String(describing: rig.startError))")
+        }
+        rig.settle()
+        XCTAssertEqual(rig.speechPermissionRequests, 0, "choosing Apple is not a yes for it")
+        XCTAssertEqual(rig.appleRecognizers, 0)
+        XCTAssertEqual(rig.microphones.count, 0)
+        _ = rig.release()
+
+        rig.settings.setAppleSpeechConsent(.granted)
+        _ = try await rig.appleHold()
+        XCTAssertEqual(rig.appleRecognizers, 1, "the chosen Apple, on the next hold")
+        XCTAssertEqual(rig.speechPermissionRequests, 1)
+        XCTAssertEqual(rig.settings.voiceAccuracy, .appleOnly)
+        XCTAssertEqual(rig.settings.model, aiModel, "the AI model is not changed")
+        _ = rig.escape()
+    }
+
+    /// Revoked, and given again at once, while the system prompt is open: that start opens nothing. A new hold works.
+    func testRevokingWhileTheSystemPromptIsOpenOpensNothing() async throws {
+        rig.settings.localPushToTalk = false
+        rig.settings.setAppleSpeechConsent(.granted)
+        rig.holdsPrompt = true
+        _ = rig.press()
+        _ = rig.thresholdElapses(session: 1)
+        try await rig.waitForPrompt()
+        rig.settings.setAppleSpeechConsent(.denied)
+        rig.settings.setAppleSpeechConsent(.granted)
+        rig.holdsPrompt = false
+        rig.answerPrompts()
+        await rig.startTask?.value
+        if let error = rig.startError, !Self.isRefusal(error) { XCTFail("unexpected \(error)") }
+        rig.settle()
+        XCTAssertFalse(rig.speech.isListening)
+        XCTAssertEqual(rig.microphonePermissionRequests, 0)
+        XCTAssertEqual(rig.appleRecognizers, 0)
+        XCTAssertEqual(rig.microphones.count, 0)
+        _ = rig.release()
+
+        _ = try await rig.appleHold()
+        XCTAssertEqual(rig.appleRecognizers, 1)
+        _ = rig.escape()
+    }
+
+    /// Revoked mid-hold: the hold ends before the revocation returns, and nothing of it is sent, not even when the
+    /// old engine calls its old callbacks late, before or after a quick yes and a new hold.
+    func testRevokingDuringAnAppleHoldEndsItAndItsLateWordsReachNoOne() async throws {
+        rig.cleanUp()
+        rig = try Rig(modelReady: false) // Apple's words are the transcript.
+        rig.settings.setAppleSpeechConsent(.granted)
+        let first = try await rig.appleHold()
+        XCTAssertEqual(rig.microphones.count, 1)
+        try XCTUnwrap(rig.microphones.last).feed(Self.speech(seconds: 0.5))
+        rig.recognizer?.onText?("otwórz Safari")
+        // What the first engine keeps calling, whatever is connected later.
+        let lateText = rig.recognizer?.onText, lateFailure = rig.recognizer?.onFailure
+
+        rig.settings.setAppleSpeechConsent(.denied)
+        XCTAssertFalse(rig.speech.isListening, "ended before the revocation returns")
+        rig.settle()
+        XCTAssertTrue(rig.microphones.allSatisfy(\.isClosed))
+        let errors = rig.errors
+        lateText?("otwórz Safari i usuń pliki")
+        lateFailure?("late failure")
+        XCTAssertEqual(rig.release(), [.commitListening(sessionID: first)])
+        await rig.waitForDeliveries()
+        XCTAssertEqual(rig.heard, [], "nothing of the revoked hold is sent")
+        XCTAssertFalse(rig.partials.contains("otwórz Safari i usuń pliki"))
+        XCTAssertEqual(rig.errors, errors, "a late failure of the old engine says nothing")
+
+        rig.settings.setAppleSpeechConsent(.granted)
+        _ = try await rig.appleHold()
+        XCTAssertEqual(rig.appleRecognizers, 2)
+        lateText?("usuń pliki")
+        lateFailure?("late failure")
+        XCTAssertTrue(rig.speech.isListening, "the new hold is not ended by the old engine")
+        XCTAssertEqual(rig.recognizer?.ends, 0, "nor is its engine replaced")
+        XCTAssertFalse(rig.partials.contains("usuń pliki"))
+        XCTAssertEqual(rig.errors, errors)
+        rig.recognizer?.onText?("pokaż notatki")
+        _ = rig.release()
+        await rig.waitForWords(1)
+        XCTAssertEqual(rig.heard, ["pokaż notatki"])
+    }
+
+    /// Revoked right after the release, before the queued utterance had its turn: its audio never reaches the
+    /// model and nothing is sent. The same hold after a yes is decoded and sent.
+    func testRevokingRightAfterAReleaseDecodesAndSendsNothing() async throws {
+        rig.settings.localPushToTalk = false // Apple's live words, the local model for the final text.
+        rig.settings.setAppleSpeechConsent(.granted)
+        let first = try await rig.appleHold()
+        XCTAssertEqual(rig.microphones.count, 1)
+        try XCTUnwrap(rig.microphones.last).feed(Self.speech(seconds: 0.6))
+        rig.recognizer?.onText?("otwórz Safari")
+        XCTAssertEqual(rig.release(), [.commitListening(sessionID: first)])
+        rig.settings.setAppleSpeechConsent(.denied)
+        await rig.waitForDeliveries()
+        XCTAssertEqual(rig.decoded.count, 0, "no decoder starts for the queued audio")
+        XCTAssertEqual(rig.heard, [])
+
+        // The same hold after a yes. Its delivery runs after the revoked one's turn, so a decoder started for the
+        // revoked audio would show up in the counts below.
+        rig.settings.setAppleSpeechConsent(.granted)
+        _ = try await rig.appleHold()
+        XCTAssertEqual(rig.microphones.count, 2)
+        try XCTUnwrap(rig.microphones.last).feed(Self.speech(seconds: 0.6))
+        rig.recognizer?.onText?("otwórz Safari")
+        _ = rig.release()
+        await rig.waitForWords(1)
+        XCTAssertEqual(rig.decoded.count, 1)
+        XCTAssertEqual(rig.heard, ["gotowe"])
+    }
+
+    /// The current Apple engine fails mid-hold: one error, listening and the microphone end, no other engine is
+    /// made, and nothing is sent on release.
+    func testAFailingAppleRecognizerEndsTheHoldWithOneErrorAndNoOtherEngine() async throws {
+        rig.settings.localPushToTalk = false
+        rig.settings.setAppleSpeechConsent(.granted)
+        let session = try await rig.appleHold()
+        let engine = try XCTUnwrap(rig.recognizer)
+        engine.onText?("otwórz Safari")
+        let failure = try XCTUnwrap(engine.onFailure)
+        failure("recognizer stopped")
+        XCTAssertFalse(rig.speech.isListening, "ended before the failure returns")
+        XCTAssertEqual(rig.errors, ["recognizer stopped"])
+        XCTAssertEqual(rig.appleRecognizers, 1, "no other engine takes over")
+        XCTAssertEqual(rig.speechPermissionRequests, 1)
+        failure("recognizer stopped")
+        XCTAssertEqual(rig.errors, ["recognizer stopped"], "reported once")
+        rig.settle()
+        XCTAssertTrue(rig.microphones.allSatisfy(\.isClosed))
+        XCTAssertEqual(rig.release(), [.commitListening(sessionID: session)])
+        await rig.waitForDeliveries()
+        XCTAssertEqual(rig.heard, [])
+        XCTAssertEqual(rig.decoded.count, 0)
+    }
+
+    private static func isRefusal(_ error: Error) -> Bool {
+        switch error as? SpeechListenerError {
+        case .appleSpeechDenied?, .appleSpeechConsentRequired?: return true
+        default: return false
+        }
     }
 
     // MARK: Audio
@@ -470,9 +753,10 @@ private final class FakeMicrophone: OpenMicrophone, @unchecked Sendable {
 private final class FakeRecognizer: LiveSpeechEngine {
     var onText: ((String) -> Void)?
     var onFailure: ((String) -> Void)?
+    private(set) var ends = 0
     func attach(_ sink: SpeechAudioSink) {}
     func startNextUtterance() {}
-    func end() {}
+    func end() { ends += 1 }
 }
 
 /// What happens off the main thread.
@@ -495,6 +779,10 @@ private final class Box: @unchecked Sendable {
     var failure: ModelTranscriptOutcome? { get { lock.withLock { _failure } } set { lock.withLock { _failure = newValue } } }
 }
 
+private enum RigError: Error {
+    case noPrompt
+}
+
 /// `AppDelegate`'s part: the state machine's effects, applied to a real `SpeechListener`. The test plays the hold timer.
 @MainActor
 private final class Rig {
@@ -506,6 +794,12 @@ private final class Rig {
     private(set) var recorders: [UtteranceRecorder] = []
     private(set) var appleRecognizers = 0
     private(set) var speechPermissionRequests = 0
+    private(set) var microphonePermissionRequests = 0
+    /// Every live text the listener showed, in order.
+    private(set) var partials: [String] = []
+    /// While true, the Speech Recognition prompt stays open until `answerPrompts()`.
+    var holdsPrompt = false
+    private var prompts: [CheckedContinuation<Void, Never>] = []
     private(set) var recognizer: FakeRecognizer?
     private(set) var startTask: Task<Void, Never>?
     private(set) var startError: Error?
@@ -530,11 +824,16 @@ private final class Rig {
     var failure: ModelTranscriptOutcome? { get { box.failure } set { box.failure = newValue } }
     private(set) var errors: [String] = []
 
-    init(modelReady: Bool = true) throws {
+    /// - Parameters:
+    ///   - modelFails: The model is on disk but can't be loaded (`VoiceModelState.failed` once prepared).
+    ///   - profile: Preferences saved before the app starts, e.g. by an older version.
+    init(modelReady: Bool = true, modelFails: Bool = false, profile: (UserDefaults) -> Void = { _ in }) throws {
         suite = "app.glide.tests.preroll-\(UUID())"
         folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        settings = AppSettings(defaults: UserDefaults(suiteName: suite)!)
+        let defaults = UserDefaults(suiteName: suite)!
+        profile(defaults)
+        settings = AppSettings(defaults: defaults)
         settings.voiceLocale = "pl-PL"
         settings.voiceAccuracy = .parakeetV3
         perf = PerfTrace(file: folder.appendingPathComponent("perf.jsonl"), isEnabled: { true })
@@ -544,10 +843,23 @@ private final class Rig {
             if let failure = box.failure { return failure }
             return .text(box.reply(samples))
         }
-        store = VoiceModelStore(selection: .parakeetV3, root: folder, decoder: modelReady ? decoder : nil, perf: perf)
+        if modelFails {
+            store = VoiceModelStore(selection: .parakeetV3, root: folder,
+                                    loader: { _, _ in throw CocoaError(.fileReadCorruptFile) },
+                                    isDownloaded: { _, _ in true }, perf: perf)
+        } else {
+            store = VoiceModelStore(selection: .parakeetV3, root: folder, decoder: modelReady ? decoder : nil, perf: perf)
+        }
         speech = SpeechListener(settings: settings, voiceModel: store, environment: SpeechEnvironment(
-            requestSpeechRecognition: { [weak self] in self?.speechPermissionRequests += 1; return .authorized },
-            requestMicrophone: { [weak self] in self?.microphoneStatus ?? .denied },
+            requestSpeechRecognition: { [weak self] in
+                self?.speechPermissionRequests += 1
+                await self?.promptIsAnswered()
+                return .authorized
+            },
+            requestMicrophone: { [weak self] in
+                self?.microphonePermissionRequests += 1
+                return self?.microphoneStatus ?? .denied
+            },
             microphoneAllowed: { [weak self] in self?.microphoneAllowed ?? false },
             openMicrophone: { _, sink, stillWanted in
                 box.beforeOpen()
@@ -570,6 +882,7 @@ private final class Rig {
             },
             perf: perf))
         speech.onError = { [weak self] message in self?.errors.append(message) }
+        speech.onPartial = { [weak self] text in self?.partials.append(text) }
         speech.onUtterance = { [weak self] text in
             self?.heard.append(text)
             self?.perf.submitted(voice: true, characters: text.count)
@@ -578,6 +891,8 @@ private final class Rig {
     }
 
     func cleanUp() {
+        holdsPrompt = false
+        answerPrompts()
         speech.stop()
         settle()
         UserDefaults.standard.removePersistentDomain(forName: suite)
@@ -605,6 +920,36 @@ private final class Rig {
         microphone.feed(Array(samples[before...]), rate: rate)
     }
 
+    /// Presses and keeps holding a hold that goes to Apple Speech: no microphone before the threshold.
+    @discardableResult
+    func appleHold() async throws -> UInt64 {
+        guard case .scheduleHoldTimer(let session)? = press().last else {
+            XCTFail("not a press")
+            return 0
+        }
+        XCTAssertEqual(thresholdElapses(session: session), [.beginListening(sessionID: session)])
+        await startTask?.value
+        if let startError { throw startError }
+        XCTAssertTrue(speech.isListening)
+        XCTAssertEqual(ptt.state, .recording(sessionID: session))
+        return session
+    }
+
+    // MARK: System prompt
+
+    var openPrompts: Int { prompts.count }
+
+    func answerPrompts() {
+        let open = prompts
+        prompts = []
+        for prompt in open { prompt.resume() }
+    }
+
+    private func promptIsAnswered() async {
+        guard holdsPrompt else { return }
+        await withCheckedContinuation { prompts.append($0) }
+    }
+
     private func apply(_ effects: [PushToTalkEffect]) -> [PushToTalkEffect] {
         for effect in effects {
             switch effect {
@@ -619,6 +964,7 @@ private final class Rig {
             speech.preRoll(for: effect, allowed: canPreRoll)
             switch effect {
             case .beginListening(let session):
+                startError = nil
                 startTask = Task {
                     do {
                         try await speech.start(mode: .pushToTalk)
@@ -645,6 +991,16 @@ private final class Rig {
     func waitForDecodes(_ count: Int) async { await wait("decodes") { self.decoded.count >= count } }
     func waitForWords(_ count: Int) async { await wait("utterances") { self.heard.count >= count } }
     func waitForErrors(_ count: Int) async { await wait("errors") { self.errors.count >= count } }
+    /// Waits for the open prompt. Without one, answers any, stops holding them and throws: nothing is left hanging.
+    func waitForPrompt() async throws {
+        await wait("prompt") { self.openPrompts > 0 }
+        guard openPrompts > 0 else {
+            holdsPrompt = false
+            answerPrompts()
+            throw RigError.noPrompt
+        }
+    }
+    func waitForDeliveries() async { await wait("deliveries") { !self.speech.isWaitingForModel } }
 
     private func wait(_ what: String, _ condition: () -> Bool) async {
         let deadline = ContinuousClock.now + .seconds(10)

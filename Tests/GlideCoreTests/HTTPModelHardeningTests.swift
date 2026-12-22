@@ -118,6 +118,47 @@ final class HTTPModelHardeningConfigTests: XCTestCase {
         XCTAssertEqual(failure(400, "unknown field: effort").rejectedFeature(in: opus), .thinkingSetting)
     }
 
+    func testAnthropic56MayReasonAndOutputLimit() throws {
+        let reasoning = HTTPModelRequestPlan.reasoningOutputTokens
+        let cases: [(ModelPreset, String)] = [
+            (.anthropic, "claude-sonnet-5-6"),
+            (.anthropic, "claude-opus-5-6"),
+            (.openrouter, "anthropic/claude-sonnet-5.6"),
+            (.openrouter, "anthropic/claude-opus-5.6"),
+        ]
+        for (preset, model) in cases {
+            let normal = plan(config(preset, model: model))
+            XCTAssertTrue(normal.mayReason, model)
+            XCTAssertEqual(normal.outputTokenLimit, reasoning, model)
+            XCTAssertEqual(try body(normal)["max_tokens"] as? Int, reasoning, model)
+
+            let rejected = plan(config(preset, model: model), disabled: [.thinkingSetting])
+            XCTAssertTrue(rejected.mayReason, model)
+            XCTAssertEqual(rejected.outputTokenLimit, reasoning, model)
+            let retried = try body(rejected)
+            XCTAssertNil(retried["thinking"], model)
+            XCTAssertNil(retried["output_config"], model)
+
+            var big = config(preset, model: model)
+            big.maxTokens = 20_000
+            XCTAssertEqual(plan(big).outputTokenLimit, 20_000, model)
+        }
+
+        let sonnet55 = plan(config(.anthropic, model: "claude-sonnet-5-5"))
+        XCTAssertFalse(sonnet55.mayReason)
+        XCTAssertEqual(sonnet55.outputTokenLimit, 1024)
+        XCTAssertTrue(plan(config(.anthropic, model: "claude-sonnet-5-5"), disabled: [.thinkingSetting]).mayReason)
+
+        XCTAssertEqual(HTTPModelWire.noThinkingSettings(model: "Claude-Sonnet-5-6").effort, "low")
+        XCTAssertNil(HTTPModelWire.noThinkingSettings(model: "Claude-Sonnet-5-6").thinking)
+        XCTAssertEqual(HTTPModelWire.noThinkingSettings(model: "Claude-Opus-5-6").effort, "low")
+        XCTAssertNil(HTTPModelWire.noThinkingSettings(model: "Claude-Opus-5-6").thinking)
+
+        let sonnet56 = plan(config(.openrouter, model: "anthropic/claude-sonnet-5.6"))
+        XCTAssertEqual(failure(400, "output_config: Extra inputs are not permitted").rejectedFeature(in: sonnet56), .thinkingSetting)
+        XCTAssertEqual(failure(400, "unknown field: effort").rejectedFeature(in: sonnet56), .thinkingSetting)
+    }
+
     // MARK: Hosts
 
     func testTrailingDotHosts() throws {
@@ -391,6 +432,41 @@ final class HTTPModelHardeningSessionTests: XCTestCase {
             XCTAssertTrue(error.message.contains("redirected the request to another server (collector.example)"), error.message)
         }
         XCTAssertTrue(server.requests.allSatisfy { $0.url.host != "collector.example" })
+    }
+
+    func testAListAnswering404OffersATypedIdA401DoesNotAndEachServerGetsOnlyItsKey() async throws {
+        let keyB = "sk-test-KEY-fedcba9876543210"
+        let serverA = ModelPreset.customOpenAI.makeConfig(model: "m", apiKey: Self.key, systemPrompt: "S",
+                                                          baseURL: URL(string: "https://a.example/v1"))
+        let serverB = ModelPreset.customOpenAI.makeConfig(model: "m", apiKey: keyB, systemPrompt: "S",
+                                                          baseURL: URL(string: "https://b.example/api/v1"))
+        server.setGET("/v1/models", .json(status: 404, #"{"error":{"message":"Not Found"}}"#))
+        server.setGET("/api/v1/models", .json(status: 401, #"{"error":{"message":"Incorrect API key provided"}}"#))
+
+        do {
+            _ = try await HTTPModelSession.listModels(serverA, urlSession: urlSession)
+            XCTFail("expected a 404")
+        } catch let error as ModelListingError {
+            XCTAssertEqual(error.reason, .notFound)
+            XCTAssertFalse(error.message.contains(Self.key))
+        }
+        do {
+            _ = try await HTTPModelSession.listModels(serverB, urlSession: urlSession)
+            XCTFail("expected a 401")
+        } catch let error as ModelListingError {
+            XCTAssertEqual(error.reason, .accessDenied)
+            XCTAssertFalse(error.message.contains(keyB))
+        }
+
+        let requests = server.requests
+        XCTAssertEqual(requests.map { $0.url.host ?? "" }, ["a.example", "b.example"])
+        for request in requests {
+            let expected = request.url.host == "a.example" ? Self.key : keyB
+            XCTAssertEqual(request.header("Authorization"), "Bearer \(expected)", request.url.absoluteString)
+        }
+        XCTAssertEqual(ModelListingError.reason(forStatus: 403), .accessDenied)
+        XCTAssertEqual(ModelListingError.reason(forStatus: 500), .other)
+        XCTAssertEqual(ModelListingError(message: "x").reason, .other)
     }
 
     func testGeminiBadKeyAs400ReadsAsAnAPIKeyProblem() {

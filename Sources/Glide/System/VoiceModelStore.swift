@@ -12,6 +12,8 @@ final class VoiceModelStore: ObservableObject {
     @Published private(set) var state: VoiceModelState
     @Published private(set) var selection: VoiceAccuracy
     @Published var capturing = false
+    /// Waits out the time a transcript may take. Tests replace it, to decide themselves when it is over.
+    var waitForTimeout: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
 
     private let root: URL
     private let loader: Loader?
@@ -289,10 +291,10 @@ final class VoiceModelStore: ObservableObject {
         guard VoiceModelLanguages.language(forLocaleIdentifier: language, model: selection) != nil else {
             return .failed("unsupported language")
         }
-        let outcome = await firstResult(within: timeout) { () -> ModelTranscriptOutcome in
+        let outcome = await firstResult(within: timeout, { () -> ModelTranscriptOutcome in
             do { return try await loaded.decode(samples, language: language) }
             catch { return .failed("local decoding failed") }
-        }
+        }, sleep: waitForTimeout)
         return outcome ?? .timedOut
     }
 }

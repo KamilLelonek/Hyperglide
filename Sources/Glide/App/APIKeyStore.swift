@@ -171,6 +171,26 @@ final class APIKeyStore: ObservableObject {
         }
     }
 
+    /// The key for a test or a model list from a draft in which the user allowed the key saved for `saved` (nil:
+    /// an unknown address) at `address`, before anything is written. Only that pair: a key saved for any other
+    /// address by now throws, as does one the Keychain refuses. "" when there is no key any more.
+    func requestKey(for presetID: String, address: URL, consentedFrom saved: KeyBinding?, provider: String) throws -> String {
+        if let env = environmentKey(for: presetID, address: address) { return env }
+        guard usesKeychain else { return "" }
+        switch read(presetID) {
+        case .failed:
+            throw APIKeyAccessError.unreadable(provider: provider)
+        case .notFound:
+            return ""
+        case let .found(value, stored):
+            if allows(stored, presetID: presetID, address: address) { return value }
+            guard KeyBinding(provider: presetID, url: address) != nil, binding(stored, presetID: presetID) == saved else {
+                throw APIKeyAccessError.otherAddress(provider: provider)
+            }
+            return value
+        }
+    }
+
     /// The state of the key for `address`. Doesn't read the value from the Keychain (no access prompt): menus
     /// and setup checks call this for every provider; the value is read when a request needs it.
     func status(for presetID: String, address: URL?) -> APIKeyStatus {
@@ -197,12 +217,15 @@ final class APIKeyStore: ObservableObject {
 
     func hasKey(for presetID: String) -> Bool { hasKey(for: presetID, address: address(presetID)) }
 
-    /// Asks the Keychain again at once, whatever failed a moment ago: the user pressed Try again.
+    /// Asks the Keychain again at once, whatever failed a moment ago: the user pressed Try again. Anything but the same
+    /// key for the same address, a refusal included, is another connection than conversations were held with.
     @discardableResult
     func retry(_ presetID: String) -> APIKeyStatus {
         guard usesKeychain else { return status(for: presetID) }
+        let before = cache[presetID]
         forget(presetID)
-        _ = read(presetID)
+        let after = read(presetID)
+        if let before, before != after { credentialRevisions[presetID, default: 0] += 1 }
         return status(for: presetID)
     }
 
@@ -306,18 +329,23 @@ final class APIKeyStore: ObservableObject {
         switch storage.lookUp(account: presetID) {
         case let .present(stored):
             guard self.binding(stored, presetID: presetID) == saved else {
-                forget(presetID)
-                revision += 1
+                noteReplaced(presetID)
                 return .changedMeanwhile
             }
         case .absent:
-            forget(presetID)
-            revision += 1
+            noteReplaced(presetID)
             return .changedMeanwhile
         case .failed:
             return .keychainRefused
         }
         return change(presetID) { storage.bind(binding, account: presetID) }
+    }
+
+    /// The Keychain holds something else than Hyperglide knew of.
+    private func noteReplaced(_ presetID: String) {
+        forget(presetID)
+        credentialRevisions[presetID, default: 0] += 1
+        revision += 1
     }
 
     private func change(_ presetID: String, _ write: () -> Bool) -> APIKeyChange {

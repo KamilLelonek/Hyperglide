@@ -45,6 +45,14 @@ public enum CodexAccountStatus: Sendable, Equatable {
         default: return nil
         }
     }
+
+    /// The ChatGPT account used before is gone: whoever is signed in next, it starts over.
+    var endsTheAccount: Bool {
+        switch self {
+        case .signedOut, .apiKey, .otherAccount: return true
+        case .notInstalled, .programFailed, .updateRequired, .configurationRejected, .chatGPT, .unavailable: return false
+        }
+    }
 }
 
 public enum CodexOtherAccount: Sendable, Equatable {
@@ -86,10 +94,20 @@ public final class CodexAccountTracker: @unchecked Sendable {
     private let lock = NSLock()
     private var current = Snapshot()
     private var digest: Data?
+    /// The last account is gone (`endAccount`) and none was read since: the revision already went up for the next one.
+    private var accountEnded = false
     private var refreshPending = false
     private var activeTurns = 0
-    private var loginRunning = false
+    private var login = LoginClaim.free
+    private var loginOwners: UInt64 = 0
     private let key = SymmetricKey(size: .bits256)
+
+    private enum LoginClaim {
+        case free
+        case running(owner: UInt64)
+        /// Cancelled: it only withdraws the sign-in and ends its process.
+        case closing(owner: UInt64)
+    }
 
     init() {}
 
@@ -103,42 +121,115 @@ public final class CodexAccountTracker: @unchecked Sendable {
     func beginTurn() { lock.withLock { activeTurns += 1 } }
     func endTurn() { lock.withLock { activeTurns -= 1 } }
 
-    /// Claims the only sign-in there may be; false while another one runs. Balanced by `endLogin()`.
-    func beginLogin() -> Bool {
+    /// Claims the only sign-in there may be: the owner to pass to `loginCancelled` and `endLogin`, or nil
+    /// while another one holds the claim.
+    func beginLogin() -> UInt64? {
         lock.withLock {
-            guard !loginRunning else { return false }
-            loginRunning = true
-            return true
+            guard case .free = login else { return nil }
+            loginOwners &+= 1
+            login = .running(owner: loginOwners)
+            return loginOwners
         }
     }
 
-    func endLogin() { lock.withLock { loginRunning = false } }
+    /// The sign-in of `owner` was cancelled and only closes: the next one may wait for it.
+    func loginCancelled(_ owner: UInt64) {
+        lock.withLock {
+            if case .running(owner) = login { login = .closing(owner: owner) }
+        }
+    }
+
+    /// Whether the sign-in that holds the claim was cancelled and only closes.
+    var isLoginClosing: Bool {
+        lock.withLock {
+            if case .closing = login { return true }
+            return false
+        }
+    }
+
+    func endLogin(_ owner: UInt64) {
+        lock.withLock {
+            switch login {
+            case .running(owner), .closing(owner): login = .free
+            default: break
+            }
+        }
+    }
 
     /// `account/read` found a ChatGPT account. Returns the account's revision.
     @discardableResult
     func confirmed(_ identity: CodexAccountIdentity?, refreshed: Bool) -> UInt64 {
-        let newDigest = identity.map { Data(HMAC<SHA256>.authenticationCode(for: $0.bytes, using: key)) }
-        return update { state in
-            if refreshed { refreshPending = false }
-            if let newDigest, newDigest == digest {
-                state.continuity = .same
-            } else {
-                state.continuity = newDigest == nil ? .uncertain : (state.accountRevision == 0 ? .first : .changed)
-                state.accountRevision += 1
-            }
-            digest = newDigest
-            state.status = .chatGPT
+        let newDigest = digest(of: identity)
+        return update { state in confirm(newDigest, refreshed: refreshed, &state) }
+    }
+
+    /// What a quick selection's answer must still match; nil while a renewal is pending.
+    var quickSelectionBaseline: Snapshot? { lock.withLock { refreshPending ? nil : current } }
+
+    /// `confirmed` for a quick selection: nil, and nothing changes, unless the state still matches `baseline`.
+    func confirmed(_ identity: CodexAccountIdentity?, unchangedSince baseline: Snapshot) -> UInt64? {
+        let newDigest = digest(of: identity)
+        var accepted = false
+        let revision = update { state in
+            guard matches(state, baseline) else { return }
+            accepted = true
+            confirm(newDigest, refreshed: false, &state)
         }
+        return accepted ? revision : nil
+    }
+
+    /// Called with the lock held: no renewal pending and nothing learned since `baseline`.
+    private func matches(_ state: Snapshot, _ baseline: Snapshot) -> Bool { !refreshPending && state == baseline }
+
+    private func digest(of identity: CodexAccountIdentity?) -> Data? {
+        identity.map { Data(HMAC<SHA256>.authenticationCode(for: $0.bytes, using: key)) }
+    }
+
+    /// Called with the lock held.
+    private func confirm(_ newDigest: Data?, refreshed: Bool, _ state: inout Snapshot) {
+        if refreshed { refreshPending = false }
+        if let newDigest, newDigest == digest {
+            state.continuity = .same
+        } else {
+            state.continuity = newDigest == nil ? .uncertain : (state.accountRevision == 0 ? .first : .changed)
+            if newDigest == nil || !accountEnded { state.accountRevision += 1 }
+        }
+        accountEnded = false
+        digest = newDigest
+        state.status = .chatGPT
     }
 
     /// Keeps the status `failure` proves, if any. `sessionConfirmed`: `account/read` had already found a
     /// ChatGPT account in this process, so a sign-in failure means OpenAI refused the session.
-    func record(_ failure: CodexFailure, sessionConfirmed: Bool) {
-        guard let status = CodexAccountStatus(failure) else { return }
+    /// With a quick selection's `baseline`: false, and nothing changes, unless the state still matches it.
+    @discardableResult
+    func record(_ failure: CodexFailure, sessionConfirmed: Bool, unchangedSince baseline: Snapshot? = nil) -> Bool {
+        guard let status = CodexAccountStatus(failure) else { return true }
+        var accepted = true
         _ = update { state in
+            if let baseline, !matches(state, baseline) { accepted = false; return }
             if failure == .notSignedIn, sessionConfirmed { refreshPending = true }
             state.status = status
+            if status.endsTheAccount { forgetAccount(&state) }
         }
+        return accepted
+    }
+
+    /// Codex said that its sign-in changed, not to whom: even the same account, read again, is a new one from here on,
+    /// and until then nothing is known of it.
+    func endAccount() {
+        _ = update { state in
+            forgetAccount(&state)
+            if state.status == .chatGPT { state.status = nil }
+        }
+    }
+
+    private func forgetAccount(_ state: inout Snapshot) {
+        guard state.accountRevision > 0, !accountEnded else { return }
+        accountEnded = true
+        digest = nil
+        state.continuity = .changed
+        state.accountRevision += 1
     }
 
     /// OpenAI refused to renew the session: reads that don't renew it can't be trusted until one succeeds.
@@ -195,12 +286,42 @@ public enum CodexAccountCheck {
 
     static func run(refreshingSession: Bool, launcher: CodexLauncher,
                     tracker: CodexAccountTracker) async throws -> CodexAccountStatus {
-        do {
+        try await outcome {
             try await CodexTransport.withSession(launcher: launcher, tracker: tracker, refreshingSession: refreshingSession) { _, _ in }
+        }
+    }
+
+    /// The check before a quick model choice: like `run()`, but never renews the session. While a renewal is
+    /// pending, or when the account changed during the check, it returns `.unavailable` (only step: the user's
+    /// retry) and changes nothing.
+    ///
+    /// - Throws: only `CancellationError`.
+    public static func forQuickSelection() async throws -> CodexAccountStatus {
+        try await forQuickSelection(launcher: CodexTransport.launcher, tracker: .shared)
+    }
+
+    static func forQuickSelection(launcher: CodexLauncher, tracker: CodexAccountTracker) async throws -> CodexAccountStatus {
+        try Task.checkCancellation()
+        guard let baseline = tracker.quickSelectionBaseline else {
+            codexLog.info("Codex quick check: the session waits for a renewal")
+            return .unavailable
+        }
+        return try await outcome {
+            try await CodexTransport.withSession(launcher: launcher, tracker: tracker,
+                                                 quickSelectionBaseline: baseline) { _, _ in }
+        }
+    }
+
+    private static func outcome(of check: () async throws -> Void) async throws -> CodexAccountStatus {
+        do {
+            try await check()
             return .chatGPT
         } catch let failure as CodexFailure {
             codexLog.info("Codex account check: \(failure.logDescription, privacy: .public)")
             return status(of: failure)
+        } catch is CodexQuickSelectionNotTrusted {
+            codexLog.info("Codex quick check: the answer isn't trusted")
+            return .unavailable
         } catch {
             // Only a cancellation ends a check without a status.
             if Task.isCancelled || error is CancellationError { throw CancellationError() }

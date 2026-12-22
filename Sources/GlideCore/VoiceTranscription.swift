@@ -358,8 +358,12 @@ public enum VoiceModelState: Equatable, Sendable {
 
 /// Runs `operation` and returns its result, or nil if it hasn't finished after `timeout`. The operation is
 /// not waited for after the timeout (work that ignores cancellation, like a Core ML prediction, runs on).
+/// - Parameter sleep: Waits for the timeout (tests).
 public func firstResult<T: Sendable>(within timeout: Duration,
-                                     _ operation: @escaping @Sendable () async -> T) async -> T? {
+                                     _ operation: @escaping @Sendable () async -> T,
+                                     sleep: @escaping @Sendable (Duration) async throws -> Void = {
+                                         try await Task.sleep(for: $0)
+                                     }) async -> T? {
     let gate = OnceGate<T?>()
     return await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
         gate.install(continuation)
@@ -368,7 +372,7 @@ public func firstResult<T: Sendable>(within timeout: Duration,
             gate.resume(with: value)
         }
         Task {
-            try? await Task.sleep(for: timeout)
+            try? await sleep(timeout)
             if gate.resume(with: nil) { work.cancel() }
         }
     }

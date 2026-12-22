@@ -452,6 +452,8 @@ public enum CodexFailure: Error, LocalizedError, Equatable, Sendable {
     case unsupportedMethod(String)
     /// Codex is signed in with another account than the conversation was held with: nothing was sent.
     case accountChanged
+    /// Codex's sign-in changed after the conversation had gone out: the reply can't be trusted.
+    case accountChangedDuringTurn
     /// The model answered with nothing.
     case emptyReply
     /// `CodexMedia.analyze` got no media or media in the wrong format.
@@ -491,8 +493,8 @@ public enum CodexFailure: Error, LocalizedError, Equatable, Sendable {
             return L10n.format("codex.error.timed_out", String(seconds))
         case let .toolAttempt(kind):
             return L10n.format("codex.error.tool_attempt", kind)
-        case let .serverRequest(method):
-            return L10n.format("codex.error.server_request", method)
+        case .serverRequest:
+            return L10n.format("codex.error.server_request", Self.serverRequestLabel)
         case let .protocolError(reason):
             return L10n.format("codex.error.protocol_error", reason)
         case let .turnFailed(message):
@@ -503,12 +505,18 @@ public enum CodexFailure: Error, LocalizedError, Equatable, Sendable {
             return L10n.tr("codex.error.update_required")
         case .accountChanged:
             return L10n.tr("codex.error.account_changed")
+        case .accountChangedDuringTurn:
+            return ConnectionIdentity.changedMessage
         case .emptyReply:
             return L10n.tr("codex.error.empty_reply")
         case let .invalidMedia(reason):
             return L10n.format("codex.error.invalid_media", reason)
         }
     }
+
+    /// Stands in for a server request's method in every description: the method comes from the server
+    /// unchecked, so it could carry a code, a link, a token or an address.
+    static let serverRequestLabel = "server request"
 
     /// A short reason for logs: the case name only, never a message from the server or content.
     var logDescription: String {
@@ -525,12 +533,13 @@ public enum CodexFailure: Error, LocalizedError, Equatable, Sendable {
         case .processExited: return "process exited"
         case let .timedOut(seconds): return "timed out after \(seconds) s"
         case let .toolAttempt(kind): return "tool attempt (\(kind))"
-        case let .serverRequest(method): return "server request (\(method))"
+        case .serverRequest: return Self.serverRequestLabel
         case let .protocolError(reason): return "protocol error (\(reason))"
         case .turnFailed: return "turn failed"
         case let .requestRefused(method, code): return "request refused (\(method), \(code.map(String.init) ?? "no code"))"
         case let .unsupportedMethod(method): return "unsupported method (\(method))"
         case .accountChanged: return "account changed"
+        case .accountChangedDuringTurn: return "account changed during the turn"
         case .emptyReply: return "empty reply"
         case .invalidMedia: return "invalid media"
         }

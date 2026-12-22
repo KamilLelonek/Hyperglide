@@ -76,7 +76,7 @@ public enum KeyboardTarget {
 
     /// System alerts that can come up on their own: Gatekeeper ("downloaded from the Internet")
     /// and old-style notification alerts. Password sheets (SecurityAgent) are left out because
-    /// the password-field check already asks before typing there.
+    /// the password-field check already refuses to type there.
     public static let systemPromptBundleIDs: Set<String> = [
         "com.apple.coreservices.uiagent",
         "com.apple.usernotificationcenter",
@@ -91,5 +91,27 @@ public enum KeyboardTarget {
     /// Feedback for keys refused because a system alert the model hasn't seen is in front.
     public static func systemPromptMessage(front: String?) -> String {
         "keys not sent: a system dialog (\(front ?? "macOS")) came to the front; look again"
+    }
+
+    /// Result of verifying that the live frontmost app still matches an approved consent target.
+    public enum LiveAppMatch: Equatable, Sendable {
+        case match
+        case changed
+        case unverifiable
+    }
+
+    /// Checks whether the live frontmost app still matches the app approved by the user,
+    /// also after waiting for confirmation or during a compound key sequence. Glide's own
+    /// process and an unreadable front app count as `.unverifiable`, never as a match.
+    public static func liveAppMatch(expectedPID: Int32, expectedBundle: String?,
+                                    frontPID: Int32?, frontBundle: String?,
+                                    ownPID: Int32) -> LiveAppMatch {
+        guard let frontPID, frontPID != ownPID else { return .unverifiable }
+        guard frontPID == expectedPID else { return .changed }
+        if let expectedBundle {
+            guard let frontBundle else { return .unverifiable }
+            return expectedBundle.lowercased() == frontBundle.lowercased() ? .match : .changed
+        }
+        return .match
     }
 }

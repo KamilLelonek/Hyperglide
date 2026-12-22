@@ -31,7 +31,8 @@ final class OpenCodeAccountChangeTests: XCTestCase {
     private final class Executor: ActionExecuting {
         weak var delegate: ActionExecutorDelegate?
         var isPaused = false
-        func enqueue(_ action: Action) {}
+        private(set) var enqueued: [Action] = []
+        func enqueue(_ action: Action) { enqueued.append(action) }
         func drain() async {}
         func cancelAll() {}
         func takeFeedback() -> [String] { [] }
@@ -39,6 +40,10 @@ final class OpenCodeAccountChangeTests: XCTestCase {
 
     private final class UI: AgentUI {
         private(set) var errors: [String] = []
+        private(set) var notSent: [String] = []
+        private(set) var connectionChanges = 0
+        func agentInstructionNotSent(_ instruction: String) { notSent.append(instruction) }
+        func agentConnectionChanged(unsent: String?) { connectionChanges += 1 }
         func agentPhaseChanged(_ phase: AgentPhase) {}
         func agentActivity(_ text: String?) {}
         func agentSaid(_ text: String) {}
@@ -49,6 +54,7 @@ final class OpenCodeAccountChangeTests: XCTestCase {
     }
 
     private struct Sent: Decodable {
+        let pid: Int32
         let account: String
         let session: String
         let conversation: String
@@ -119,9 +125,10 @@ final class OpenCodeAccountChangeTests: XCTestCase {
     /// Runs one task to its end and returns the one request it made.
     private func runTask(_ instruction: String) async throws -> Sent {
         let before = try sent().count
+        let errors = ui.errors
         controller.submit(instruction, source: .typed)
         await until("the task to end") { !controller.phase.isBusy }
-        XCTAssertEqual(ui.errors, [])
+        XCTAssertEqual(ui.errors, errors)
         let all = try sent()
         XCTAssertEqual(all.count, before + 1)
         return try XCTUnwrap(all.last)
@@ -154,16 +161,21 @@ final class OpenCodeAccountChangeTests: XCTestCase {
         XCTAssertTrue(second.conversation.contains("first task"))
     }
 
-    /// Holding the push-to-talk key prewarms, also while a task runs: that must not drop the task's conversation,
-    /// whatever happened to the sign-ins. So a change during a task only counts from the next task on.
-    func testPrewarmingDuringATaskNeverDropsItsConversation() async throws {
-        let first = try await runTask("first task")
+    /// Submits a task and holds it while it looks at the screen for its first message.
+    private func startHeld(_ instruction: String) async {
         screen.holds = true
         let looks = screen.looks
-        controller.submit("second task", source: .typed)
-        await until("the second task's look") { screen.looks > looks }
-        try signIn("account-B")
-        XCTAssertTrue(router.accountMayHaveChanged)
+        controller.submit(instruction, source: .typed)
+        await until("the task's look") { screen.looks > looks }
+    }
+
+    private func release() throws { try Data().write(to: support.appendingPathComponent("release")) }
+
+    /// Holding the push-to-talk key prewarms, also while a task runs: that must not drop the task's conversation.
+    func testPrewarmingDuringATaskNeverDropsItsConversation() async throws {
+        let first = try await runTask("first task")
+        await startHeld("second task")
+        XCTAssertFalse(router.accountMayHaveChanged)
         controller.prewarm()
         router.warmUp()
         XCTAssertTrue(controller.phase.isBusy)
@@ -172,10 +184,118 @@ final class OpenCodeAccountChangeTests: XCTestCase {
         XCTAssertEqual(ui.errors, [])
         let second = try XCTUnwrap(try sent().last)
         XCTAssertEqual(second.session, first.session)
-        XCTAssertTrue(second.conversation.contains("second task"))
+        XCTAssertTrue(second.conversation.contains("first task") && second.conversation.contains("second task"))
+        XCTAssertEqual(ui.connectionChanges, 0)
+    }
 
-        let third = try await runTask("third task")
-        XCTAssertEqual(third.account, "account-B")
-        XCTAssertFalse(third.conversation.contains("first task") || third.conversation.contains("second task"))
+    /// Nor may prewarming hide another sign-in from the task.
+    func testAnotherSignInWhileATaskLooksAtTheScreenStopsItUnsent() async throws {
+        _ = try await runTask("SECRET-A")
+        await startHeld("second task")
+        try signIn("account-B")
+        XCTAssertTrue(router.accountHasChanged)
+        controller.prewarm()
+        router.warmUp()
+        screen.holds = false
+        await until("the second task to end") { !controller.phase.isBusy }
+        XCTAssertEqual(ui.errors.count, 1)
+        XCTAssertEqual(ui.notSent, ["second task"])
+        XCTAssertEqual(ui.connectionChanges, 1)
+        XCTAssertEqual(try sent().count, 1)
+
+        let again = try await runTask("second task")
+        XCTAssertEqual(again.account, "account-B")
+        XCTAssertTrue(again.conversation.contains("second task"))
+        XCTAssertFalse(again.conversation.contains("SECRET-A"))
+    }
+
+    func testAnotherSignInWhileTheReplyIsOnItsWayDropsIt() async throws {
+        controller.submit("HOLD SECRET-A", source: .typed)
+        await until("the message") { (try? sent().count) == 1 }
+        try signIn("account-B")
+        try release()
+        await until("the task to end") { !controller.phase.isBusy }
+        XCTAssertEqual(ui.errors.count, 1)
+        XCTAssertTrue(ui.notSent.isEmpty, "it was sent to A")
+        XCTAssertFalse(router.isRunning)
+
+        let next = try await runTask("hello B")
+        XCTAssertEqual(next.account, "account-B")
+        XCTAssertFalse(next.conversation.contains("SECRET-A"))
+    }
+
+    func testAnotherSignInBetweenTwoStepsStopsTheSecond() async throws {
+        controller.submit("HOLD LOOK SECRET-A", source: .typed)
+        await until("the first step") { (try? sent().count) == 1 }
+        let looks = screen.looks
+        screen.holds = true
+        try release()
+        await until("the look for the second step") { screen.looks > looks }
+        try signIn("account-B")
+        screen.holds = false
+        await until("the task to end") { !controller.phase.isBusy }
+        XCTAssertEqual(ui.errors.count, 1)
+        XCTAssertEqual(try sent().count, 1)
+    }
+
+    func testAServerThatDiesBetweenTasksLeavesNothingToTheNextAccount() async throws {
+        for warms in [false, true] {
+            let first = try await runTask("SECRET-A")
+            let changes = ui.connectionChanges
+            kill(first.pid, SIGKILL)
+            await until("the exit") { !router.isRunning }
+            try signIn(warms ? "account-C" : "account-B")
+            if warms { router.warmUp() }
+            let next = try await runTask("hello")
+            XCTAssertEqual(next.account, warms ? "account-C" : "account-B")
+            XCTAssertFalse(next.conversation.contains("SECRET-A"))
+            XCTAssertEqual(ui.connectionChanges, changes + 1, "what was on show is gone too")
+            controller.newConversation()
+        }
+        XCTAssertEqual(ui.errors, [])
+    }
+
+    func testAServerThatDiesDuringATaskEndsItAndTheNextOneWorks() async throws {
+        controller.submit("HOLD SECRET-A", source: .typed)
+        await until("the message") { (try? sent().count) == 1 }
+        kill(try XCTUnwrap(sent().first).pid, SIGKILL)
+        await until("the task to end") { !controller.phase.isBusy }
+        XCTAssertEqual(ui.errors.count, 1)
+        XCTAssertFalse(ui.errors[0].contains("PRIVATE-STDERR"), ui.errors[0])
+        XCTAssertTrue(ui.notSent.isEmpty)
+        XCTAssertEqual(ui.connectionChanges, 1)
+
+        let next = try await runTask("next")
+        XCTAssertFalse(next.conversation.contains("SECRET-A"))
+    }
+
+    func testATaskWhoseServerDoesNotStartGivesItsWordsBack() async throws {
+        let fails = support.appendingPathComponent("fails")
+        try Data("launch".utf8).write(to: fails)
+        controller.submit("my words", source: .typed)
+        await until("the task to end") { !controller.phase.isBusy }
+        XCTAssertEqual(ui.errors.count, 1)
+        XCTAssertFalse(ui.errors[0].contains("PRIVATE-STDERR"), ui.errors[0])
+        XCTAssertEqual(ui.notSent, ["my words"])
+        XCTAssertFalse(controller.mayRepeatWhatIsShown(), "nothing would tell whether the account is still the same")
+
+        try FileManager.default.removeItem(at: fails)
+        let sent = try await runTask("my words")
+        XCTAssertTrue(sent.conversation.contains("my words"))
+    }
+
+    /// A version that keeps its sign-ins where Hyperglide doesn't look: the old file is there and never changes.
+    func testAVersionThatProvesNothingNeverContinuesAConversation() async throws {
+        try Data("2.0.0".utf8).write(to: support.appendingPathComponent("version"))
+        let first = try await runTask("SECRET-A")
+        let second = try await runTask("second task")
+        XCTAssertNotEqual(second.session, first.session)
+        XCTAssertFalse(second.conversation.contains("SECRET-A"))
+        XCTAssertEqual(ui.connectionChanges, 1)
+
+        controller.submit("LOOK around", source: .typed)
+        await until("the task to end") { !controller.phase.isBusy }
+        XCTAssertEqual(ui.errors.count, 1)
+        XCTAssertEqual(try sent().count, 3, "its second step isn't sent")
     }
 }

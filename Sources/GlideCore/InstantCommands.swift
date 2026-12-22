@@ -287,15 +287,18 @@ public enum InstantCommands {
         "okno", "okna", "okien", "email", "emaile", "emaila", "e-mail", "maila", "maile",
         "wiadomosc", "link", "linki", "linka", "linkow", "strona", "strone", "strony", "stron",
         "dokument", "dokumenty", "dokumentu", "dokumentow", "efekt", "efekty", "efektow", "tryb", "trybu",
+        // Negations: "otwórz nie Safari" or "open Safari not Chrome" is not a plain request to open something.
+        "nie", "nigdy", "zamiast", "not", "never", "dont", "instead",
     ]
 
     /// "open Safari", "launch Notes", "switch to Slack", "go to github.com" (and Polish equivalents).
     /// Only a short name or address: "open the settings", "open Safari and search for…" or "open my last email" need the model.
+    /// A file name ("raport.pdf", "README.md") needs the model too: it is not a web address to load.
     private static func open(_ text: String, original: String) -> Action? {
         guard let verb = openVerbs.filter({ text.hasPrefix($0) }).max(by: { $0.count < $1.count }) else { return nil }
         let target = String(text.dropFirst(verb.count)).trimmingCharacters(in: .whitespaces)
         let words = target.split(separator: " ")
-        guard !target.isEmpty, words.count <= 3 else { return nil }
+        guard !target.isEmpty, words.count <= 3, !FileNameCheck.looksLikeFileName(target) else { return nil }
         let looksLikeAddress = isAddress(target)
         if addressOnlyOpenVerbs.contains(verb) && !looksLikeAddress { return nil }
         if !looksLikeAddress {
@@ -392,6 +395,44 @@ public enum InstantCommands {
         var t = s
         while let last = t.last, ".!?,…".contains(last) { t.removeLast() }
         return t
+    }
+}
+
+/// Names like "raport.pdf", "README.md" or "main.swift": a file, not a web address, even where the
+/// extension is also a top-level domain (.md, .py, .sh, .zip, .mov). The one check for instant commands
+/// and `AppLauncher` (bare domains, also in the browser's current tab), so neither turns a spoken file
+/// name into `https://…` and sends it to whoever owns that domain. An explicit scheme
+/// (`https://readme.md`), a `host:port`, a path (`/…`, `~/…`) and a file in a URL path
+/// (`github.com/x/README.md`) are not file names here.
+public enum FileNameCheck {
+    /// Common document, code, image, media and archive extensions. Not those used mostly as domains
+    /// (.ai, .io, .pl, .me, .co, .tv, .app, .dev).
+    static let extensions: Set<String> = [
+        // Documents and text
+        "pdf", "txt", "md", "markdown", "rtf", "rtfd", "doc", "docx", "xls", "xlsx", "csv", "tsv", "ppt", "pptx",
+        "key", "pages", "numbers", "pub", "odt", "ods", "odp", "epub", "log",
+        // Data and configuration
+        "json", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf", "plist", "env", "lock", "sql", "ipynb",
+        // Code
+        "swift", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "java", "kt", "cpp", "hpp", "cs", "rb", "go",
+        "rs", "php", "sh", "zsh", "bash", "html", "htm", "css", "scss",
+        // Images and design
+        "png", "jpg", "jpeg", "gif", "heic", "webp", "svg", "tif", "tiff", "bmp", "ico", "psd", "sketch", "fig",
+        // Audio, video and subtitles
+        "mp3", "mp4", "mov", "m4a", "m4v", "wav", "aac", "flac", "aiff", "avi", "mkv", "webm", "srt", "vtt",
+        "fcpxml", "screenstudio",
+        // Archives, disk images and leftovers
+        "zip", "rar", "tar", "gz", "tgz", "dmg", "pkg", "iso", "bak", "tmp",
+    ]
+
+    /// True when `target`, with no scheme, port or path in front, names a file by its extension.
+    public static func looksLikeFileName(_ target: String) -> Bool {
+        let text = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.contains(":"), !text.hasPrefix("/"), !text.hasPrefix("~") else { return false }
+        let host = text[..<(text.firstIndex(where: { "/?#".contains($0) }) ?? text.endIndex)]
+        guard let dot = host.lastIndex(of: "."), host.index(after: dot) < host.endIndex,
+              host[..<dot].contains(where: { $0.isLetter || $0.isNumber }) else { return false }
+        return extensions.contains(host[host.index(after: dot)...].lowercased())
     }
 }
 

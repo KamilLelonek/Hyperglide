@@ -34,6 +34,11 @@ final class FakeCodexServer: CodexChannel, @unchecked Sendable {
     var silentMethods: Set<String> = []
     /// The server closes its output instead of answering.
     var exitMethods: Set<String> = []
+    /// Called when a method arrives, before its reply.
+    var onMethod: [String: @Sendable () -> Void] = [:]
+    /// Played right before, or right after, the reply to a method.
+    var stepsBefore: [String: [Step]] = [:]
+    var stepsAfter: [String: [Step]] = [:]
     var turnScript: [Step]
 
     init(turnScript: [Step] = FakeCodexServer.replying("Hello"), results: [String: [String: Any]] = FakeCodexServer.defaultResults) {
@@ -106,12 +111,15 @@ final class FakeCodexServer: CodexChannel, @unchecked Sendable {
             push(["jsonrpc": "2.0", "id": id, "error": ["code": errorCodes[method] ?? -32000, "message": message] as [String: Any]])
             return
         }
+        onMethod[method]?()
+        play(stepsBefore[method] ?? [])
         push(["jsonrpc": "2.0", "id": id, "result": results[method] ?? [:]])
-        if method == "turn/start" { play() }
+        play(stepsAfter[method] ?? [])
+        if method == "turn/start" { play(turnScript) }
     }
 
-    private func play() {
-        for step in turnScript {
+    private func play(_ steps: [Step]) {
+        for step in steps {
             switch step {
             case let .notify(method, params):
                 push(["jsonrpc": "2.0", "method": method, "params": params])
@@ -925,6 +933,165 @@ final class CodexMediaTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? CodexFailure, .toolAttempt("webSearch"))
         }
+    }
+
+    // MARK: A clip belongs to the account it was started under
+
+    private let setupMethods = ["initialize", "initialized", "config/read", "account/read"]
+    /// The account `FakeCodexServer.defaultResults` reports.
+    private let accountA: [String: Any] = ["account": ["type": "chatgpt", "email": "test@example.com", "planType": "plus"]]
+    private let accountB: [String: Any] = ["account": ["type": "chatgpt", "email": "b@example.com", "planType": "plus"]]
+
+    /// A tracker that confirmed `accountA`, as a check or an earlier request would have, and the clip's binding.
+    private func trackerOnAccountA() throws -> (CodexAccountTracker, CodexMedia.AccountBinding) {
+        let tracker = CodexAccountTracker()
+        tracker.confirmed(CodexAccountIdentity(accountRead: accountA), refreshed: false)
+        return (tracker, try XCTUnwrap(CodexMedia.accountBinding(tracker.snapshot)))
+    }
+
+    private func analyzeBound(_ server: FakeCodexServer, tracker: CodexAccountTracker,
+                              account: CodexMedia.AccountBinding) async throws -> String {
+        try await CodexMedia.analyze(prompt: "Describe", frames: [frame1], audioWAV: wav, account: account,
+                                     launcher: FakeCodexLauncher(server: server), tracker: tracker,
+                                     idleTimeout: .seconds(5), totalTimeout: .seconds(10))
+    }
+
+    private func failure(_ server: FakeCodexServer, tracker: CodexAccountTracker,
+                         account: CodexMedia.AccountBinding) async -> Error? {
+        do {
+            let text = try await analyzeBound(server, tracker: tracker, account: account)
+            XCTFail("expected a refusal, got \(text.count) characters")
+            return nil
+        } catch { return error }
+    }
+
+    func testOnlyAConfirmedAccountCodexCanNameBindsAClip() {
+        let tracker = CodexAccountTracker()
+        XCTAssertNil(CodexMedia.accountBinding(tracker.snapshot), "nothing read yet")
+
+        tracker.confirmed(nil, refreshed: false)
+        XCTAssertEqual(tracker.snapshot.status, .chatGPT)
+        XCTAssertNil(CodexMedia.accountBinding(tracker.snapshot), "a ChatGPT account Codex can't name may be anyone's")
+
+        tracker.confirmed(CodexAccountIdentity(accountRead: accountA), refreshed: false)
+        let first = CodexMedia.accountBinding(tracker.snapshot)
+        XCTAssertEqual(first?.revision, tracker.snapshot.accountRevision)
+
+        tracker.confirmed(CodexAccountIdentity(accountRead: accountA), refreshed: false)
+        XCTAssertEqual(CodexMedia.accountBinding(tracker.snapshot), first, "the same account read again keeps the binding")
+
+        tracker.confirmed(CodexAccountIdentity(accountRead: accountB), refreshed: false)
+        let second = CodexMedia.accountBinding(tracker.snapshot)
+        XCTAssertNotNil(second, "another account Codex named is a confirmed one")
+        XCTAssertNotEqual(second, first)
+
+        tracker.endAccount()
+        XCTAssertNil(CodexMedia.accountBinding(tracker.snapshot), "an ended sign-in binds nothing")
+
+        tracker.confirmed(CodexAccountIdentity(accountRead: accountB), refreshed: false)
+        XCTAssertNotNil(CodexMedia.accountBinding(tracker.snapshot))
+        tracker.record(.notSignedIn, sessionConfirmed: false)
+        XCTAssertNil(CodexMedia.accountBinding(tracker.snapshot), "signed out")
+    }
+
+    func testABoundClipGoesToItsAccountAndNoOther() async throws {
+        let (tracker, account) = try trackerOnAccountA()
+        let same = FakeCodexServer(turnScript: FakeCodexServer.replying("A window opens."))
+        let text = try await analyzeBound(same, tracker: tracker, account: account)
+        XCTAssertEqual(text, "A window opens.")
+        XCTAssertEqual(same.sentMethods, setupMethods + ["thread/start", "turn/start"])
+        XCTAssertEqual(CodexMedia.accountBinding(tracker.snapshot), account, "the same account read again")
+
+        let other = FakeCodexServer(turnScript: FakeCodexServer.replying("Someone else's answer."))
+        other.results["account/read"] = accountB
+        let error = await failure(other, tracker: tracker, account: account)
+        XCTAssertEqual(error as? CodexFailure, .accountChanged)
+        XCTAssertEqual(other.sentMethods, setupMethods, "no thread, and the clip never leaves the Mac")
+        XCTAssertTrue(other.isClosed)
+    }
+
+    func testAnAccountThatChangedBeforeSendingStartsNoProcess() async throws {
+        let changes: [(String, (CodexAccountTracker) -> Void)] = [
+            ("another account confirmed", { $0.confirmed(CodexAccountIdentity(accountRead: self.accountB), refreshed: false) }),
+            ("an account Codex can't name", { $0.confirmed(nil, refreshed: false) }),
+            ("account/updated", { $0.endAccount() }),
+            ("signed out", { $0.record(.notSignedIn, sessionConfirmed: false) }),
+            ("an API key", { $0.record(.notChatGPTAccount("apiKey"), sessionConfirmed: false) }),
+        ]
+        for (name, change) in changes {
+            let (tracker, account) = try trackerOnAccountA()
+            change(tracker)
+            let server = FakeCodexServer(turnScript: FakeCodexServer.replying("late"))
+            let error = await failure(server, tracker: tracker, account: account)
+            XCTAssertEqual(error as? CodexFailure, .accountChanged, name)
+            XCTAssertEqual(server.sentMethods, [], "\(name): no process is asked anything")
+        }
+    }
+
+    func testAnAccountThatChangesWhileTheThreadIsMadeGetsNoClip() async throws {
+        let changes: [(String, @Sendable (CodexAccountTracker) -> Void)] = [
+            ("another account confirmed", { [accountB = self.accountB] in $0.confirmed(CodexAccountIdentity(accountRead: accountB), refreshed: false) }),
+            ("signed out", { $0.record(.notSignedIn, sessionConfirmed: false) }),
+        ]
+        for (name, change) in changes {
+            let (tracker, account) = try trackerOnAccountA()
+            let server = FakeCodexServer(turnScript: FakeCodexServer.replying("late"))
+            server.onMethod["thread/start"] = { change(tracker) }
+            let error = await failure(server, tracker: tracker, account: account)
+            XCTAssertEqual(error as? CodexFailure, .accountChanged, name)
+            XCTAssertEqual(server.sentMethods, setupMethods + ["thread/start"], "\(name): the clip is never sent")
+            XCTAssertTrue(server.isClosed, name)
+        }
+
+        let (tracker, account) = try trackerOnAccountA()
+        let updated = FakeCodexServer(turnScript: FakeCodexServer.replying("late"))
+        updated.stepsAfter["thread/start"] = [.notify("account/updated", ["authMode": "chatgpt"])]
+        let error = await failure(updated, tracker: tracker, account: account)
+        XCTAssertEqual(error as? CodexFailure, .accountChanged)
+        XCTAssertFalse(updated.sentMethods.contains("turn/start"))
+    }
+
+    /// The clip went out under account A; by the time its description is back, Codex is somebody else's, signed
+    /// out or unconfirmed. The description is never returned.
+    func testADescriptionThatComesBackUnderAnotherAccountIsRefused() async throws {
+        let changes: [(String, @Sendable (CodexAccountTracker) -> Void)] = [
+            ("another account confirmed", { [accountB = self.accountB] in $0.confirmed(CodexAccountIdentity(accountRead: accountB), refreshed: false) }),
+            ("an account Codex can't name", { $0.confirmed(nil, refreshed: false) }),
+            ("signed out", { $0.record(.notSignedIn, sessionConfirmed: false) }),
+            ("account ended", { $0.endAccount() }),
+        ]
+        for (name, change) in changes {
+            let (tracker, account) = try trackerOnAccountA()
+            let server = FakeCodexServer(turnScript: FakeCodexServer.replying("Private description."))
+            // After turn/start: the clip is out, and Codex itself doesn't report the change.
+            server.onMethod["turn/start"] = { change(tracker) }
+            let error = await failure(server, tracker: tracker, account: account)
+            XCTAssertEqual(error as? CodexFailure, .accountChangedDuringTurn, name)
+            XCTAssertEqual(server.sentMethods.filter { $0 == "turn/start" }.count, 1, name)
+            XCTAssertTrue(server.isClosed, name)
+        }
+
+        let (tracker, account) = try trackerOnAccountA()
+        var script = FakeCodexServer.replying("Private description.")
+        script.insert(.notify("account/updated", ["authMode": "chatgpt"]), at: 5) // after the first piece of text
+        let reported = FakeCodexServer(turnScript: script)
+        let error = await failure(reported, tracker: tracker, account: account)
+        XCTAssertEqual(error as? CodexFailure, .accountChangedDuringTurn)
+        XCTAssertTrue(reported.isClosed)
+    }
+
+    func testCancellingABoundClipEndsTheProcess() async throws {
+        let (tracker, account) = try trackerOnAccountA()
+        let server = FakeCodexServer(turnScript: [.notify("turn/started", ["threadId": "T1"]), .hang])
+        let task = Task { try await self.analyzeBound(server, tracker: tracker, account: account) }
+        await waitForCondition { server.sentMethods.contains("turn/start") }
+        task.cancel()
+        do {
+            let text = try await task.value
+            XCTFail("expected a cancellation, got \(text.count) characters")
+        } catch is CancellationError {}
+        XCTAssertTrue(server.isClosed)
+        XCTAssertEqual(CodexMedia.accountBinding(tracker.snapshot), account, "a cancel says nothing about the account")
     }
 }
 

@@ -37,9 +37,16 @@ final class SpeechAudioSink: @unchecked Sendable {
     /// The capture this sink was made for.
     private let capture: PerfTrace.ID?
     private let now: @Sendable () -> TimeInterval
+    /// Held while one buffer is handed on (consumer, then recorder), so that `setConsumer` and `close` return only
+    /// once the consumer they replace has had its last buffer, and a buffer that came in before them never reaches
+    /// the next one. Taken before `lock`; whoever holds it never waits for the main queue. A consumer must not call
+    /// back into the sink.
+    private let delivery = NSLock()
+    // Guarded by `delivery`.
+    private var consumer: Consumer?
+    /// Guards the meter: reads from the main actor never wait for a consumer.
     private let lock = NSLock()
     // Guarded by `lock`.
-    private var consumer: Consumer?
     private var smoothedLevel: Float = 0
     private var lastLevelDue: TimeInterval = 0
     private var noiseFloor: Float?
@@ -68,19 +75,23 @@ final class SpeechAudioSink: @unchecked Sendable {
     var activity: Activity { lock.withLock { _activity } }
     func forgetLoudest() { lock.withLock { _activity.loudest = 0 } }
 
-    /// Ignores every buffer from now on.
+    /// Ignores every buffer from now on. Waits for a buffer already being handed on.
     func close() {
-        lock.lock()
-        closed = true
-        consumer = nil
-        lock.unlock()
+        // The replaced consumer is released after the lock, so nothing it holds is freed while the tap waits.
+        _ = delivery.withLock { () -> Consumer? in
+            lock.withLock { closed = true }
+            defer { consumer = nil }
+            return consumer
+        }
     }
 
-    /// Where captured audio goes (nil: nowhere, e.g. while a recognizer restarts).
+    /// Where captured audio goes (nil: nowhere, e.g. while a recognizer restarts). Once this returns, the replaced
+    /// consumer gets nothing more. Waits for a buffer already being handed on.
     func setConsumer(_ consumer: Consumer?) {
-        lock.lock()
-        self.consumer = consumer
-        lock.unlock()
+        _ = delivery.withLock { () -> Consumer? in
+            defer { self.consumer = consumer }
+            return self.consumer
+        }
     }
 
     /// True if a buffer within the last `interval` seconds contained voice-level energy.
@@ -124,6 +135,9 @@ final class SpeechAudioSink: @unchecked Sendable {
     /// Called on the tap's thread for every captured buffer.
     /// - Parameter capturedAt: When its first sample was recorded (`uptime(of:)`); it is delivered once it is full.
     func consume(_ buffer: AVAudioPCMBuffer, capturedAt: UInt64? = nil) {
+        // The buffer is taken in here, before its levels are worked out: a `setConsumer` or `close` that returns while
+        // they are must not hand it to the next consumer. The meter's `lock` is not held for that work.
+        delivery.lock()
         let windows = Self.windowLevels(of: buffer)
         let windowFrames = Self.windowFrames(for: buffer.format)
         let now = self.now()
@@ -133,6 +147,7 @@ final class SpeechAudioSink: @unchecked Sendable {
         lock.lock()
         guard !closed else {
             lock.unlock()
+            delivery.unlock()
             return
         }
         let isFirstBuffer = !receivedAudio
@@ -173,6 +188,7 @@ final class SpeechAudioSink: @unchecked Sendable {
         }
         consumer?(buffer)
         recorder?.record(buffer, voicedFrameOffsets: voicedOffsets, recording: recording)
+        delivery.unlock()
         if let activityHandler { DispatchQueue.main.async(execute: activityHandler) }
 
         let handler = levelHandler

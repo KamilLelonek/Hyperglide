@@ -31,9 +31,11 @@ final class PerfTraceAppTests: XCTestCase {
     private func makeRouter(_ perf: PerfTrace, confirm: Bool = true) -> LocalCommandRouter {
         LocalCommandRouter(settings: settings, confirm: { _ in confirm }, hideBar: {}, openSettings: {}, clearDrawings: {},
                            setRecording: { _ in }, setConversation: { _ in }, feedback: { _, _ in },
-                           actions: LocalCommandActions(openT3: { $0 ?? "" }, screenStudio: { _ in "ok" },
-                                                        note: { _ in throw NoteError.noSelection }),
-                           perf: perf)
+                           actions: LocalCommandActions(openT3: { draft, _ in draft ?? "" }, screenStudio: { _, _ in "ok" },
+                                                        note: { _, _ in throw NoteError.noSelection }),
+                           perf: perf,
+                           keys: APIKeyStore(storage: InMemoryAPIKeyStorage(), allowsEnvironment: false,
+                                             environment: { [:] }))
     }
 
     private func rows(_ perf: PerfTrace) throws -> [[String: Any]] {
@@ -87,6 +89,55 @@ final class PerfTraceAppTests: XCTestCase {
         XCTAssertEqual(try rows(perf).map { $0["outcome"] as? String }, ["stopped"])
     }
 
+    /// Retired mode-switching phrases are no longer handled locally and stay with the agent; normal local commands
+    /// still write one row each.
+    func testRetiredWorkModePhraseStaysWithTheAgent() async throws {
+        let perf = makeTrace()
+        let router = makeRouter(perf)
+        XCTAssertFalse(say("przełącz na Pokaż mi", to: router, perf))
+        XCTAssertNotNil(perf.takeSubmitted(.llm), "not intercepted as a mode switch")
+        XCTAssertTrue(say("dodaj marker", to: router, perf))
+        await router.currentTask?.value
+        XCTAssertEqual(try rows(perf).map { $0["outcome"] as? String }, ["done"])
+    }
+
+    /// A model choice waits for the one activation rule: one row each, when it ends (activated, refused, cancelled).
+    func testModelChoiceWritesOneRowWhenItsCheckEnds() async throws {
+        let perf = makeTrace()
+        let router = makeRouter(perf)
+        let check = HeldCheck()
+        settings.modelReadinessCheck = { _, _ in try await check.wait() }
+
+        XCTAssertTrue(say("zmień model na opus", to: router, perf))
+        for _ in 0..<200 where !check.isWaiting { await Task.yield() }
+        XCTAssertEqual(try rows(perf).count, 0, "not before the check answers")
+        check.answer(nil)
+        await router.currentTask?.value
+        XCTAssertEqual(settings.model, "opus")
+
+        XCTAssertTrue(say("wróć do Sonneta", to: router, perf))
+        for _ in 0..<200 where !check.isWaiting { await Task.yield() }
+        check.answer("Brak sesji")
+        await router.currentTask?.value
+
+        XCTAssertTrue(say("wróć do Sonneta", to: router, perf))
+        for _ in 0..<200 where !check.isWaiting { await Task.yield() }
+        settings.cancelModelSelection() // The bar's Cancel.
+        await router.currentTask?.value
+        XCTAssertFalse(router.isBusy)
+        check.answer(nil)
+
+        XCTAssertTrue(say("wróć do Sonneta", to: router, perf))
+        for _ in 0..<200 where !check.isWaiting { await Task.yield() }
+        router.cancel() // Stop.
+        await router.currentTask?.value
+        check.answer(nil)
+        for _ in 0..<20 { await Task.yield() }
+
+        XCTAssertEqual(try rows(perf).map { $0["outcome"] as? String }, ["done", "refused", "stopped", "stopped"])
+        XCTAssertEqual(settings.model, "opus")
+    }
+
     func testFreeTextStaysWithTheAgent() throws {
         let perf = makeTrace()
         XCTAssertFalse(say("jaka będzie pogoda", to: makeRouter(perf), perf))
@@ -133,5 +184,22 @@ final class PerfTraceAppTests: XCTestCase {
         let delivered = try XCTUnwrap((row["audioFirstBufferMs"] as? NSNumber)?.doubleValue)
         XCTAssertGreaterThanOrEqual(delivered - sample, 99)
         XCTAssertNil(SpeechAudioSink.uptime(of: AVAudioTime(sampleTime: 0, atRate: 48_000)), "no host time, no field")
+    }
+}
+
+/// One readiness check at a time, answered by the test.
+@MainActor
+private final class HeldCheck {
+    private var pending: CheckedContinuation<String?, Error>?
+    var isWaiting: Bool { pending != nil }
+
+    func wait() async throws -> String? {
+        try await withCheckedThrowingContinuation { pending = $0 }
+    }
+
+    func answer(_ value: String?) {
+        let continuation = pending
+        pending = nil
+        continuation?.resume(returning: value)
     }
 }

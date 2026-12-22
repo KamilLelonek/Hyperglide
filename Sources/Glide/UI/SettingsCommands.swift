@@ -17,6 +17,24 @@ struct SettingsCommandEntry: Identifiable, Equatable {
     let expected: LocalCommand
     /// Glide asks before running it (starting a recording).
     var needsConfirmation: Bool = false
+
+    var acceptsText: Bool { phrase != copyText }
+
+    /// What is turned off and on together with this phrase.
+    var family: CommandFamily? { CommandFamily(expected) }
+
+    /// True when `command` is the same local action as this entry (ignoring dictated text payload for prefix commands).
+    func matchesAction(_ command: LocalCommand) -> Bool {
+        if !acceptsText { return command == expected }
+        switch (expected, command) {
+        case (.glide(.draftT3), .glide(.draftT3)):
+            return true
+        case (.glide(.note(.save(let expectedKind, _))), .glide(.note(.save(let actualKind, _)))):
+            return expectedKind == actualKind
+        default:
+            return command == expected
+        }
+    }
 }
 
 struct SettingsCommandGroup: Identifiable, Equatable {
@@ -24,6 +42,35 @@ struct SettingsCommandGroup: Identifiable, Equatable {
     let title: String
     let systemImage: String
     let entries: [SettingsCommandEntry]
+
+    /// The entries by the command they are variants of, in the order of the sheet. One switch turns off each part.
+    var variants: [SettingsCommandVariants] {
+        entries.reduce(into: []) { result, entry in
+            guard let family = entry.family else { return }
+            if result.last?.family == family {
+                result[result.count - 1].entries.append(entry)
+            } else {
+                result.append(SettingsCommandVariants(family: family, entries: [entry]))
+            }
+        }
+    }
+}
+
+/// The phrases of one command in the sheet, turned off and on together.
+struct SettingsCommandVariants: Identifiable, Equatable {
+    let family: CommandFamily
+    var entries: [SettingsCommandEntry]
+
+    var id: CommandFamily { family }
+    /// The command's own name where the sheet has several phrases for it, else its only phrase.
+    var title: String {
+        switch family {
+        case .model: return L10n.tr("settings.commands.family.model")
+        case .saveScreen: return L10n.tr("settings.commands.family.save_screen")
+        case .shelfT3: return L10n.tr("settings.commands.family.shelf_t3")
+        default: return entries.first?.phrase ?? family.rawValue
+        }
+    }
 }
 
 /// The Polish voice commands Glide handles locally, grouped for scanning.
@@ -39,19 +86,44 @@ enum SettingsCommandCatalog {
                 entry("effort", "Ustaw poziom rozumowania na wysoki", L10n.tr("settings.commands.detail.effort"), .glide(.effort("high"))),
             ]),
             SettingsCommandGroup(id: "notes", title: L10n.tr("settings.commands.group.notes"), systemImage: "bookmark", entries: [
-                entry("saveScreen", "Zapisz to", L10n.tr("settings.commands.detail.save_screen"), .glide(.note(.save(.screen, "")))),
+                entry("saveScreen", "Zapisz ekran na półce", L10n.tr("settings.commands.detail.save_screen"), .glide(.note(.save(.screen, "")))),
                 SettingsCommandEntry(
-                    id: "annotateScreen", phrase: "Zapisz to z notatką…", copyText: "Zapisz to z notatką: ",
+                    id: "annotateScreen", phrase: "Zapisz ekran na półce z opisem…", copyText: "Zapisz ekran na półce z opisem: ",
                     detail: L10n.tr("settings.commands.detail.annotate_screen"),
-                    sample: "Zapisz to z notatką: dobry montaż", expected: .glide(.note(.save(.screen, "dobry montaż")))),
+                    sample: "Zapisz ekran na półce z opisem: dobry montaż", expected: .glide(.note(.save(.screen, "dobry montaż")))),
                 SettingsCommandEntry(
-                    id: "note", phrase: "Zapisz notatkę…", copyText: "Zapisz notatkę: ",
+                    id: "note", phrase: "Zapisz na półce…", copyText: "Zapisz na półce: ",
                     detail: L10n.tr("settings.commands.detail.note"),
-                    sample: "Zapisz notatkę: nowy odcinek", expected: .glide(.note(.save(.text, "nowy odcinek")))),
-                entry("quote", "Zapisz zaznaczenie", L10n.tr("settings.commands.detail.quote"), .glide(.note(.save(.selection, "")))),
-                entry("paste", "Zapisz schowek", L10n.tr("settings.commands.detail.paste"), .glide(.note(.save(.clipboard, "")))),
-                entry("recall", "Skopiuj ostatnią notatkę", L10n.tr("settings.commands.detail.recall"), .glide(.note(.copyLatest))),
-                entry("show", "Pokaż notatki", L10n.tr("settings.commands.detail.show"), .glide(.note(.show))),
+                    sample: "Zapisz na półce: nowy odcinek", expected: .glide(.note(.save(.text, "nowy odcinek")))),
+                entry("quote", "Zapisz zaznaczenie na półce", L10n.tr("settings.commands.detail.quote"), .glide(.note(.save(.selection, "")))),
+                entry("paste", "Zapisz schowek na półce", L10n.tr("settings.commands.detail.paste"), .glide(.note(.save(.clipboard, "")))),
+                entry("recall", "Skopiuj ostatni wpis z półki", L10n.tr("settings.commands.detail.recall"), .glide(.note(.copyLatest))),
+                entry("shelfSecond", "Wklej drugi wpis z półki do T3", L10n.tr("settings.commands.detail.shelf_position"),
+                      .glide(.note(.draftT3(newThread: false, position: 2)))),
+                entry("shelfSecondImage", "Wklej drugi screen", L10n.tr("settings.commands.detail.shelf_short_image"),
+                      .glide(.note(.paste(2, content: .image, scope: .images)))),
+                entry("shelfFourthImageT3", "Wklej screen 4 do T3 Code", L10n.tr("settings.commands.detail.shelf_fourth_image_t3"),
+                      .glide(.note(.draftT3(newThread: false, position: 4, content: .image, scope: .images, activeT3Only: true)))),
+                entry("shelfSecondImageCaption", "Wklej drugi screen z opisem", L10n.tr("settings.commands.detail.shelf_short_image_caption"),
+                      .glide(.note(.paste(2, content: .imageWithCaption, scope: .images)))),
+                entry("shelfSecondEntryCaption", "Wklej drugi wpis z opisem", L10n.tr("settings.commands.detail.shelf_short_entry_caption"),
+                      .glide(.note(.paste(2, content: .imageWithCaption)))),
+                entry("shelfFirstText", "Wklej pierwszy tekst", L10n.tr("settings.commands.detail.shelf_short_text"),
+                      .glide(.note(.paste(1, content: .text, scope: .texts)))),
+                entry("shelfT3Image", "Wklej screen z półki do nowego wątku w T3 Code", L10n.tr("settings.commands.detail.shelf_t3_image"),
+                      .glide(.note(.draftT3(newThread: true, content: .image)))),
+                entry("shelfT3ImageWithCaption", "Wklej screen z opisem z półki do nowego wątku w T3 Code",
+                      L10n.tr("settings.commands.detail.shelf_t3_caption"),
+                      .glide(.note(.draftT3(newThread: true, content: .imageWithCaption)))),
+                entry("shelfT3ImageHere", "Wklej screen z półki do T3", L10n.tr("settings.commands.detail.shelf_t3_image_here"),
+                      .glide(.note(.draftT3(newThread: false, content: .image)))),
+                entry("shelfT3CaptionHere", "Wklej screen z opisem z półki do T3", L10n.tr("settings.commands.detail.shelf_t3_caption_here"),
+                      .glide(.note(.draftT3(newThread: false, content: .imageWithCaption)))),
+                entry("shelfT3New", "Wklej z półki do nowego wątku w T3", L10n.tr("settings.commands.detail.shelf_t3"),
+                      .glide(.note(.draftT3(newThread: true)))),
+                entry("shelfT3", "Wklej z półki do T3", L10n.tr("settings.commands.detail.shelf_t3"),
+                      .glide(.note(.draftT3(newThread: false)))),
+                entry("show", "Pokaż półkę", L10n.tr("settings.commands.detail.show"), .glide(.note(.show))),
             ]),
             SettingsCommandGroup(id: "t3", title: L10n.tr("settings.commands.group.t3"), systemImage: "chevron.left.forwardslash.chevron.right", entries: [
                 entry("openT3", "Otwórz T3 Code", L10n.tr("settings.commands.detail.open_t3"), .glide(.openT3)),
@@ -82,8 +154,10 @@ enum SettingsCommandCatalog {
     }
 
     static var allEntries: [SettingsCommandEntry] { groups.flatMap(\.entries) }
-    static var targets: [SettingsCommandEntry] {
-        allEntries + [
+    static var targets: [SettingsCommandEntry] { allEntries + effortTargets }
+    static func basicEntry(id: String) -> SettingsCommandEntry? { allEntries.first { $0.id == id } }
+    static var effortTargets: [SettingsCommandEntry] {
+        [
             ("low", "niski"), ("medium", "średni"), ("xhigh", "bardzo wysoki"),
             ("ultra", "ultra"), ("persistent", "persistent"), ("max", "maksymalny")
         ].map { entry("effort-\($0.0)", "Ustaw poziom rozumowania na \($0.1)", L10n.tr("settings.commands.detail.effort_target"), .glide(.effort($0.0))) }
@@ -112,10 +186,12 @@ final class SettingsCommandClipboard: ObservableObject {
         self.toastDuration = toastDuration
     }
 
-    func copy(_ entry: SettingsCommandEntry) {
-        write(entry.copyText)
+    func copy(_ entry: SettingsCommandEntry, phrase: String? = nil, copyText: String? = nil) {
+        let textToCopy = copyText ?? entry.copyText
+        let displayPhrase = phrase ?? entry.phrase
+        write(textToCopy)
         lastCopiedID = entry.id
-        toast = L10n.format("settings.commands.toast.copied", entry.phrase)
+        toast = L10n.format("settings.commands.toast.copied", displayPhrase)
         clearTask?.cancel()
         let duration = toastDuration
         clearTask = Task { @MainActor [weak self] in
@@ -138,13 +214,54 @@ struct SettingsCommandsSectionView: View {
     @ObservedObject var settings: AppSettings
     var compact: Bool = false
     @State private var edited: CommandAlias?
+    @State private var editedBuiltin: SettingsCommandEntry?
     @State private var deleting: CommandAlias?
+    /// Turning a command on, or all of them back to default, that takes phrases of the user's own: asked first.
+    @State private var enabling: PendingCommandChange?
+    @State private var restoring: PendingCommandChange?
     @State private var sample = ""
     @StateObject private var clipboard = SettingsCommandClipboard()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
+        catalog
+            .alert(l10n.tr("settings.commands.conflict_alert.title"), isPresented: Binding(
+                get: { enabling != nil }, set: { if !$0 { enabling = nil } }
+            ), presenting: enabling) { pending in
+                Button(l10n.tr("settings.commands.conflict_alert.enable"), role: .destructive) {
+                    if let family = pending.family { settings.enableCommand(family, removing: pending.conflicts) }
+                }
+                Button(l10n.tr("settings.commands.conflict_alert.keep_off"), role: .cancel) {}
+            } message: { pending in
+                Text(l10n.format("settings.commands.conflict_alert.message", pending.phrases))
+            }
+            .alert(l10n.tr("settings.commands.restore_all_alert.title"), isPresented: Binding(
+                get: { restoring != nil }, set: { if !$0 { restoring = nil } }
+            ), presenting: restoring) { pending in
+                Button(l10n.tr("settings.commands.restore_all_alert.restore"), role: .destructive) {
+                    settings.restoreDefaultCommands(removing: pending.conflicts)
+                }
+                Button(l10n.tr("settings.commands.delete_alert.cancel"), role: .cancel) {}
+            } message: { pending in
+                Text(pending.conflicts.isEmpty
+                    ? l10n.tr("settings.commands.restore_all_alert.message")
+                    : l10n.format("settings.commands.restore_all_alert.message_conflicts", pending.phrases))
+            }
+    }
+
+    /// The switch stays off when the command's phrase now belongs to the user: the alert asks which of them to keep.
+    private func setCommand(_ family: CommandFamily, enabled: Bool) {
+        guard enabled else {
+            settings.disableCommand(family)
+            return
+        }
+        if !settings.enableCommand(family) {
+            enabling = PendingCommandChange(family: family, conflicts: settings.conflicts(enabling: family))
+        }
+    }
+
+    private var catalog: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -153,10 +270,10 @@ struct SettingsCommandsSectionView: View {
                         Spacer()
                         Button(l10n.tr("settings.commands.add"), systemImage: "plus") { edited = CommandAlias() }
                     }
-                    ForEach(settings.commandAliases) { alias in
+                    ForEach(settings.additionalAliases) { alias in
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(alias.phrase + (alias.acceptsText ? "…" : "")).fontWeight(.medium)
+                                Text(alias.displayPhrase).fontWeight(.medium)
                                 Text(alias.title).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }
                             Spacer(minLength: 4)
@@ -173,10 +290,34 @@ struct SettingsCommandsSectionView: View {
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(14).background(SettingsCardBackground())
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle(l10n.tr("settings.commands.interpret.toggle"), isOn: $settings.modelInterpretsCommands)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .tint(Color.uiAccent)
+                        .accessibilityHint(l10n.tr("settings.commands.interpret.detail"))
+                    Text(l10n.tr("settings.commands.interpret.detail"))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14).background(SettingsCardBackground())
                 ForEach(SettingsCommandCatalog.groups) { group in
-                    SettingsCommandGroupCard(group: group, compact: compact, clipboard: clipboard) {
-                        edited = CommandAlias(targetID: $0.id)
+                    SettingsCommandGroupCard(
+                        settings: settings,
+                        group: group,
+                        compact: compact,
+                        clipboard: clipboard,
+                        editBuiltin: { editedBuiltin = $0 },
+                        restoreBuiltin: { settings.restoreBuiltinCommand(targetID: $0.id) },
+                        setEnabled: { setCommand($0, enabled: $1) },
+                        addAlias: { edited = CommandAlias(targetID: $0.id) }
+                    )
+                }
+                if settings.hasChangedBuiltins {
+                    Button(l10n.tr("settings.commands.restore_all"), systemImage: "arrow.uturn.backward") {
+                        restoring = PendingCommandChange(family: nil, conflicts: settings.conflictsRestoringDefaults())
                     }
+                    .help(l10n.tr("settings.commands.restore_all.help"))
                 }
                 Text(l10n.tr("settings.commands.footer"))
                     .font(.system(size: 11.5))
@@ -191,6 +332,9 @@ struct SettingsCommandsSectionView: View {
         .scrollIndicators(.automatic)
         .sheet(item: $edited) { alias in
             CommandAliasEditor(settings: settings, alias: alias)
+        }
+        .sheet(item: $editedBuiltin) { entry in
+            BuiltinCommandPhraseEditor(settings: settings, entry: entry)
         }
         .alert(l10n.tr("settings.commands.delete_alert.title"), isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } }
@@ -209,11 +353,23 @@ struct SettingsCommandsSectionView: View {
     }
 }
 
+/// A change that removes `conflicts`, exactly the phrases the user was shown. `family` is nil for all the commands.
+private struct PendingCommandChange {
+    let family: CommandFamily?
+    let conflicts: [CommandAlias]
+
+    var phrases: String { conflicts.map(\.displayPhrase).joined(separator: ", ") }
+}
+
 private struct SettingsCommandGroupCard: View {
+    @ObservedObject var settings: AppSettings
     let group: SettingsCommandGroup
     let compact: Bool
     @ObservedObject var clipboard: SettingsCommandClipboard
-    let customize: (SettingsCommandEntry) -> Void
+    let editBuiltin: (SettingsCommandEntry) -> Void
+    let restoreBuiltin: (SettingsCommandEntry) -> Void
+    let setEnabled: (CommandFamily, Bool) -> Void
+    let addAlias: (SettingsCommandEntry) -> Void
 
     @State private var hoveredID: String?
     @Namespace private var hoverSpace
@@ -233,15 +389,8 @@ private struct SettingsCommandGroupCard: View {
             .padding(.horizontal, 6)
 
             VStack(spacing: 2) {
-                ForEach(group.entries) { entry in
-                    HStack(spacing: 3) {
-                        row(entry)
-                        Button { customize(entry) } label: {
-                            Image(systemName: "plus.circle").frame(width: 26, height: 26)
-                        }.buttonStyle(.plain).foregroundStyle(.secondary)
-                            .help(l10n.tr("settings.commands.add_custom_help"))
-                            .accessibilityLabel(l10n.format("settings.commands.add_custom_a11y", entry.phrase))
-                    }
+                ForEach(group.variants) { variants in
+                    commandRows(variants)
                 }
             }
             .padding(5)
@@ -249,18 +398,143 @@ private struct SettingsCommandGroupCard: View {
         }
     }
 
-    private func row(_ entry: SettingsCommandEntry) -> some View {
+    /// One command: its only phrase with the switch beside it, or a heading with the switch above its phrases.
+    private func commandRows(_ variants: SettingsCommandVariants) -> some View {
+        let isOff = settings.disabledCommands.contains(variants.family)
+        let hasHeading = variants.entries.count > 1
+        return VStack(alignment: .leading, spacing: 2) {
+            if hasHeading {
+                HStack(spacing: 7) {
+                    Text(variants.title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isOff ? SettingsTheme.inkTertiary : SettingsTheme.inkSecondary)
+                    if isOff {
+                        SettingsBadgePill(text: l10n.tr("settings.commands.off_badge"))
+                    }
+                    Spacer(minLength: 4)
+                    commandSwitch(variants, isOff: isOff)
+                }
+                .padding(.horizontal, Self.rowInset)
+                .padding(.top, 6)
+                // About the whole command: under its name, not under its last phrase.
+                if isOff { conflictLabel(variants.family) }
+            }
+            ForEach(variants.entries) { entry in
+                HStack(spacing: 2) {
+                    entryControls(entry, isOff: isOff, showsOffBadge: isOff && !hasHeading)
+                    if !hasHeading { commandSwitch(variants, isOff: isOff) }
+                }
+                .padding(.trailing, Self.rowInset)
+            }
+            if isOff && !hasHeading { conflictLabel(variants.family) }
+        }
+    }
+
+    @ViewBuilder
+    private func conflictLabel(_ family: CommandFamily) -> some View {
+        let conflicts = settings.conflicts(enabling: family)
+        if !conflicts.isEmpty {
+            Text(l10n.format("settings.commands.conflict", conflicts.map(\.displayPhrase).joined(separator: ", ")))
+                .font(.system(size: 11.5))
+                .foregroundStyle(SettingsBadgeTone.warning.foreground)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, Self.rowInset)
+                .padding(.bottom, 6)
+        }
+    }
+
+    private static let switchWidth: CGFloat = 34
+    /// The margin of the text on the left, and of the switches and buttons on the right.
+    private static let rowInset: CGFloat = 11
+
+    @ViewBuilder
+    private func commandSwitch(_ variants: SettingsCommandVariants, isOff: Bool) -> some View {
+        let family = variants.family
+        if family.canBeDisabled {
+            Toggle(variants.title, isOn: Binding(
+                get: { !settings.disabledCommands.contains(family) },
+                set: { setEnabled(family, $0) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .labelsHidden()
+            .tint(Color.uiAccent)
+            .frame(width: Self.switchWidth, alignment: .trailing)
+            .help(l10n.tr(isOff ? "settings.commands.turn_on.help" : "settings.commands.turn_off.help"))
+            .accessibilityLabel(l10n.format("settings.commands.switch.a11y", variants.title))
+        } else {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(SettingsTheme.inkTertiary)
+                .frame(width: Self.switchWidth, height: 24, alignment: .trailing)
+                .help(l10n.tr("settings.commands.always_on.help"))
+                .accessibilityLabel(l10n.format("settings.commands.always_on.a11y", variants.title))
+        }
+    }
+
+    @ViewBuilder
+    private func entryControls(_ entry: SettingsCommandEntry, isOff: Bool, showsOffBadge: Bool) -> some View {
+        let replacement = settings.builtinReplacement(for: entry.id)
+        row(entry, replacement: replacement, isOff: isOff, showsOffBadge: showsOffBadge)
+        if entry.family?.canBeDisabled == false {
+            Color.clear.frame(width: 24, height: 24) // What stops something keeps its phrase; the lock says why.
+        } else {
+            Button { editBuiltin(entry) } label: {
+                Image(systemName: "pencil").frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(replacement != nil ? Color.uiAccent : .secondary)
+            .disabled(isOff) // A command that is off keeps its phrase until it is turned on again.
+            .help(l10n.tr("settings.commands.edit_builtin.help"))
+            .accessibilityLabel(l10n.format("settings.commands.edit_builtin.a11y", entry.phrase))
+        }
+        if replacement != nil {
+            Button { restoreBuiltin(entry) } label: {
+                Image(systemName: "arrow.uturn.backward").frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help(l10n.tr("settings.commands.restore_builtin.help"))
+            .accessibilityLabel(l10n.format("settings.commands.restore_builtin.a11y", entry.phrase))
+        }
+        Button { addAlias(entry) } label: {
+            Image(systemName: "plus.circle").frame(width: 24, height: 24)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .help(l10n.tr("settings.commands.add_custom_help"))
+        .accessibilityLabel(l10n.format("settings.commands.add_custom_a11y", entry.phrase))
+    }
+
+    private func row(_ entry: SettingsCommandEntry, replacement: CommandAlias?, isOff: Bool,
+                     showsOffBadge: Bool) -> some View {
         let copied = clipboard.lastCopiedID == entry.id
         let hovered = hoveredID == entry.id
-        return Button { clipboard.copy(entry) } label: {
+        let activePhrase = replacement?.displayPhrase ?? entry.phrase
+        let activeCopyText = replacement?.copyText ?? entry.copyText
+        let isCustomized = replacement != nil
+        let name = isCustomized
+            ? "\(activePhrase), \(l10n.tr("settings.commands.custom_badge")), \(l10n.format("settings.commands.default_phrase_caption", entry.phrase))"
+            : entry.phrase
+        return Button { clipboard.copy(entry, phrase: activePhrase, copyText: activeCopyText) } label: {
             HStack(alignment: compact ? .top : .center, spacing: 10) {
                 if compact {
-                    VStack(alignment: .leading, spacing: 2) {
-                        phraseLabel(entry)
+                    VStack(alignment: .leading, spacing: 3) {
+                        phraseLabel(entry, activePhrase: activePhrase, isCustomized: isCustomized,
+                                    isOff: isOff, showsOffBadge: showsOffBadge)
+                        if isCustomized {
+                            defaultPhraseCaption(entry)
+                        }
                         detailLabel(entry)
                     }
                 } else {
-                    phraseLabel(entry)
+                    VStack(alignment: .leading, spacing: 2) {
+                        phraseLabel(entry, activePhrase: activePhrase, isCustomized: isCustomized,
+                                    isOff: isOff, showsOffBadge: showsOffBadge)
+                        if isCustomized {
+                            defaultPhraseCaption(entry)
+                        }
+                    }
                     Spacer(minLength: 12)
                     detailLabel(entry)
                 }
@@ -271,7 +545,7 @@ private struct SettingsCommandGroupCard: View {
                     .opacity(copied || hovered ? 1 : 0)
                     .frame(width: 16)
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, Self.rowInset)
             .padding(.vertical, compact ? 8 : 9)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
@@ -289,29 +563,183 @@ private struct SettingsCommandGroupCard: View {
                 if inside { hoveredID = entry.id } else if hoveredID == entry.id { hoveredID = nil }
             }
         }
-        .help(l10n.format("settings.commands.copy_help", entry.copyText.trimmingCharacters(in: .whitespaces)))
-        .accessibilityLabel(entry.phrase)
-        .accessibilityHint(l10n.format("settings.commands.copy_a11y_hint", entry.detail))
+        .help(l10n.format("settings.commands.copy_help", activeCopyText.trimmingCharacters(in: .whitespaces)))
+        .accessibilityLabel(isOff ? "\(name), \(l10n.tr("settings.commands.off_badge"))" : name)
+        .accessibilityHint(isCustomized
+            ? l10n.format("settings.commands.custom_copy_a11y_hint", entry.phrase, entry.detail)
+            : l10n.format("settings.commands.copy_a11y_hint", entry.detail))
     }
 
-    private func phraseLabel(_ entry: SettingsCommandEntry) -> some View {
-        HStack(spacing: 7) {
-            Text("„\(entry.phrase)”")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(SettingsTheme.ink)
-                .lineLimit(1)
-            if entry.needsConfirmation {
-                SettingsBadgePill(text: l10n.tr("settings.commands.confirmation_badge"), tone: .accent)
+    @ViewBuilder
+    private func phraseLabel(_ entry: SettingsCommandEntry, activePhrase: String, isCustomized: Bool, isOff: Bool,
+                             showsOffBadge: Bool) -> some View {
+        let hasBadges = isCustomized || entry.needsConfirmation || showsOffBadge
+        let ink = isOff ? SettingsTheme.inkTertiary : SettingsTheme.ink
+        if compact && hasBadges {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("„\(activePhrase)”")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    if showsOffBadge {
+                        SettingsBadgePill(text: l10n.tr("settings.commands.off_badge"))
+                    }
+                    if isCustomized {
+                        SettingsBadgePill(text: l10n.tr("settings.commands.custom_badge"), tone: .accent)
+                    }
+                    if entry.needsConfirmation {
+                        SettingsBadgePill(text: l10n.tr("settings.commands.confirmation_badge"), tone: .accent)
+                    }
+                }
+            }
+        } else {
+            HStack(spacing: 7) {
+                Text("„\(activePhrase)”")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                if showsOffBadge {
+                    SettingsBadgePill(text: l10n.tr("settings.commands.off_badge"))
+                }
+                if isCustomized {
+                    SettingsBadgePill(text: l10n.tr("settings.commands.custom_badge"), tone: .accent)
+                }
+                if entry.needsConfirmation {
+                    SettingsBadgePill(text: l10n.tr("settings.commands.confirmation_badge"), tone: .accent)
+                }
             }
         }
+    }
+
+    private func defaultPhraseCaption(_ entry: SettingsCommandEntry) -> some View {
+        Text(l10n.format("settings.commands.default_phrase_caption", entry.phrase))
+            .font(.system(size: 10.5))
+            .foregroundStyle(SettingsTheme.inkTertiary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func detailLabel(_ entry: SettingsCommandEntry) -> some View {
         Text(entry.detail)
             .font(.system(size: 11.5))
             .foregroundStyle(SettingsTheme.inkSecondary)
-            .lineLimit(1)
-            .truncationMode(.tail)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct BuiltinCommandPhraseEditor: View {
+    @ObservedObject var settings: AppSettings
+    let entry: SettingsCommandEntry
+    @State private var phrase: String
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    init(settings: AppSettings, entry: SettingsCommandEntry) {
+        self.settings = settings
+        self.entry = entry
+        let existing = settings.builtinReplacement(for: entry.id)
+        _phrase = State(initialValue: existing?.phrase ?? "")
+    }
+
+    private var existingReplacement: CommandAlias? {
+        settings.builtinReplacement(for: entry.id)
+    }
+
+    private var candidate: CommandAlias {
+        CommandAlias(
+            id: existingReplacement?.id ?? UUID(),
+            phrase: phrase,
+            targetID: entry.id,
+            instruction: "",
+            replacesBuiltin: true
+        )
+    }
+
+    var body: some View {
+        let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let problem = settings.problem(for: candidate)
+        let preview = settings.builtinReplacementPreview(for: candidate)
+        VStack(alignment: .leading, spacing: 14) {
+            Text(l10n.tr("settings.commands.builtin_editor.title"))
+                .font(.title2.bold())
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 7) {
+                    Text(entry.detail)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(SettingsTheme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if entry.needsConfirmation {
+                        SettingsBadgePill(text: l10n.tr("settings.commands.confirmation_badge"), tone: .accent)
+                    }
+                }
+                Text(l10n.format("settings.commands.builtin_editor.default_phrase", entry.phrase))
+                    .font(.caption)
+                    .foregroundStyle(SettingsTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(SettingsTheme.well)
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(SettingsTheme.hairline))
+            )
+            TextField(l10n.tr("settings.alias.phrase_placeholder"), text: $phrase)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel(l10n.tr("settings.commands.builtin_editor.phrase_a11y"))
+            if let preview {
+                Text(preview)
+                    .font(.callout)
+                    .foregroundStyle(SettingsTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let problem, !trimmed.isEmpty {
+                Text(problem)
+                    .foregroundStyle(Color.uiAccent)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(l10n.format("settings.commands.builtin_editor.scope_note", entry.phrase))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if entry.needsConfirmation {
+                    Text(l10n.tr("settings.alias.confirm_note"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if entry.acceptsText {
+                    Text(l10n.tr("settings.alias.tail_note"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            HStack(spacing: 10) {
+                if existingReplacement != nil {
+                    Button(l10n.tr("settings.commands.restore_builtin.action")) {
+                        settings.restoreBuiltinCommand(targetID: entry.id)
+                        dismiss()
+                    }
+                    .help(l10n.tr("settings.commands.restore_builtin.help"))
+                    .accessibilityLabel(l10n.format("settings.commands.restore_builtin.a11y", entry.phrase))
+                }
+                Spacer()
+                Button(l10n.tr("settings.alias.cancel")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(l10n.tr("settings.alias.save")) {
+                    if settings.setBuiltinPhrase(phrase, for: entry.id) {
+                        dismiss()
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(problem != nil)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(24)
+        .frame(width: 430)
+        .preferredColorScheme(.dark)
     }
 }
 
@@ -322,7 +750,7 @@ struct CommandAliasEditor: View {
     @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
-        let problem = alias.problem(among: settings.commandAliases)
+        let problem = settings.problem(for: alias)
         VStack(alignment: .leading, spacing: 14) {
             Text(l10n.tr(settings.commandAliases.contains { $0.id == alias.id } ? "settings.alias.edit_title" : "settings.alias.new_title"))
                 .font(.title2.bold())
@@ -330,7 +758,14 @@ struct CommandAliasEditor: View {
             Picker(l10n.tr("settings.alias.action_picker"), selection: $alias.targetID) {
                 Text(l10n.tr("settings.alias.custom_assistant")).tag(CommandAlias.agent)
                 Divider()
-                ForEach(SettingsCommandCatalog.targets) { entry in Text(entry.phrase).tag(entry.id) }
+                ForEach(SettingsCommandCatalog.groups) { group in
+                    Section(group.title) {
+                        ForEach(group.entries) { entry in Text(entry.phrase).tag(entry.id) }
+                    }
+                }
+                Section(l10n.tr("settings.commands.detail.effort_target")) {
+                    ForEach(SettingsCommandCatalog.effortTargets) { entry in Text(entry.phrase).tag(entry.id) }
+                }
             }
             if alias.targetID == CommandAlias.agent {
                 TextField(l10n.tr("settings.alias.instruction_placeholder"), text: $alias.instruction, axis: .vertical)
@@ -338,10 +773,18 @@ struct CommandAliasEditor: View {
                 Text(l10n.tr("settings.alias.instruction_note"))
                     .font(.callout).foregroundStyle(.secondary)
             } else if let target = alias.target {
-                Text(l10n.tr(target.needsConfirmation ? "settings.alias.confirm_note"
-                     : alias.acceptsText ? "settings.alias.tail_note"
-                     : "settings.alias.whole_note"))
-                    .font(.callout).foregroundStyle(.secondary)
+                let isOff = target.family.map { settings.disabledCommands.contains($0) } == true
+                Text(target.detail).fixedSize(horizontal: false, vertical: true)
+                if target.needsConfirmation || alias.acceptsText || !isOff {
+                    Text(l10n.tr(target.needsConfirmation ? "settings.alias.confirm_note"
+                         : alias.acceptsText ? "settings.alias.tail_note"
+                         : "settings.alias.whole_note"))
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                if isOff {
+                    Text(l10n.tr("settings.alias.target_off_note"))
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }
             if let problem, !alias.phrase.isEmpty {
                 Text(problem).foregroundStyle(Color.uiAccent).font(.callout)

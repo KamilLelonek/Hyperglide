@@ -1,7 +1,13 @@
 import SwiftUI
 import GlideCore
 
-/// Graphite navigation rail: the Hyperglide wordmark, section rows grouped by space, an active pill that glides
+enum SettingsSidebarSaveMode: Equatable {
+    case autosave
+    case manualSave
+    case unsavedChanges
+}
+
+/// Graphite navigation rail: the Hyperglide wordmark, evenly spaced section rows, an active pill that glides
 /// to the selected row and a lighter hover pill (Avara-style), keyboard navigation (`↑`/`↓` when focused and
 /// `⌘1`…`⌘7`), and quiet status dots.
 struct SettingsSidebarView: View {
@@ -10,6 +16,7 @@ struct SettingsSidebarView: View {
     @ObservedObject var permissions: UIPermissionMonitor
     @ObservedObject var shortcuts: ShortcutCenter
     var compact: Bool = false
+    var saveMode: SettingsSidebarSaveMode = .autosave
     var onSelectSection: ((SettingsSection) -> Void)? = nil
     var onLicenses: () -> Void = {}
     var onDone: () -> Void = {}
@@ -32,10 +39,6 @@ struct SettingsSidebarView: View {
 
             VStack(spacing: 2) {
                 ForEach(SettingsSection.allCases) { section in
-                    if section != SettingsSection.allCases.first,
-                       section.sidebarGroup != section.stepped(by: -1).sidebarGroup {
-                        Spacer().frame(height: 14)
-                    }
                     SettingsSidebarRow(
                         section: section,
                         isSelected: navigation.selectedSection == section,
@@ -170,7 +173,7 @@ struct SettingsSidebarView: View {
 
     private var singleRowStatusAndDone: some View {
         HStack(alignment: .center, spacing: 0) {
-            autosaveStatus(fontSize: 11.5, fixedWidth: true)
+            saveStatus(fontSize: 11.5, fixedWidth: true)
                 .padding(.leading, 6)
 
             Spacer(minLength: 8)
@@ -184,7 +187,7 @@ struct SettingsSidebarView: View {
     private var stackedStatusAndDone: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 0) {
-                autosaveStatus(fontSize: 12, fixedWidth: false)
+                saveStatus(fontSize: 12, fixedWidth: false)
                 Spacer(minLength: 4)
             }
             .padding(.leading, 6)
@@ -196,21 +199,42 @@ struct SettingsSidebarView: View {
         }
     }
 
-    private func autosaveStatus(fontSize: CGFloat, fixedWidth: Bool) -> some View {
+    private var saveStatusIconName: String {
+        switch saveMode {
+        case .autosave: return "checkmark"
+        case .manualSave: return "hand.raised"
+        case .unsavedChanges: return "pencil.circle.fill"
+        }
+    }
+
+    private var saveStatusText: String {
+        switch saveMode {
+        case .autosave: return l10n.tr("settings.sidebar.autosave")
+        case .manualSave: return l10n.tr("provider.detail.manual_save")
+        case .unsavedChanges: return l10n.tr("provider.detail.unsaved_changes")
+        }
+    }
+
+    private var saveStatusColor: Color {
+        saveMode == .unsavedChanges ? Color.uiAccent : SettingsTheme.inkSecondary
+    }
+
+    private func saveStatus(fontSize: CGFloat, fixedWidth: Bool) -> some View {
         HStack(spacing: rowIconSpacing) {
-            Image(systemName: "checkmark")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(SettingsTheme.inkSecondary)
+            Image(systemName: saveStatusIconName)
+                .font(.system(size: saveMode == .autosave ? 10 : 11, weight: saveMode == .autosave ? .semibold : .regular))
+                .foregroundStyle(saveStatusColor)
                 .frame(width: 24, height: 24)
-            Text(l10n.tr("settings.sidebar.autosave"))
-                .font(.system(size: fontSize, weight: .regular))
-                .foregroundStyle(SettingsTheme.inkSecondary)
+                .accessibilityHidden(true)
+            Text(saveStatusText)
+                .font(.system(size: fontSize, weight: saveMode == .unsavedChanges ? .medium : .regular))
+                .foregroundStyle(saveStatusColor)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .fixedSize(horizontal: fixedWidth, vertical: false)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(l10n.tr("settings.sidebar.autosave"))
+        .accessibilityLabel(saveStatusText)
     }
 
     private func doneButton(fullWidth: Bool) -> some View {

@@ -347,7 +347,7 @@ final class CodexLoginTests: XCTestCase {
         let outcome = try await CodexLogin.run(replacing: nil, launcher: MissingCodexLauncher(), tracker: tracker, limits: limits,
                                                openBrowser: { _ in XCTFail("nothing to open"); return true })
         XCTAssertEqual(outcome, .account(.notInstalled))
-        XCTAssertTrue(tracker.beginLogin(), "the next attempt may start")
+        XCTAssertNotNil(tracker.beginLogin(), "the next attempt may start")
     }
 
     // MARK: Cancelling
@@ -397,6 +397,33 @@ final class CodexLoginTests: XCTestCase {
         XCTAssertLessThan(started.duration(to: .now), .seconds(2), "closing has its own short limit")
     }
 
+    func testCancellingWhileTheBrowserOpensAnnouncesNothing() async throws {
+        let server = FakeLoginServer()
+        let tracker = CodexAccountTracker()
+        let announced = OSAllocatedUnfairLock(initialState: false)
+        // The user cancels while the page is being opened: the open itself can't be taken back.
+        let task = Task {
+            try await CodexLogin.run(replacing: nil, launcher: LoginLauncher(server), tracker: tracker, limits: self.limits,
+                                     openBrowser: { _ in withUnsafeCurrentTask { $0?.cancel() }; return true },
+                                     browserOpened: { announced.withLock { $0 = true } })
+        }
+        await assertCancelled(task)
+        XCTAssertFalse(announced.withLock { $0 }, "a withdrawn sign-in isn't announced")
+        XCTAssertEqual(server.params(of: "account/login/cancel").map { $0["loginId"] as? String }, ["login-1"])
+        XCTAssertEqual(server.params(of: "account/read").count, 1, "nothing is confirmed after the cancellation")
+        XCTAssertTrue(server.isClosed)
+        XCTAssertNotNil(tracker.beginLogin(), "the next attempt may start")
+
+        let failing = FakeLoginServer()
+        let other = Task {
+            try await CodexLogin.run(replacing: nil, launcher: LoginLauncher(failing), tracker: CodexAccountTracker(),
+                                     limits: self.limits,
+                                     openBrowser: { _ in withUnsafeCurrentTask { $0?.cancel() }; return false })
+        }
+        await assertCancelled(other)
+        XCTAssertEqual(failing.params(of: "account/login/cancel").count, 1)
+    }
+
     func testCancellingBeforeTheSignInStarts() async {
         let server = FakeLoginServer()
         server.silentMethods = ["config/read"]
@@ -424,6 +451,46 @@ final class CodexLoginTests: XCTestCase {
         let outcome = try await first.value
         XCTAssertEqual(outcome, .account(.chatGPT))
         XCTAssertEqual(browser.opened.count, 1)
+    }
+
+    func testASecondSignInIsTurnedDownWithoutWaitingForTheFirst() async throws {
+        let server = FakeLoginServer()
+        let launcher = LoginLauncher(server)
+        let tracker = CodexAccountTracker()
+        let browser = FakeBrowser()
+        // Long enough that waiting for a running attempt to close would show.
+        let patient = CodexLoginLimits(reply: .seconds(3), browser: .seconds(5), closing: .seconds(2), sessionUpdate: .milliseconds(50))
+        let first = start(launcher, browser, tracker: tracker, limits: patient)
+        await waitForCondition { browser.opened.count == 1 }
+        let asked = ContinuousClock.now
+        let second = try await signIn(launcher, browser, tracker: tracker, limits: patient)
+        XCTAssertEqual(second, .failed(.alreadyRunning))
+        XCTAssertLessThan(asked.duration(to: .now), patient.closing, "only a cancelled attempt is waited for")
+        XCTAssertEqual(launcher.launches, 1)
+        server.finishSignIn()
+        let outcome = try await first.value
+        XCTAssertEqual(outcome, .account(.chatGPT))
+        XCTAssertEqual(launcher.launches, 1, "the first attempt's end doesn't let the second one in")
+        XCTAssertEqual(server.params(of: "account/login/start").count, 1)
+    }
+
+    func testOnlyTheOwnerOfASignInEndsItOrMarksItClosing() throws {
+        let tracker = CodexAccountTracker()
+        let owner = try XCTUnwrap(tracker.beginLogin())
+        XCTAssertNil(tracker.beginLogin())
+        XCTAssertFalse(tracker.isLoginClosing, "a running attempt isn't waited for")
+        tracker.loginCancelled(owner &+ 1)
+        XCTAssertFalse(tracker.isLoginClosing)
+        tracker.loginCancelled(owner)
+        XCTAssertTrue(tracker.isLoginClosing)
+        tracker.endLogin(owner &+ 1)
+        XCTAssertNil(tracker.beginLogin(), "another attempt can't end this one's claim")
+        tracker.endLogin(owner)
+        let next = try XCTUnwrap(tracker.beginLogin())
+        XCTAssertNotEqual(next, owner)
+        XCTAssertFalse(tracker.isLoginClosing)
+        tracker.loginCancelled(owner)
+        XCTAssertFalse(tracker.isLoginClosing, "a late cancellation of the old attempt changes nothing")
     }
 
     func testARunningTaskKeepsItsSession() async throws {

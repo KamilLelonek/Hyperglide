@@ -512,7 +512,7 @@ final class HTTPModelConfigAndHistoryTests: XCTestCase {
         XCTAssertEqual(ModelPreset.minimax.models, ["DeepSeek-Flash", "MiniMax-M3.1-Flash", "MiniMax-M3"])
         XCTAssertEqual(ModelPreset.minimax.defaultModel, "DeepSeek-Flash")
         XCTAssertEqual(ModelPreset.anthropic.defaultModel, "claude-haiku-5-5")
-        XCTAssertEqual(ModelPreset.anthropic.models, ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"])
+        XCTAssertEqual(ModelPreset.anthropic.models, ["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"])
         XCTAssertEqual(ModelPreset.ollama.backend, .ollama)
         XCTAssertEqual(ModelPreset.ollama.models, [])
         XCTAssertFalse(ModelPreset.ollama.needsAPIKey)
@@ -616,6 +616,47 @@ final class HTTPModelConfigAndHistoryTests: XCTestCase {
         XCTAssertEqual(HTTPModelWire.ollamaBody(HTTPModelRequestPlan(config: ollama, messages: messages))["think"] as? Bool, false)
         ollama.disableThinking = false
         XCTAssertNil(HTTPModelWire.ollamaBody(HTTPModelRequestPlan(config: ollama, messages: messages))["think"])
+    }
+
+    func testAnthropic56RequestShapeAndLegacy55Rules() {
+        XCTAssertEqual(ModelPreset.anthropic.defaultModel, "claude-haiku-5-5")
+        XCTAssertEqual(ModelPreset.anthropic.models, ["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"])
+        XCTAssertEqual(ModelPreset.openrouter.models,
+                       ["deepseek/deepseek-v4.1-flash", "moonshotai/kimi-k3", "openai/gpt-5.4-mini", "anthropic/claude-haiku-5.5"])
+
+        let messages: [HTTPChatMessage] = [.user([.text("hi")])]
+        for model in ["claude-sonnet-5-6", "claude-opus-5-6", "anthropic/claude-sonnet-5.6", "anthropic/claude-opus-5.6"] {
+            let settings = HTTPModelWire.noThinkingSettings(model: model)
+            XCTAssertNil(settings.thinking, model)
+            XCTAssertEqual(settings.effort, "low", model)
+        }
+
+        for model in ["claude-sonnet-5-6", "claude-opus-5-6"] {
+            var config = ModelPreset.anthropic.makeConfig(model: model, apiKey: key, systemPrompt: "S")
+            let body = HTTPModelWire.anthropicBody(HTTPModelRequestPlan(config: config, messages: messages))
+            XCTAssertNil(body["thinking"], "\(model) must not send thinking")
+            XCTAssertEqual((body["output_config"] as? [String: Any])?["effort"] as? String, "low", model)
+            XCTAssertEqual(body["max_tokens"] as? Int, HTTPModelRequestPlan.reasoningOutputTokens, model)
+
+            config.disableThinking = false
+            let defaultBody = HTTPModelWire.anthropicBody(HTTPModelRequestPlan(config: config, messages: messages))
+            XCTAssertNil(defaultBody["thinking"], model)
+            XCTAssertNil(defaultBody["output_config"], model)
+            XCTAssertEqual(defaultBody["max_tokens"] as? Int, HTTPModelRequestPlan.reasoningOutputTokens, model)
+        }
+
+        // Legacy 5.5 rules remain for manually entered older models.
+        let sonnet55 = ModelPreset.anthropic.makeConfig(model: "claude-sonnet-5-5", apiKey: key, systemPrompt: "S")
+        let sonnet55Body = HTTPModelWire.anthropicBody(HTTPModelRequestPlan(config: sonnet55, messages: messages))
+        XCTAssertEqual(sonnet55Body["thinking"] as? [String: String], ["type": "between_tools"])
+        XCTAssertNil(sonnet55Body["output_config"])
+        XCTAssertEqual(sonnet55Body["max_tokens"] as? Int, 1024)
+
+        let haiku55 = ModelPreset.anthropic.makeConfig(model: "claude-haiku-5-5", apiKey: key, systemPrompt: "S")
+        let haiku55Body = HTTPModelWire.anthropicBody(HTTPModelRequestPlan(config: haiku55, messages: messages))
+        XCTAssertEqual(haiku55Body["thinking"] as? [String: String], ["type": "disabled"])
+        XCTAssertNil(haiku55Body["output_config"])
+        XCTAssertEqual(haiku55Body["max_tokens"] as? Int, 1024)
     }
 
     func testHistoryKeepsOnlyTheNewestScreenshotAndMergesConsecutiveUserMessages() {
@@ -869,7 +910,8 @@ final class HTTPModelSessionTests: XCTestCase {
     }
 
     /// Runs one turn that fails and returns the synthetic notice and the result.
-    private func failingTurn(_ response: StubResponse) async throws -> (notice: String, result: TurnResult) {
+    private func failingTurn(_ response: StubResponse,
+                             expectedReason: String = TurnResult.modelAPIErrorReason) async throws -> (notice: String, result: TurnResult) {
         server.enqueueChat(response)
         let session = self.session ?? makeSession()
         try session.send(text: "go", imageJPEG: nil, priority: nil)
@@ -877,7 +919,7 @@ final class HTTPModelSessionTests: XCTestCase {
         let result = try XCTUnwrap(results.last)
         XCTAssertTrue(result.isError)
         XCTAssertEqual(result.subtype, "error")
-        XCTAssertEqual(result.terminalReason, TurnResult.modelAPIErrorReason)
+        XCTAssertEqual(result.terminalReason, expectedReason)
         let notice = try XCTUnwrap(syntheticTexts.last)
         XCTAssertEqual(result.text, notice)
         // The synthetic notice comes right before the result.
@@ -1654,5 +1696,157 @@ final class HTTPModelSessionTests: XCTestCase {
         gate.open()
         await settle(60)
         XCTAssertEqual(executor.enqueued, [click(1)], "nothing from the interrupted turn runs after the steer")
+    }
+
+    // MARK: Opus 5.6 data retention refusal
+
+    private static let dataRetention400Body = #"{"type":"error","error":{"type":"invalid_request_error","message":"In order to access this model, your organization or workspace must have data retention enabled."}}"#
+
+    func testDataRetentionErrorReasonAndMessages() {
+        let anthropicOpus56 = ModelPreset.anthropic.makeConfig(model: "claude-opus-5-6", apiKey: Self.key, systemPrompt: "S")
+        let anthropicSonnet56 = ModelPreset.anthropic.makeConfig(model: "claude-sonnet-5-6", apiKey: Self.key, systemPrompt: "S")
+        let anthropicOpus55 = ModelPreset.anthropic.makeConfig(model: "claude-opus-5-5", apiKey: Self.key, systemPrompt: "S")
+        let anthropicOpus560 = ModelPreset.anthropic.makeConfig(model: "claude-opus-5-60", apiKey: Self.key, systemPrompt: "S")
+        let anthropicPreview = ModelPreset.anthropic.makeConfig(model: "other-opus-5-6-preview", apiKey: Self.key, systemPrompt: "S")
+        let openRouterOpus56 = ModelPreset.openrouter.makeConfig(model: "anthropic/claude-opus-5.6", apiKey: Self.key, systemPrompt: "S")
+        let customOpus56 = ModelPreset.custom.makeConfig(model: "claude-opus-5-6", apiKey: Self.key, systemPrompt: "S",
+                                                         baseURL: URL(string: "https://proxy.example.com")!)
+        let customAtAnthropicHost = ModelPreset.custom.makeConfig(model: "claude-opus-5-6", apiKey: Self.key, systemPrompt: "S",
+                                                                  baseURL: URL(string: "https://api.anthropic.com")!)
+
+        let retentionFailure = HTTPModelErrors.failure(status: 400, body: Self.dataRetention400Body)
+        XCTAssertEqual(HTTPModelErrors.reason(for: retentionFailure, config: anthropicOpus56),
+                       HTTPModelErrors.Reason.dataRetentionRequired)
+        XCTAssertNil(HTTPModelErrors.reason(for: retentionFailure, config: anthropicSonnet56))
+        XCTAssertNil(HTTPModelErrors.reason(for: retentionFailure, config: anthropicOpus55))
+        XCTAssertNil(HTTPModelErrors.reason(for: retentionFailure, config: anthropicOpus560))
+        XCTAssertNil(HTTPModelErrors.reason(for: retentionFailure, config: anthropicPreview))
+        XCTAssertNil(HTTPModelErrors.reason(for: retentionFailure, config: openRouterOpus56))
+        XCTAssertNil(HTTPModelErrors.reason(for: retentionFailure, config: customOpus56))
+        XCTAssertNil(HTTPModelErrors.reason(for: retentionFailure, config: customAtAnthropicHost))
+        XCTAssertFalse(HTTPModelConfig.isOpus56Model("claude-opus-5-60"))
+        XCTAssertFalse(HTTPModelConfig.isOpus56Model("other-opus-5-6-preview"))
+        XCTAssertTrue(HTTPModelConfig.isOpus56Model("claude-opus-5-6"))
+
+        // Negative cases: non-400 status, unrelated 400, parameter error mentioning "data retention",
+        // or invalid API key even if it quotes the retention phrase.
+        let invalidKeyWithRetention = HTTPModelErrors.failure(
+            status: 400,
+            body: #"{"type":"error","error":{"type":"invalid_request_error","message":"invalid api key: must have data retention enabled"}}"#)
+        let paramWithRetention = HTTPModelErrors.failure(
+            status: 400,
+            body: #"{"type":"error","error":{"type":"invalid_request_error","message":"Invalid parameter: data retention window is unsupported"}}"#)
+        let negatives: [HTTPModelFailure] = [
+            HTTPModelErrors.failure(status: 401, body: Self.dataRetention400Body),
+            HTTPModelErrors.failure(status: 403, body: Self.dataRetention400Body),
+            HTTPModelErrors.failure(status: 500, body: Self.dataRetention400Body),
+            HTTPModelErrors.failure(status: 400, body: #"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens invalid"}}"#),
+            HTTPModelErrors.failure(status: 400, body: #"{"type":"error","error":{"type":"invalid_request_error","message":"invalid api key for data retention"}}"#),
+            invalidKeyWithRetention,
+            paramWithRetention,
+            .api(status: 400, type: "authentication_error", message: "must have data retention enabled", code: nil),
+        ]
+        for failure in negatives {
+            XCTAssertNil(HTTPModelErrors.reason(for: failure, config: anthropicOpus56), "\(failure)")
+        }
+
+        L10n.setSelection(.english)
+        XCTAssertTrue(HTTPModelErrors.message(for: invalidKeyWithRetention, config: anthropicOpus56).contains("invalid api key"))
+        XCTAssertTrue(HTTPModelErrors.message(for: paramWithRetention, config: anthropicOpus56).hasPrefix("Anthropic rejected the request (400)."))
+        XCTAssertTrue(HTTPModelErrors.message(for: retentionFailure, config: anthropicOpus56).contains("30-day data retention"))
+        XCTAssertTrue(HTTPModelErrors.message(for: retentionFailure, config: anthropicOpus56).contains("claude-opus-5-5"))
+        XCTAssertTrue(HTTPModelErrors.message(for: retentionFailure, config: openRouterOpus56).hasPrefix("OpenRouter rejected the request (400)."))
+        XCTAssertTrue(HTTPModelErrors.message(for: retentionFailure, config: customOpus56).hasPrefix("proxy.example.com rejected the request (400)."))
+        XCTAssertTrue(HTTPModelErrors.message(for: retentionFailure, config: customAtAnthropicHost).hasPrefix("Anthropic rejected the request (400)."))
+
+        L10n.setSelection(.polish)
+        XCTAssertTrue(HTTPModelErrors.message(for: retentionFailure, config: anthropicOpus56).contains("30-dniowej retencji danych"))
+        XCTAssertTrue(HTTPModelErrors.message(for: retentionFailure, config: anthropicOpus56).contains("claude-opus-5-5"))
+        XCTAssertTrue(HTTPModelErrors.dataRetentionSwitchedMessage.contains("30-dniowej retencji danych"))
+        XCTAssertTrue(HTTPModelErrors.dataRetentionSwitchedMessage.contains("claude-opus-5-5"))
+        XCTAssertTrue(HTTPModelErrors.dataRetentionRememberedMessage.contains("Zapamiętany wybór dla Anthropic"))
+    }
+
+    func testTestConnectionRejectsAnthropicOpus56ForDataRetentionOnly() async {
+        let anthropicOpus56 = ModelPreset.anthropic.makeConfig(model: "claude-opus-5-6", apiKey: Self.key, systemPrompt: "S")
+        server.enqueueChat(.json(status: 400, Self.dataRetention400Body))
+        let refused = await HTTPModelSession.testConnection(anthropicOpus56, urlSession: urlSession)
+        XCTAssertFalse(refused.ok)
+        XCTAssertEqual(refused.reason, HTTPModelErrors.Reason.dataRetentionRequired)
+        XCTAssertEqual(refused.message, HTTPModelErrors.dataRetentionMessage)
+        XCTAssertTrue(refused.message.contains("claude-opus-5-5"))
+
+        let openRouterOpus56 = ModelPreset.openrouter.makeConfig(model: "anthropic/claude-opus-5.6", apiKey: Self.key, systemPrompt: "S")
+        server.enqueueChat(.json(status: 400, Self.dataRetention400Body))
+        let openRouterRefused = await HTTPModelSession.testConnection(openRouterOpus56, urlSession: urlSession)
+        XCTAssertFalse(openRouterRefused.ok)
+        XCTAssertNil(openRouterRefused.reason)
+        XCTAssertTrue(openRouterRefused.message.hasPrefix("OpenRouter rejected the request (400)."))
+
+        let customOpus56 = ModelPreset.custom.makeConfig(model: "claude-opus-5-6", apiKey: Self.key, systemPrompt: "S",
+                                                         baseURL: URL(string: "https://api.anthropic.com")!)
+        server.enqueueChat(.json(status: 400, Self.dataRetention400Body))
+        let customRefused = await HTTPModelSession.testConnection(customOpus56, urlSession: urlSession)
+        XCTAssertFalse(customRefused.ok)
+        XCTAssertNil(customRefused.reason)
+        XCTAssertTrue(customRefused.message.hasPrefix("Anthropic rejected the request (400)."))
+    }
+
+    func testDataRetentionRefusalEndsTurnWithOwnReasonAndInvokesCallback() async throws {
+        var callbackConfigs: [HTTPModelConfig] = []
+        config = ModelPreset.anthropic.makeConfig(model: "claude-opus-5-6", apiKey: Self.key, systemPrompt: "SYS")
+        let session = makeSession()
+        session.retryPolicy = .standard
+        session.onDataRetentionRefusal = { cfg in
+            callbackConfigs.append(cfg)
+            return HTTPModelErrors.dataRetentionSwitchedMessage
+        }
+        let (notice, result) = try await failingTurn(.json(status: 400, Self.dataRetention400Body),
+                                                     expectedReason: TurnResult.dataRetentionRefusalReason)
+        XCTAssertEqual(server.chatRequests.count, 1, "400 data retention refusal must not be retried")
+        XCTAssertEqual(result.terminalReason, TurnResult.dataRetentionRefusalReason)
+        XCTAssertEqual(notice, HTTPModelErrors.dataRetentionSwitchedMessage)
+        XCTAssertEqual(result.text, HTTPModelErrors.dataRetentionSwitchedMessage)
+        XCTAssertEqual(callbackConfigs.count, 1)
+        XCTAssertEqual(callbackConfigs.first?.model, "claude-opus-5-6")
+
+        // OpenRouter and custom endpoints keep the generic 400 reason and never invoke the fallback callback.
+        events.removeAll()
+        callbackConfigs.removeAll()
+        config = ModelPreset.openrouter.makeConfig(model: "anthropic/claude-opus-5.6", apiKey: Self.key, systemPrompt: "SYS")
+        let (_, openRouterResult) = try await failingTurn(.json(status: 400, Self.dataRetention400Body))
+        XCTAssertEqual(openRouterResult.terminalReason, TurnResult.modelAPIErrorReason)
+        XCTAssertTrue(callbackConfigs.isEmpty)
+
+        events.removeAll()
+        callbackConfigs.removeAll()
+        config = ModelPreset.custom.makeConfig(model: "claude-opus-5-6", apiKey: Self.key, systemPrompt: "SYS",
+                                               baseURL: URL(string: "https://api.anthropic.com")!)
+        let (_, customResult) = try await failingTurn(.json(status: 400, Self.dataRetention400Body))
+        XCTAssertEqual(customResult.terminalReason, TurnResult.modelAPIErrorReason)
+        XCTAssertTrue(callbackConfigs.isEmpty)
+    }
+
+    func testNextTaskAfterDataRetentionRefusalUsesOpus55() async throws {
+        config = ModelPreset.anthropic.makeConfig(model: "claude-opus-5-6", apiKey: Self.key, systemPrompt: "SYS")
+        let session = makeSession()
+        session.onDataRetentionRefusal = { [weak self] _ in
+            self?.config = ModelPreset.anthropic.makeConfig(model: "claude-opus-5-5", apiKey: Self.key, systemPrompt: "SYS")
+            return HTTPModelErrors.dataRetentionSwitchedMessage
+        }
+
+        _ = try await failingTurn(.json(status: 400, Self.dataRetention400Body),
+                                  expectedReason: TurnResult.dataRetentionRefusalReason)
+        XCTAssertEqual(server.chatRequests.count, 1)
+        XCTAssertEqual(server.chatRequests[0].json["model"] as? String, "claude-opus-5-6")
+
+        events.removeAll()
+        server.enqueueChat(.sse(SSE.reply(["done"])))
+        try session.send(text: "next task", imageJPEG: nil, priority: nil)
+        await waitForResults(1)
+        let second = try XCTUnwrap(results.last)
+        XCTAssertFalse(second.isError)
+        XCTAssertEqual(server.chatRequests.count, 2)
+        XCTAssertEqual(server.chatRequests[1].json["model"] as? String, "claude-opus-5-5")
     }
 }

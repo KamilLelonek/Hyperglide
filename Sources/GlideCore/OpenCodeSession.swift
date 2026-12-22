@@ -18,7 +18,7 @@ import Foundation
 @MainActor
 public final class OpenCodeSession: ClaudeSessioning {
     public var eventHandler: ((ClaudeEvent) -> Void)?
-    /// Never called: a server that exits fails the running turn and is relaunched by the next one.
+    /// Never called: a server that exits fails every pending turn (`loseServer`), and the next `start` launches another.
     public var terminationHandler: ((String?) -> Void)?
     public private(set) var isRunning = false
 
@@ -30,8 +30,16 @@ public final class OpenCodeSession: ClaudeSessioning {
     private let streamSession: URLSession
 
     private var server: OpenCodeServerProcess?
-    /// The sign-ins as they were just before `server` was launched.
-    private var serverSignIns = OpenCodeSignInMark.unknown
+    /// The sign-ins as they were when the conversation began, just before its server was launched. A server relaunched
+    /// in the middle of a conversation doesn't replace them. nil: there was no conversation yet.
+    private var signIns: OpenCodeSignInMark?
+    /// Whether `server` is of a version whose sign-ins show in `signInFile`; nil until it was asked.
+    private var signInsAreInFile: Bool?
+    /// Something of the conversation was sent, so adding to it needs proof that the account is the same.
+    private var conversationStarted = false
+    /// Why the server, and the conversation with it, is gone: whatever is sent before the next conversation begins
+    /// (`start` or `restart`) fails with it. Warming up launches a server, but begins nothing.
+    private var lossMessage: String?
     private var launchTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
     private var sessionID: String?
@@ -56,6 +64,8 @@ public final class OpenCodeSession: ClaudeSessioning {
         var reader: OpenCodeTurnReader
         let startedAt = ContinuousClock.now
         var promptTask: Task<Void, Never>?
+        /// Its message was handed to the server, or may have been.
+        var wentOut = false
         var sawBusy = false
         var messageStarted = false
         var text = ""
@@ -111,11 +121,17 @@ public final class OpenCodeSession: ClaudeSessioning {
     public func start() throws {
         guard !isRunning else { return }
         _ = try validConfig()
+        lossMessage = nil
         isRunning = true
         launchIfNeeded()
     }
 
     public func send(text: String, imageJPEG: Data?, priority: MessagePriority?) throws {
+        if let lossMessage {
+            // It may belong to the conversation that is gone, so it doesn't start another one.
+            deliverLater(failureEvents(message: lossMessage, durationMs: 0, reason: TurnResult.connectionUnavailableReason))
+            return
+        }
         try start()
         nextTurnID += 1
         queue.append(QueuedTurn(id: nextTurnID, text: text, imageJPEG: imageJPEG))
@@ -151,8 +167,11 @@ public final class OpenCodeSession: ClaudeSessioning {
             throw error
         }
         isRunning = true
+        let sameAccount = !signInMayHaveChanged
+        lossMessage = nil
         sessionID = nil
-        if let server, server.isRunning, server.agentPrompt == currentAgentPrompt(), !accountMayHaveChanged {
+        conversationStarted = false
+        if let server, server.isRunning, server.agentPrompt == currentAgentPrompt(), sameAccount {
             createSession(generation: generation, server: server)
         } else {
             stopServer()
@@ -164,6 +183,29 @@ public final class OpenCodeSession: ClaudeSessioning {
         dropTurns()
         stopServer()
         isRunning = false
+        lossMessage = nil
+        conversationStarted = false
+        signIns = nil
+    }
+
+    /// `shutdown`, then waits until the server it had, or was starting, exited, for at most `limit` (a connection test
+    /// removes its folder after). A launch whose lookup of the binary returns later starts nothing: it was cancelled.
+    func shutdownAndWait(limit: Duration = .seconds(5)) async {
+        let server = self.server
+        let launch = launchTask
+        shutdown()
+        let done = OpenCodeFirst<Void>()
+        Task.detached {
+            await launch?.value
+            await server?.stopped()
+            done.resolve(())
+        }
+        let timer = Task.detached {
+            try? await Task.sleep(for: limit)
+            done.resolve(())
+        }
+        await done.value()
+        timer.cancel()
     }
 
     /// Starts the server ahead of the first task (it takes about a second, and OpenCode's first step pays
@@ -176,12 +218,22 @@ public final class OpenCodeSession: ClaudeSessioning {
 
     // MARK: Server
 
-    /// Whether OpenCode's sign-in file changed since the server was launched (`OpenCodeSignInMark`). The server keeps
+    /// Whether OpenCode's sign-in file changed since the conversation began (`OpenCodeSignInMark`). The server keeps
     /// API keys it read at its start, but reads ChatGPT and Copilot sign-ins again for every request: the old
-    /// server can go on with the old account, or hand this conversation to the new one. Only asked between tasks,
-    /// since a renewed token looks the same: a change during a task is noticed when the next one starts.
-    public var accountMayHaveChanged: Bool {
-        server != nil && !serverSignIns.isSame(as: OpenCodeSignInMark(file: signInFile))
+    /// server can go on with the old account, or hand this conversation to the new one. A renewed token looks the
+    /// same as another sign-in, and ends the conversation too.
+    public var accountHasChanged: Bool {
+        signIns.map { $0 != OpenCodeSignInMark(file: signInFile) } ?? false
+    }
+
+    /// Also true once something was sent while nothing proves whose account it is now: the server is gone, the file
+    /// can't be looked at, or the server keeps its sign-ins elsewhere or didn't say its version.
+    public var accountMayHaveChanged: Bool { lossMessage != nil || signInMayHaveChanged }
+
+    private var signInMayHaveChanged: Bool {
+        guard let signIns else { return false }
+        let now = OpenCodeSignInMark(file: signInFile)
+        return now != signIns || (conversationStarted && !(signInsAreInFile == true && now.isSame(as: signIns)))
     }
 
     private func validConfig() throws -> HTTPModelConfig {
@@ -206,28 +258,28 @@ public final class OpenCodeSession: ClaudeSessioning {
         let owner = WeakOwner(self)
         let locate = self.locate
         let supportDirectory = self.supportDirectory
-        // Before the launch: a sign-in while the server starts counts as a change.
-        let signIns = OpenCodeSignInMark(file: signInFile)
+        // Before the launch: a sign-in while the server starts counts as a change. Turns already waiting, and a
+        // conversation that goes on, keep the mark they began with.
+        if signIns == nil || (queue.isEmpty && !conversationStarted) { signIns = OpenCodeSignInMark(file: signInFile) }
         launchTask = Task { [weak self] in
             do {
                 guard let executable = await locate() else { throw OpenCodeError.notInstalled }
                 let server = try await OpenCodeServerProcess.launch(executable: executable, agentPrompt: prompt,
-                                                                    supportDirectory: supportDirectory) { detail in
-                    Task { @MainActor in owner.value?.serverExited(generation: gen, detail: detail) }
+                                                                    supportDirectory: supportDirectory) {
+                    Task { @MainActor in owner.value?.serverExited(generation: gen) }
                 }
                 guard let self, self.generation == gen else {
                     server.stop()
+                    await server.stopped()
                     return
                 }
                 self.launchTask = nil
                 self.server = server
-                self.serverSignIns = signIns
                 self.startEventStream(server: server, generation: gen)
                 self.createSession(generation: gen, server: server)
             } catch {
                 guard let self, self.generation == gen else { return }
-                self.launchTask = nil
-                self.failQueued(message: (error as? LocalizedError)?.errorDescription ?? L10n.tr("opencode.error.not_started"))
+                self.loseServer(message: (error as? LocalizedError)?.errorDescription ?? L10n.tr("opencode.error.not_started"))
             }
         }
     }
@@ -235,6 +287,11 @@ public final class OpenCodeSession: ClaudeSessioning {
     private func createSession(generation gen: UInt64, server: OpenCodeServerProcess) {
         Task { [weak self] in
             do {
+                if self?.signInsAreInFile == nil {
+                    let version = try? await self?.call(server, "GET", path: "/global/health", timeout: 5)?["version"] as? String
+                    guard let self, self.generation == gen else { return }
+                    self.signInsAreInFile = OpenCodeCLI.keepsSignInsInFile(version: version)
+                }
                 let created = try await self?.post(server, path: "/session", body: ["title": "Hyperglide"])
                 guard let self, self.generation == gen else { return }
                 guard let id = created?["id"] as? String else { throw OpenCodeError.failed(L10n.tr("opencode.error.no_session")) }
@@ -243,7 +300,9 @@ public final class OpenCodeSession: ClaudeSessioning {
                 self.startNextTurnIfIdle()
             } catch {
                 guard let self, self.generation == gen else { return }
-                self.failQueued(message: L10n.format("opencode.error.prefix", (error as? LocalizedError)?.errorDescription ?? error.localizedDescription))
+                // Only an HTTP code or a fixed message: a transport error can quote the server's address.
+                self.loseServer(message: error is OpenCodeError ? L10n.format("opencode.error.prefix", (error as? LocalizedError)?.errorDescription ?? "")
+                                                                : L10n.tr("opencode.error.no_session"))
             }
         }
     }
@@ -256,15 +315,37 @@ public final class OpenCodeSession: ClaudeSessioning {
         eventTask = nil
         server?.stop()
         server = nil
+        signInsAreInFile = nil
         sessionID = nil
     }
 
-    private func serverExited(generation gen: UInt64, detail: String) {
+    private func serverExited(generation gen: UInt64) {
         guard generation == gen else { return }
-        let last = detail.split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
-        stopServer()
-        if let turn = active {
-            fail(turn, message: "OpenCode stopped unexpectedly\(last.isEmpty ? "" : ": \(last)").")
+        // Before it said where it listens, it didn't start: `launch` fails with the same words, whichever comes first.
+        loseServer(message: server == nil ? OpenCodeError.launchFailed("").errorDescription ?? L10n.tr("opencode.error.not_started")
+                                          : L10n.tr("opencode.error.stopped"))
+    }
+
+    /// The server didn't start or is gone, and the conversation with it. Every pending turn fails, once, and none is
+    /// sent again: not by itself, and not to the server launched next, which may be signed in with another account.
+    private func loseServer(message: String) {
+        openCodeLog.error("The OpenCode server is gone; \(self.queue.count, privacy: .public) message(s) were waiting")
+        let turn = active
+        let unsent = queue.count
+        turn?.promptTask?.cancel()
+        active = nil
+        queue.removeAll()
+        stopServer() // Nothing this server still reports counts from here on.
+        isRunning = false
+        lossMessage = message
+        conversationStarted = false
+        signIns = nil
+        if let turn {
+            outbox.append(contentsOf: failureEvents(message: message, durationMs: turn.durationMs, reason: turn.wentOut
+                ? TurnResult.connectionLostReason : TurnResult.connectionUnavailableReason))
+        }
+        for _ in 0..<unsent {
+            outbox.append(contentsOf: failureEvents(message: message, durationMs: 0, reason: TurnResult.connectionUnavailableReason))
         }
         flushOutbox()
     }
@@ -287,11 +368,10 @@ public final class OpenCodeSession: ClaudeSessioning {
             } catch {}
             guard let self, self.generation == gen, !Task.isCancelled else { return }
             // The stream ended while the server should be up: the running turn can't finish.
-            if let turn = self.active {
-                // OpenCode's run may go on without us; stop it, so a tool request nobody sees can't keep the
-                // session busy for the next task.
-                self.abortOpenCodeSession(server: server, sessionID: turn.reader.sessionID)
-                self.fail(turn, message: "Lost the connection to OpenCode.")
+            // Usually because the server just died: its exit is reported any moment.
+            if self.active != nil {
+                self.loseServer(message: L10n.tr("opencode.error.connection_lost"))
+                return
             }
             self.flushOutbox()
             if server.isRunning { self.startEventStream(server: server, generation: gen) }
@@ -313,7 +393,9 @@ public final class OpenCodeSession: ClaudeSessioning {
         #if DEBUG
         if ProcessInfo.processInfo.environment["GLIDE_OPENCODE_DEBUG"] != nil,
            line.contains("permission.asked") || (line.contains("\"tool\"") && line.contains("\"input\"")) {
-            FileHandle.standardError.write(Data("[opencode] event: \(line.prefix(700))\n".utf8))
+            // Its kind and size only: an event quotes paths, addresses and what was said.
+            let kind = line.contains("permission.asked") ? "permission.asked" : "tool call"
+            FileHandle.standardError.write(Data("[opencode] event: \(kind), \(line.utf8.count) bytes\n".utf8))
         }
         #endif
         if line.contains("\"session.status\""), line.contains("\"busy\""), line.contains(turn.reader.sessionID) {
@@ -345,7 +427,9 @@ public final class OpenCodeSession: ClaudeSessioning {
             case let .failed(message), let .retrying(message):
                 #if DEBUG
                 if ProcessInfo.processInfo.environment["GLIDE_OPENCODE_DEBUG"] != nil {
-                    FileHandle.standardError.write(Data("[opencode] \(signal): \(message)\n".utf8))
+                    let kind: String
+                    if case .failed = signal { kind = "failed" } else { kind = "retrying" }
+                    FileHandle.standardError.write(Data("[opencode] \(kind): \(message.utf8.count) bytes\n".utf8))
                 }
                 #endif
                 abortOpenCodeSession()
@@ -394,13 +478,42 @@ public final class OpenCodeSession: ClaudeSessioning {
             "parts": parts,
         ]
         turn.promptTask = Task { [weak self] in
-            do {
-                _ = try await self?.post(server, path: "/session/\(sessionID)/prompt_async", body: body)
-            } catch {
-                guard let self, self.active === turn, !Task.isCancelled else { return }
-                self.fail(turn, message: L10n.format("opencode.error.message_rejected", (error as? LocalizedError)?.errorDescription ?? error.localizedDescription))
-                self.flushOutbox()
+            guard let self, self.active === turn, !Task.isCancelled else { return }
+            // The last moment before anything goes out: the turn may have waited for the server or an earlier one.
+            guard !self.accountMayHaveChanged else {
+                self.refuse(turn)
+                return
             }
+            self.conversationStarted = true
+            turn.wentOut = true
+            await self.prompt(turn, body: body, server: server, sessionID: sessionID)
+        }
+    }
+
+    private func prompt(_ turn: ActiveTurn, body: [String: Any], server: OpenCodeServerProcess, sessionID: String) async {
+        do {
+            _ = try await post(server, path: "/session/\(sessionID)/prompt_async", body: body)
+        } catch {
+            guard active === turn, !Task.isCancelled else { return }
+            guard error is OpenCodeError else {
+                loseServer(message: L10n.tr("opencode.error.connection_lost")) // No answer at all.
+                return
+            }
+            fail(turn, message: L10n.format("opencode.error.message_rejected", (error as? LocalizedError)?.errorDescription ?? error.localizedDescription))
+            flushOutbox()
+        }
+    }
+
+    /// The account is, or may be, another one than the conversation was held with: the turn and every queued one fail
+    /// unsent. So does whatever follows, until `restart` or `shutdown`.
+    private func refuse(_ turn: ActiveTurn) {
+        openCodeLog.info("The sign-in may have changed: nothing was sent")
+        active = nil
+        let unsent = 1 + queue.count
+        queue.removeAll()
+        for _ in 0..<unsent {
+            deliverLater(failureEvents(message: ConnectionIdentity.changedMessage, durationMs: 0,
+                                       reason: TurnResult.connectionChangedReason))
         }
     }
 
@@ -411,13 +524,13 @@ public final class OpenCodeSession: ClaudeSessioning {
             turn.text = Self.toolCallPlaceholder(tool)
         }
         guard !turn.text.isEmpty else {
-            fail(turn, message: "OpenCode returned an empty reply from \(turn.config.model). Try again, or pick another model in Hyperglide Settings.")
+            fail(turn, message: L10n.format("http.error.empty_default", "OpenCode"))
             return
         }
         active = nil
         #if DEBUG
         if ProcessInfo.processInfo.environment["GLIDE_OPENCODE_DEBUG"] != nil {
-            FileHandle.standardError.write(Data("[opencode] reply (tools tried: \(turn.rejectedTools)): \(turn.text.debugDescription)\n".utf8))
+            FileHandle.standardError.write(Data("[opencode] reply: \(turn.text.utf8.count) bytes, \(turn.rejectedTools.count) tool request(s) rejected\n".utf8))
         }
         #endif
         let cutOffMidLine = turn.finish == "length" && !turn.text.hasSuffix("\n")
@@ -433,34 +546,42 @@ public final class OpenCodeSession: ClaudeSessioning {
         guard active === turn else { return }
         active = nil
         turn.promptTask?.cancel()
-        openCodeLog.error("Turn failed (\(turn.config.model, privacy: .public)): \(message, privacy: .public)")
+        openCodeLog.error("An OpenCode turn failed") // Neither the model nor the message: either can name the account.
         outbox.append(contentsOf: failureEvents(message: message, durationMs: turn.durationMs))
         startNextTurnIfIdle()
     }
 
-    private func failQueued(message: String) {
-        let failed = queue
-        queue.removeAll()
-        if let turn = active { fail(turn, message: message) }
-        for _ in failed { outbox.append(contentsOf: failureEvents(message: message, durationMs: 0)) }
-        flushOutboxLater()
-    }
-
-    private func failureEvents(message: String, durationMs: Int) -> [ClaudeEvent] {
+    private func failureEvents(message: String, durationMs: Int,
+                               reason: String = TurnResult.modelAPIErrorReason) -> [ClaudeEvent] {
         [.assistant(text: message, synthetic: true),
-         .result(TurnResult(isError: true, subtype: "error", text: message, durationMs: durationMs,
-                            terminalReason: TurnResult.modelAPIErrorReason))]
+         .result(TurnResult(isError: true, subtype: "error", text: message, durationMs: durationMs, terminalReason: reason))]
     }
 
-    /// OpenCode's message as the user sees it, naming OpenCode.
+    /// The fixed message for the kind of error OpenCode reported (a limit, a refused sign-in or key, the model, a busy
+    /// or slow provider, anything else). OpenCode's own words are never shown: they can quote a key, an address or a reply.
     nonisolated static func userMessage(_ message: String) -> String {
-        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lowered = trimmed.lowercased()
-        if lowered.contains("free usage") || lowered.contains("free limit") || lowered.contains("free tier") {
-            return "OpenCode's free usage limit is reached for now. Try again later, pick another provider in Hyperglide Settings, or subscribe to OpenCode Go."
+        let text = message.lowercased()
+        func mentions(_ words: [String]) -> Bool { words.contains { text.contains($0) } }
+        /// A status code only as the whole message or right after "HTTP", "status" or "error", never digits inside an id.
+        func status(_ codes: [String]) -> Bool {
+            let pattern = #"(?:^\s*|\b(?:http(?:/[0-9.]+)?|status(?: code)?|error)[\s:]+)(?:"# + codes.joined(separator: "|")
+                + #")(?![0-9a-z])"#
+            return text.range(of: pattern, options: .regularExpression) != nil
         }
-        if lowered.contains("opencode") { return trimmed }
-        return "OpenCode: \(trimmed.isEmpty ? "the request failed." : trimmed)"
+        if mentions(["free usage", "free limit", "free tier"]) { return L10n.tr("opencode.error.free_limit") }
+        if mentions(["rate limit", "too many requests", "quota"]) || status(["429"]) {
+            return L10n.format("http.error.429", "OpenCode", "")
+        }
+        if mentions(["unauthorized", "forbidden", "invalid api key", "invalid_api_key", "authentication", "providerautherror"])
+            || status(["401", "403"]) {
+            return L10n.tr("opencode.error.auth")
+        }
+        if mentions(["model not found", "model_not_found", "modelnotfound", "unknown model", "no such model"]) {
+            return L10n.format("opencode.error.prefix", L10n.tr("opencode.error.check_model"))
+        }
+        if mentions(["overloaded", "unavailable", "busy"]) || status(["503", "529"]) { return L10n.format("http.error.529", "OpenCode") }
+        if mentions(["timeout", "timed out"]) || status(["504"]) { return L10n.tr("opencode.error.timed_out") }
+        return L10n.format("http.error.reported", "OpenCode", "")
     }
 
     /// The reply text for a turn in which the model only called a tool. It starts with "#", so the command
@@ -501,7 +622,7 @@ public final class OpenCodeSession: ClaudeSessioning {
     }
 
     nonisolated private static func isNotFound(_ error: Error) -> Bool {
-        if case let OpenCodeError.failed(message) = error { return message.hasPrefix("HTTP 404") }
+        if case let OpenCodeError.failed(message) = error { return message == "HTTP 404" }
         return false
     }
 
@@ -527,16 +648,23 @@ public final class OpenCodeSession: ClaudeSessioning {
     // MARK: HTTP
 
     private func post(_ server: OpenCodeServerProcess, path: String, body: [String: Any]) async throws -> [String: Any]? {
+        try await call(server, "POST", path: path, body: body)
+    }
+
+    private func call(_ server: OpenCodeServerProcess, _ method: String, path: String, body: [String: Any]? = nil,
+                      timeout: TimeInterval? = nil) async throws -> [String: Any]? {
         var request = URLRequest(url: URL(string: server.url.absoluteString + path)!)
-        request.httpMethod = "POST"
+        request.httpMethod = method
+        if let timeout { request.timeoutInterval = timeout }
         request.setValue(server.authorization, forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
         let (data, response) = try await urlSession.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            let text = String(decoding: data.prefix(300), as: UTF8.self)
-            throw OpenCodeError.failed("HTTP \(status)\(text.isEmpty ? "" : ": \(text)")")
+            throw OpenCodeError.failed("HTTP \(status)") // Its body can quote what was sent, or a key.
         }
         guard !data.isEmpty else { return nil }
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -577,50 +705,87 @@ public final class OpenCodeSession: ClaudeSessioning {
     // MARK: Settings helpers
 
     /// Runs one tiny turn through OpenCode and reports whether it worked and how fast (Settings' Test
-    /// button). Starts its own server, which it stops afterwards.
+    /// button). Starts its own server in a folder of its own, which it stops and removes afterwards.
     public static func testConnection(_ config: HTTPModelConfig) async -> ModelConnectionTest {
+        await testConnection(config, locate: { await OpenCodeCLI.resolve() }, supportDirectory: OpenCodeCLI.supportDirectory(),
+                             signInFile: OpenCodeCLI.signInFile(), timeout: .seconds(60))
+    }
+
+    /// `testConnection` with the CLI, its folders and the time limit replaceable (tests). The test's server runs in a new
+    /// folder under `supportDirectory`/probes (working folder, config, pid file): it never shares a pid file with the
+    /// conversation's server or another test, and stops nothing but its own process. Sign-ins stay where OpenCode keeps
+    /// them; nothing is copied. A cancel (also one before anything started) or the time limit ends the test; it returns
+    /// once its server is gone and its folder removed, or after `stopLimit`, leaving the folder until the server is gone.
+    /// A late reply changes nothing.
+    static func testConnection(_ config: HTTPModelConfig, locate: @escaping @Sendable () async -> String?,
+                               supportDirectory: URL, signInFile: URL, timeout: Duration,
+                               stopLimit: Duration = .seconds(5)) async -> ModelConnectionTest {
+        let cancelled = ModelConnectionTest(ok: false, firstTokenMs: nil, totalMs: nil,
+                                            message: L10n.format("http.error.cancelled", "OpenCode"))
+        guard !Task.isCancelled else { return cancelled }
         var probe = config
         probe.systemPrompt = "Reply with exactly the word: done"
         probe.exampleUser = ""
         probe.exampleReply = ""
-        let session = OpenCodeSession(configProvider: { probe })
+        let probes = supportDirectory.appendingPathComponent("probes", isDirectory: true)
+        await OpenCodeServerProcess.blocking { OpenCodeServerProcess.removeAbandonedProbes(in: probes) }
+        guard let folder = OpenCodeServerProcess.makeProbeFolder(in: probes) else {
+            return ModelConnectionTest(ok: false, firstTokenMs: nil, totalMs: nil, message: L10n.tr("opencode.error.not_started"))
+        }
+        let session = OpenCodeSession(configProvider: { probe }, locate: locate, supportDirectory: folder, signInFile: signInFile)
         let started = ContinuousClock.now
         var firstToken: Int?
-        let result: TurnResult? = await withCheckedContinuation { continuation in
-            var resumed = false
-            func finish(_ value: TurnResult?) {
-                guard !resumed else { return }
-                resumed = true
-                continuation.resume(returning: value)
-            }
-            session.eventHandler = { event in
-                switch event {
-                case .textDelta where firstToken == nil:
-                    firstToken = HTTPModelSession.milliseconds(started.duration(to: .now))
-                case let .result(result):
-                    finish(result)
-                default:
-                    break
+        let outcome = OpenCodeFirst<ProbeEnding>()
+        var timer: Task<Void, Never>?
+        let ending = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<ProbeEnding, Never>) in
+                guard outcome.wait(continuation) else { return } // Cancelled already: nothing is started.
+                session.eventHandler = { event in
+                    switch event {
+                    case .textDelta where firstToken == nil:
+                        firstToken = HTTPModelSession.milliseconds(started.duration(to: .now))
+                    case let .result(result):
+                        outcome.resolve(.result(result))
+                    default:
+                        break
+                    }
+                }
+                do {
+                    try session.send(text: "Say done.", imageJPEG: nil, priority: nil)
+                } catch {
+                    outcome.resolve(.result(TurnResult(isError: true, subtype: "error", text: (error as? LocalizedError)?.errorDescription)))
+                }
+                let seconds = "\(timeout.components.seconds)"
+                timer = Task { @MainActor in
+                    try? await Task.sleep(for: timeout)
+                    guard !Task.isCancelled else { return }
+                    outcome.resolve(.result(TurnResult(isError: true, subtype: "error",
+                                                      text: L10n.format("opencode.test.no_answer_within", seconds))))
                 }
             }
-            do {
-                try session.send(text: "Say done.", imageJPEG: nil, priority: nil)
-            } catch {
-                finish(TurnResult(isError: true, subtype: "error", text: (error as? LocalizedError)?.errorDescription))
-            }
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(60))
-                finish(TurnResult(isError: true, subtype: "error", text: "OpenCode didn't answer within 60 seconds."))
-            }
+        } onCancel: {
+            outcome.resolve(.cancelled)
         }
-        session.shutdown()
+        timer?.cancel()
+        session.eventHandler = nil
+        await session.shutdownAndWait(limit: stopLimit)
+        // Not while its server may still run (the wait gave up, or the server was let go when it was lost): the folder
+        // and its pid file go once that is over.
+        OpenCodeServerProcess.removeProbeFolder(folder)
         let total = HTTPModelSession.milliseconds(started.duration(to: .now))
-        guard let result, !result.isError else {
+        guard case let .result(result) = ending else { return cancelled }
+        guard !result.isError else {
             return ModelConnectionTest(ok: false, firstTokenMs: firstToken, totalMs: total,
-                                       message: result?.text ?? "OpenCode didn't answer.")
+                                       message: result.text ?? L10n.format("http.error.reported", "OpenCode", ""))
         }
         let seconds = String(format: "%.1f", Double(firstToken ?? total) / 1000)
         return ModelConnectionTest(ok: true, firstTokenMs: firstToken, totalMs: total,
-                                   message: "Works: first reply after \(seconds) s (includes starting OpenCode).")
+                                   message: L10n.format("opencode.test.works", seconds))
+    }
+
+    /// How a connection test ended: its turn's result (or the time limit's), or a cancel.
+    private enum ProbeEnding: Sendable {
+        case result(TurnResult)
+        case cancelled
     }
 }

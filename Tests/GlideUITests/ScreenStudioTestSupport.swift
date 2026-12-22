@@ -24,6 +24,8 @@ final class FakeScreenStudioServer: ScreenStudioHTTPTransport, @unchecked Sendab
     var elapsedMs: Int? = nil
     var markerCount = 0
     var isCaptureOpen = false
+    /// Sent as `recordingId` only when set; the modelled Screen Studio 4.2.1 state has no such field.
+    var recordingId: Any? = nil
     let privateWindowTitle = "Bank - saldo konta 12 345 zł"
 
     // Observations
@@ -103,7 +105,7 @@ final class FakeScreenStudioServer: ScreenStudioHTTPTransport, @unchecked Sendab
             let payload: Any
             switch name {
             case "recording_get_state":
-                payload = [
+                var state: [String: Any] = [
                     "state": phase, "isCaptureOpen": isCaptureOpen, "elapsedMs": elapsedMs.map { $0 as Any } ?? NSNull(),
                     "markerCount": markerCount, "systemAudio": "all",
                     "devices": [
@@ -117,6 +119,8 @@ final class FakeScreenStudioServer: ScreenStudioHTTPTransport, @unchecked Sendab
                         "externalDevices": [Any](),
                     ],
                 ]
+                if let recordingId { state["recordingId"] = recordingId }
+                payload = state
             case "app_permissions_get":
                 payload = permissions
             case "recording_start":

@@ -2,11 +2,13 @@ import AppKit
 import GlideCore
 
 extension HTTPModelConfig {
-    /// CLI providers use stdio. Their placeholder URL is never contacted.
+    /// CLI providers use stdio. Their placeholder URL is never contacted. The address is printed without
+    /// user name, password, query or fragment (`redactedBaseURL`): an address saved before those were refused
+    /// may still carry a secret.
     var debugProvider: String {
         switch backend {
         case .codex, .openCode, .claudeCode: return providerName
-        default: return "\(providerName) (\(baseURL.absoluteString))"
+        default: return "\(providerName) (\(redactedBaseURL))"
         }
     }
 }
@@ -22,14 +24,18 @@ struct DebugOptions {
     var modelID: String?
     /// `--base-url <url>`: replaces the provider's base URL for API models.
     var baseURL: URL?
-    /// Set when `--base-url` was given but isn't an http(s) URL.
+    /// Set when `--base-url` was given but `AppSettings.parseBaseURL` refuses it. The value isn't repeated:
+    /// it may hold a password, a token in the query or another secret.
     var problem: String?
 
     init(arguments: [String]) {
         modelID = Self.value(after: "--model", in: arguments)
         if let raw = Self.value(after: "--base-url", in: arguments) {
             baseURL = AppSettings.parseBaseURL(raw)
-            if baseURL == nil { problem = "--base-url needs an http:// or https:// URL, got \(raw)" }
+            if baseURL == nil {
+                problem = "--base-url needs an http:// or https:// URL with only a host, port and path "
+                    + "(no user name, password, query or fragment)"
+            }
         }
     }
 
@@ -268,6 +274,19 @@ enum TaskRunner {
     }
 }
 
+/// What the diagnostic run prints for an action. `Action.shortDescription` shows the text of `type`, `set`
+/// and `key`, which the executor may have hidden or refused, so those print only the executor's description.
+enum ActionLogLine {
+    static func performed(_ action: Action, description: String) -> String {
+        if let kind = action.textEntryKind { return "\(kind)  (\(description))" }
+        return action.shortDescription + (description == action.shortDescription ? "" : "  (\(description))")
+    }
+
+    static func failed(_ action: Action, error: String) -> String {
+        "FAILED \(action.textEntryKind ?? action.shortDescription): \(error)"
+    }
+}
+
 /// Forwards to the real executor and prints each action as it is performed (and failures and `say`).
 @MainActor
 private final class PrintingExecutorProxy: ActionExecuting, ActionExecutorDelegate {
@@ -290,6 +309,7 @@ private final class PrintingExecutorProxy: ActionExecuting, ActionExecutorDelega
     func drain() async { await inner.drain() }
     func cancelAll() { inner.cancelAll() }
     func takeFeedback() -> [String] { inner.takeFeedback() }
+    func taskEnded() { inner.taskEnded() }
 
     private var elapsed: String {
         String(format: "%6d ms  ", (DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
@@ -297,12 +317,12 @@ private final class PrintingExecutorProxy: ActionExecuting, ActionExecutorDelega
 
     func executorWillPerform(_ action: Action, description: String) {
         performed += 1
-        print(elapsed + action.shortDescription + (description == action.shortDescription ? "" : "  (\(description))"))
+        print(elapsed + ActionLogLine.performed(action, description: description))
         delegate?.executorWillPerform(action, description: description)
     }
 
     func executorDidFail(_ action: Action, error: String) {
-        print(elapsed + "FAILED \(action.shortDescription): \(error)")
+        print(elapsed + ActionLogLine.failed(action, error: error))
         delegate?.executorDidFail(action, error: error)
     }
 

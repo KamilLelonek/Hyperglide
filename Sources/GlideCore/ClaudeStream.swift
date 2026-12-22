@@ -25,6 +25,9 @@ public struct TurnResult: Sendable, Equatable {
     /// `terminalReason` of a reply that stopped at the output limit in the middle of a line: that last
     /// line is cut off and must not run.
     public static let outputLimitReason = "max_tokens"
+    /// `terminalReason` of a failed Anthropic API turn refused because Opus 5.6 requires 30-day data
+    /// retention. Its `text` is already a complete message naming the reason and Opus 5.5.
+    public static let dataRetentionRefusalReason = "data_retention_required"
 
     public init(isError: Bool, subtype: String, text: String? = nil, durationMs: Int? = nil,
                 apiDurationMs: Int? = nil, costUSD: Double? = nil, inputTokens: Int? = nil,

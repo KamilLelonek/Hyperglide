@@ -54,7 +54,8 @@ final class AnalyzerSpeechEngine: LiveSpeechEngine {
     /// An engine for `locale`, or nil when SpeechAnalyzer can't serve it right now: no transcriber for
     /// the language, or its model isn't installed yet. In that case the model starts downloading in the
     /// background (for next time) unless `waitForModel` is set, which waits for the download and throws
-    /// a `SpeechListenerError` if it fails.
+    /// a `SpeechListenerError` if it fails. Also throws, rather than returning nil, for an installed model with no audio
+    /// format and for an asset state this build doesn't know: those aren't a missing language.
     static func make(locale: Locale, waitForModel: Bool) async throws -> AnalyzerSpeechEngine? {
         guard SpeechTranscriber.isAvailable,
               let supported = await SpeechLocaleSupport.shared.resolve(locale, {
@@ -78,14 +79,19 @@ final class AnalyzerSpeechEngine: LiveSpeechEngine {
                 throw SpeechListenerError.speechModelUnavailable(language: language, detail: error.localizedDescription)
             }
         @unknown default:
-            return nil
+            // A state this build doesn't know is no proof the language is unsupported: no other engine (R6).
+            throw SpeechListenerError.recognizerUnavailable(language: displayName(of: supported))
         }
 
-        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [probe]) else { return nil }
+        // The model is installed: no format for it is a failure, not a missing language, so no other engine (R6).
+        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [probe]) else {
+            throw SpeechListenerError.recognizerUnavailable(language: displayName(of: supported))
+        }
         let (stream, continuation) = AsyncStream.makeStream(of: AnalyzerInput.self, bufferingPolicy: .unbounded)
         let engine = AnalyzerSpeechEngine(locale: supported, format: format,
                                           feeder: AnalyzerFeeder(format: format, continuation: continuation))
-        // The first analyzer is started before listening begins, so a failure falls back to SFSpeechRecognizer.
+        // The first analyzer is started before listening begins, so a failure ends the attempt before any audio:
+        // `SpeechEnvironment` doesn't move it to SFSpeechRecognizer, which may use Apple's servers (R6).
         let transcriber = makeTranscriber(locale: supported)
         let analyzer = SpeechAnalyzer(modules: [transcriber], options: options)
         try await analyzer.prepareToAnalyze(in: format)
@@ -99,6 +105,10 @@ final class AnalyzerSpeechEngine: LiveSpeechEngine {
         engine.analyzer = analyzer
         log.info("SpeechAnalyzer live transcription for \(supported.identifier, privacy: .public)")
         return engine
+    }
+
+    private static func displayName(of locale: Locale) -> String {
+        Locale.current.localizedString(forIdentifier: locale.identifier) ?? locale.identifier
     }
 
     /// Volatile results as the audio arrives (fast, then revised), on-device.
@@ -151,14 +161,33 @@ final class AnalyzerSpeechEngine: LiveSpeechEngine {
         readResults(of: transcriber, generation: generation)
         let format = self.format
         Task { [weak self] in
+            // Queued audio waits in `stream` even after its feeder finished: an utterance replaced, an engine ended or
+            // gone before or during the preparation never starts reading it.
+            guard Self.stillWanted(self, generation: generation) else { return }
             do {
                 try await analyzer.prepareToAnalyze(in: format)
+                guard Self.stillWanted(self, generation: generation) else {
+                    // `end` or the next utterance cancelled it already; nobody did if the engine is gone.
+                    if self == nil { await analyzer.cancelAndFinishNow() }
+                    return
+                }
                 try await analyzer.start(inputSequence: stream)
             } catch {
                 guard self?.generation == generation else { return }
                 self?.failIfRunning(L10n.format("speech.error.stopped", error.localizedDescription))
             }
         }
+    }
+
+    /// Whether an utterance's analyzer may start reading its audio: only while its engine exists, hasn't ended and is
+    /// still on that utterance (`generation`).
+    nonisolated static func mayStartAnalyzer(ownerAlive: Bool, ended: Bool, startedFor generation: Int, current: Int) -> Bool {
+        ownerAlive && !ended && generation == current
+    }
+
+    private static func stillWanted(_ engine: AnalyzerSpeechEngine?, generation: Int) -> Bool {
+        mayStartAnalyzer(ownerAlive: engine != nil, ended: engine?.ended ?? true, startedFor: generation,
+                         current: engine?.generation ?? generation)
     }
 
     func end() {

@@ -6,6 +6,7 @@ import GlideCore
 /// provider-specific controls (`UIProviderSetup` or Claude CLI), and explicit Save / Use model actions.
 struct AIProviderDetailView: View {
     @ObservedObject var center: AIProviderCenterState
+    @ObservedObject var providerState: UIProviderSetupState
     let entry: ProviderCatalogEntry
     var compact: Bool = false
     let onBack: () -> Void
@@ -29,11 +30,6 @@ struct AIProviderDetailView: View {
             actionsSection
         }
         .settingsForm()
-        .onAppear {
-            if entry.isClaude && center.claude.status == nil && !center.claude.isChecking {
-                center.claude.recheck()
-            }
-        }
     }
 
     private var headerSection: some View {
@@ -43,17 +39,67 @@ struct AIProviderDetailView: View {
                     backButton
                     providerTitleCluster
                     Spacer(minLength: 8)
-                    SettingsBadgePill(text: rowStatus.badgeText, tone: rowStatus.tone)
+                    statusPill
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         backButton
                         Spacer(minLength: 8)
-                        SettingsBadgePill(text: rowStatus.badgeText, tone: rowStatus.tone)
+                        statusPill
                     }
                     providerTitleCluster
                 }
             }
+        }
+    }
+
+    private var detailHeaderStatus: (text: String, tone: SettingsBadgeTone, isActiveBadge: Bool) {
+        if let preset = entry.preset, UIProviderSetupState.needsCurrentList(preset) {
+            let availability = providerState.localModelAvailability(for: preset, settings: center.draftSettings)
+            let listFailure = providerState.listFailure
+            switch availability {
+            case .loading:
+                return (l10n.tr("provider.detail.status.checking"), .neutral, false)
+            case .serverUnavailable:
+                switch listFailure {
+                case .accessDenied:
+                    return (l10n.tr("provider.detail.status.access_denied"), .warning, false)
+                case .notFound:
+                    return (l10n.tr("provider.detail.status.list_unavailable"), .warning, false)
+                case .other, .none:
+                    return (l10n.tr("provider.detail.status.unavailable"), .warning, false)
+                }
+            case .emptyList:
+                return (l10n.tr("provider.detail.status.empty_list"), .warning, false)
+            case .noModelSelected:
+                return (l10n.tr("provider.detail.status.no_model"), .warning, false)
+            case .modelMissing:
+                return (l10n.tr("provider.detail.status.model_missing"), .warning, false)
+            case .confirmed:
+                return (l10n.tr("provider.detail.status.test_passed"), .positive, false)
+            case .listed:
+                if center.isInspectingActiveProvider && !center.hasUnsavedChanges {
+                    return (l10n.tr("provider.status.active"), .positive, true)
+                }
+                return (l10n.tr("provider.detail.status.listed"), .neutral, false)
+            case .notChecked:
+                if listFailure == .accessDenied {
+                    return (l10n.tr("provider.detail.status.access_denied"), .warning, false)
+                }
+                return (rowStatus.badgeText, rowStatus.tone, center.isInspectingActiveProvider && rowStatus.tone != .warning)
+            }
+        }
+        return (rowStatus.badgeText, rowStatus.tone, center.isInspectingActiveProvider && rowStatus.tone != .warning)
+    }
+
+    @ViewBuilder
+    private var statusPill: some View {
+        let headerStatus = detailHeaderStatus
+        let pill = SettingsBadgePill(text: headerStatus.text, tone: headerStatus.tone)
+        if headerStatus.tone == .warning || center.draftCommitIssue != nil {
+            pill.accessibilityValue(l10n.tr("provider.a11y.needs_repair"))
+        } else {
+            pill
         }
     }
 
@@ -72,6 +118,17 @@ struct AIProviderDetailView: View {
         .accessibilityHint(l10n.tr("provider.detail.back_hint"))
     }
 
+    private var providerTitleSubtitle: String? {
+        let showActiveHint = center.isInspectingActiveProvider && !detailHeaderStatus.isActiveBadge
+        if entry.path == .openCode {
+            return showActiveHint ? l10n.tr("provider.center.active_connection") : nil
+        }
+        if showActiveHint {
+            return "\(entry.path.title) · \(l10n.tr("provider.center.active_connection"))"
+        }
+        return entry.path.title
+    }
+
     private var providerTitleCluster: some View {
         HStack(spacing: 9) {
             Image(systemName: entry.systemImage)
@@ -85,44 +142,59 @@ struct AIProviderDetailView: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(SettingsTheme.ink)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(entry.path.title)
-                    .font(.system(size: 11))
-                    .foregroundStyle(SettingsTheme.inkSecondary)
+                if let subtitle = providerTitleSubtitle {
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(SettingsTheme.inkSecondary)
+                }
             }
         }
         .accessibilityElement(children: .combine)
     }
 
+    @ViewBuilder
     private var overviewSection: some View {
-        Section {
-            LabeledContent(l10n.tr("settings.ai.provider")) {
-                Text(entry.localizedTitle)
-                    .foregroundStyle(.primary)
-            }
-            LabeledContent(l10n.tr("settings.ai.model")) {
-                Text(modelName.isEmpty ? l10n.tr("model.none_chosen") : modelName)
-                    .foregroundStyle(modelName.isEmpty ? .secondary : .primary)
-            }
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: imageSummary.systemImage)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(imageTone.foreground)
-                    .frame(width: 22, height: 22)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(l10n.tr("provider.ui.image_input"))
-                            .font(.system(size: 12.5, weight: .medium))
-                        SettingsBadgePill(text: imageSummary.title, tone: imageTone)
-                    }
-                    Text(imageSummary.detail)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+        if let preset = entry.preset, UIProviderSetupState.needsCurrentList(preset) {
+            if providerState.localModelAvailability(for: preset, settings: center.draftSettings).message(presetID: preset.id) == nil {
+                Section {
+                    imageSupportRow
                 }
             }
-            .accessibilityElement(children: .combine)
+        } else {
+            Section {
+                LabeledContent(l10n.tr("settings.ai.provider")) {
+                    Text(entry.localizedTitle)
+                        .foregroundStyle(.primary)
+                }
+                LabeledContent(l10n.tr("settings.ai.model")) {
+                    Text(modelName.isEmpty ? l10n.tr("model.none_chosen") : modelName)
+                        .foregroundStyle(modelName.isEmpty ? .secondary : .primary)
+                }
+                imageSupportRow
+            }
         }
+    }
+
+    private var imageSupportRow: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: imageSummary.systemImage)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(imageTone.foreground)
+                .frame(width: 22, height: 22)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(l10n.tr("provider.ui.image_input"))
+                        .font(.system(size: 12.5, weight: .medium))
+                    SettingsBadgePill(text: imageSummary.title, tone: imageTone)
+                }
+                Text(imageSummary.detail)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private var imageTone: SettingsBadgeTone {
@@ -141,8 +213,9 @@ struct AIProviderDetailView: View {
                     preset: preset,
                     settings: center.draftSettings,
                     keys: center.keys,
-                    state: center.providerState,
-                    compact: compact
+                    state: providerState,
+                    compact: compact,
+                    onUseOpenAIAPI: { center.inspectProvider(ModelPreset.openai.id) }
                 )
                 effortPickerRow
             } header: {
@@ -176,8 +249,10 @@ struct AIProviderDetailView: View {
                     prompt: Text(l10n.tr("settings.ai.cli_path.auto"))
                 )
                 .font(.system(size: 12, design: .monospaced))
-                .onSubmit { center.claude.recheck() }
-                if !center.claude.isReady {
+                if !center.claude.isChecking,
+                   let status = center.claude.currentStatus,
+                   status.isInstalled,
+                   !status.loggedIn {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(l10n.tr("settings.ai.cli_signin_hint"))
                             .font(.system(size: 11.5))
@@ -212,11 +287,12 @@ struct AIProviderDetailView: View {
 
     private var actionsSection: some View {
         Section {
-            if let error = center.saveError {
+            if let error = displayedActionError {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(l10n.format("provider.a11y.repair_needed", error))
             }
 
             ViewThatFits(in: .horizontal) {
@@ -253,25 +329,42 @@ struct AIProviderDetailView: View {
     private var actionButtons: some View {
         if center.isInspectingActiveProvider {
             Button(l10n.tr("provider.detail.save_and_use")) {
-                _ = center.saveAndActivate()
+                runSave { center.saveAndActivate() }
             }
             .buttonStyle(.borderedProminent)
             .tint(Color.uiAccent)
-            .disabled(!center.canActivateInspectedProvider || !center.hasUnsavedChanges)
+            .disabled(!center.canCommitInspectedProvider || !center.hasUnsavedChanges || center.draftCommitIssue != nil)
         } else {
             Button(l10n.tr("provider.detail.save_only")) {
-                _ = center.saveConfiguration()
+                runSave { center.saveConfiguration() }
             }
             .buttonStyle(.bordered)
-            .disabled(!center.hasUnsavedChanges || !center.hasValidDraftBaseURL)
+            .disabled(!center.hasUnsavedChanges || !center.hasValidDraftBaseURL || center.draftCommitIssue != nil)
 
             Button(l10n.tr("onboarding.ai.use_model")) {
-                _ = center.saveAndActivate()
+                runSave { center.saveAndActivate() }
             }
             .buttonStyle(.borderedProminent)
             .tint(Color.uiAccent)
-            .disabled(!center.canActivateInspectedProvider)
+            .disabled(!center.canActivateInspectedProvider || center.draftCommitIssue(activating: true) != nil)
         }
+    }
+
+    private func runSave(_ action: () -> Bool) {
+        if !action(), let error = center.saveError, !error.isEmpty {
+            AccessibilityNotification.Announcement(error).post()
+        }
+    }
+
+    private var displayedActionError: String? {
+        if let saveError = center.saveError { return saveError }
+        guard let issue = center.draftCommitIssue else { return nil }
+        let message = issue.message
+        if let preset = entry.preset,
+           UIProviderSetup.inlineLocalMessage(for: preset, settings: center.draftSettings, state: providerState) == message {
+            return nil
+        }
+        return message
     }
 
     private var claudeChoices: [ModelChoice] {

@@ -251,31 +251,142 @@ final class UIPermissionMonitor: ObservableObject {
 
 // MARK: - Claude Code status
 
-/// Fetches `ClaudeStatus` on demand; a newer check supersedes one in flight.
+/// Fetches `ClaudeStatus` on demand, for one path at a time; a newer check supersedes one in flight.
+///
+/// A result belongs to the path it was checked for (`checkedPath`): only a finished check of the path being edited
+/// (`currentPath`, set by the window's state) is shown or makes it ready. Views: `recheck()` is a check nobody asked
+/// for (a window or card opening, Return in the field) and runs only where `mayCheckWithoutAsking` allows (the saved
+/// path); the Re-check button calls `recheckAsked()`. `needsAskedCheck`: only Re-check will check the path typed.
 @MainActor
 final class UIClaudeStatusModel: ObservableObject {
     @Published private(set) var status: ClaudeStatus?
     @Published private(set) var isChecking = false
+    /// The path `status` belongs to (`normalized`, "" = found automatically); nil without a result.
+    @Published private(set) var checkedPath: String?
 
-    private let fetch: () async -> ClaudeStatus
+    var currentPath: @MainActor () -> String = { "" }
+    var mayCheckWithoutAsking: @MainActor (String) -> Bool = { _ in true }
+
+    private let check: (String) async -> ClaudeStatus
     private var task: Task<Void, Never>?
+    private var checkingPath: String?
+    /// Only the check started last may store its result, whatever a dropped one answers later.
+    private var generation: UInt64 = 0
 
+    /// A check that doesn't look at the path (test doubles, previews).
     init(fetch: @escaping () async -> ClaudeStatus) {
-        self.fetch = fetch
+        self.check = { _ in await fetch() }
     }
 
-    var isReady: Bool { status.map { $0.isInstalled && $0.loggedIn } ?? false }
+    init(check: @escaping (String) async -> ClaudeStatus) {
+        self.check = check
+    }
+
+    nonisolated static func normalized(_ path: String) -> String {
+        path.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var path: String { Self.normalized(currentPath()) }
+
+    var currentStatus: ClaudeStatus? { status(for: currentPath()) }
+
+    func status(for path: String) -> ClaudeStatus? {
+        guard let status, checkedPath == Self.normalized(path) else { return nil }
+        return status
+    }
+
+    var isReady: Bool { isReady(for: currentPath()) }
+
+    func isReady(for path: String) -> Bool {
+        guard !isChecking, let status = status(for: path) else { return false }
+        return status.isInstalled && status.loggedIn
+    }
+
+    var needsAskedCheck: Bool {
+        !isChecking && currentStatus == nil && !mayCheckWithoutAsking(path)
+    }
 
     func recheck() {
+        let path = self.path
+        guard mayCheckWithoutAsking(path) else { return } // A path just typed never runs in the background.
+        start(path)
+    }
+
+    func recheckAsked() {
+        start(path)
+    }
+
+    /// The path being edited changed: what belongs to another path goes, its check stops, nothing new starts.
+    func pathDidChange() {
+        let path = self.path
+        if isChecking ? checkingPath == path : checkedPath == path { return }
+        reset()
+    }
+
+    /// Stops this model's own check, if one runs (another card or service, Skip, discard); a finished result stays.
+    func cancelCheck() {
+        if isChecking { reset() }
+    }
+
+    /// Drops the result and stops this model's own check (section switch, window closing).
+    func reset() {
+        generation &+= 1
         task?.cancel()
+        task = nil
+        checkingPath = nil
+        if isChecking { isChecking = false }
+        if status != nil { status = nil }
+        if checkedPath != nil { checkedPath = nil }
+    }
+
+    private func start(_ path: String) {
+        reset() // The previous answer isn't shown, or counted, while the new one is awaited.
+        let ticket = generation
+        checkingPath = path
         isChecking = true
         task = Task { @MainActor [weak self] in
-            guard let fetch = self?.fetch else { return }
-            let result = await fetch()
-            guard let self, !Task.isCancelled else { return }
-            self.status = result
-            self.isChecking = false
+            // Stopped, superseded or another path before it began: nothing is looked up or run.
+            guard !Task.isCancelled, self?.generation == ticket, self?.path == path, let check = self?.check else {
+                self?.settle(ticket, path: path, with: nil)
+                return
+            }
+            let result = await check(path)
+            self?.settle(ticket, path: path, with: Task.isCancelled ? nil : result)
         }
+    }
+
+    /// Ends the check `ticket` started while it is still this model's own: never left shown as running, and a
+    /// result kept only while the path being edited is still the one it was started for (read live: another
+    /// window's change may not have reached `pathDidChange` yet).
+    private func settle(_ ticket: UInt64, path: String, with result: ClaudeStatus?) {
+        guard generation == ticket else { return } // A newer check, or a reset, owns the state.
+        let samePath = self.path == path
+        task = nil
+        checkingPath = nil
+        isChecking = false
+        guard let result, samePath else { return }
+        status = result
+        checkedPath = path
+    }
+
+    /// The version as shown: digits and dots with an optional short suffix, never other text from `--version`.
+    static func displayVersion(_ status: ClaudeStatus) -> String? {
+        guard let version = status.version, version.count <= 32,
+              version.range(of: #"^\d+(\.\d+){0,3}([-+][0-9A-Za-z.]{1,16})?$"#, options: .regularExpression) != nil
+        else { return nil }
+        return version
+    }
+
+    /// The sign-in as shown: a known kind only, never a method name the CLI reported.
+    static func signInSummary(_ status: ClaudeStatus) -> String {
+        let method = (status.authMethod ?? "").lowercased()
+        if method.contains("claude.ai") || method.contains("claudeai") || method.contains("oauth")
+            || method.contains("subscription") {
+            return L10n.tr("claude.signin.claude_ai")
+        }
+        if method.contains("api") { return L10n.tr("claude.signin.api_key") }
+        if method.contains("console") { return L10n.tr("claude.signin.console") }
+        return L10n.tr("settings.claude.signed_in")
     }
 }
 

@@ -28,6 +28,7 @@ struct CommandPanelView: View {
     /// The column of names in the history: the app's name on one line.
     static let historyNameWidth: CGFloat = 68
     static let replyMaxHeight: CGFloat = 220
+    static let confirmMaxHeight: CGFloat = 240
     static let historyMaxHeight: CGFloat = 320
     static let maxHeightFraction: CGFloat = 0.6
 
@@ -49,6 +50,15 @@ struct CommandPanelView: View {
     var body: some View {
         let surface = model.surface
         let radius = Self.radius(for: surface)
+        let showsModelChecking = model.checkingModelID != nil
+            && !model.phase.isBusy
+            && model.confirmation == nil
+            && model.appleSpeechRequestID == nil
+            && model.clipStatus == nil
+            && !(model.isListening && model.isPushToTalkSession)
+        let showsSheetBelowChecking = !model.usesHybridCard && model.sheetIsVisible
+            && model.surface != .typing
+            && (model.surface != .finished || model.latestReply != nil)
         VStack(spacing: 0) {
             if model.usesHybridCard && model.latestReply != nil {
                 HybridCommandBar(model: model, controlHeight: controlHeight)
@@ -59,16 +69,22 @@ struct CommandPanelView: View {
             // Both layouts must own the same field. Otherwise the outgoing row can steal keyboard focus.
             CommandBarRows(model: model, meter: meter)
                 .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { controlHeight = $0 }
-            if model.usesHybridCard, let hint = model.setupHint,
-               !model.phase.isBusy, !model.isListening, model.confirmation == nil, model.clipStatus == nil {
+            if showsModelChecking, let checkingID = model.checkingModelID {
+                CommandBarModelCheckingRow(modelID: checkingID, onCancel: model.onCancelModelSelection)
+                    .padding(.bottom, showsSheetBelowChecking ? CommandPanelView.sheetSpacing : CommandPanelView.sheetBottom)
+                    .transition(.identity)
+            }
+            if model.usesHybridCard, model.checkingModelID == nil, let hint = model.setupHint,
+               !model.phase.isBusy, !model.isListening, model.confirmation == nil,
+               model.appleSpeechRequestID == nil, model.clipStatus == nil {
                 CommandBarHint(text: hint, actionTitle: model.setupHintActionTitle,
                                actionHintKey: model.setupHintActionHintKey, onAction: model.onSetupHintAction)
                     .padding(.bottom, CommandPanelView.sheetBottom)
-                    .transition(.opacity.animation(reduceMotion ? .linear(duration: 0.1) : .easeOut(duration: 0.16)))
+                    .transition(.identity)
             }
             if !model.usesHybridCard && model.sheetIsVisible {
                 CommandBarSheet(model: model, meter: meter)
-                    .transition(.opacity.animation(reduceMotion ? .linear(duration: 0.1) : .easeOut(duration: 0.16)))
+                    .transition(.identity)
             }
         }
         .frame(width: model.width)
@@ -221,7 +237,7 @@ private struct CommandBarRestingRow: View {
 
     var body: some View {
         CommandBarRow(model: model, height: CommandPanelView.restingSize.height,
-                      glyph: model.newThreadNotice ? .check : (model.setupHint != nil ? .ring : .ember),
+                      glyph: model.newThreadNotice ? .check : (model.setupHint != nil && model.checkingModelID == nil ? .ring : .ember),
                       allowsMinimize: true, trailingPadding: 6) {
             Text(model.newThreadNotice ? l10n.tr("bar.resting.new_thread") : (model.hybridBar ? l10n.tr("bar.resting.talk_or_type") : Brand.name))
                 .font(.system(size: (model.hybridBar || model.newThreadNotice) ? 13 : 11,
@@ -817,6 +833,7 @@ private struct CommandBarElapsed: View {
 private struct CommandBarButtonStyle: ButtonStyle {
     let prominent: Bool
     var hovered = false
+    @Environment(\.isEnabled) private var isEnabled
     private static let prominentText = Color(nsColor: OverlayDrawing.legibleTextColor(on: Brand.accent))
 
     func makeBody(configuration: Configuration) -> some View {
@@ -824,16 +841,16 @@ private struct CommandBarButtonStyle: ButtonStyle {
             .font(.system(size: 13, weight: prominent ? .semibold : .medium))
             .padding(.horizontal, 12)
             .frame(height: 28)
-            .foregroundStyle(prominent ? Self.prominentText : Color.primary)
+            .foregroundStyle(!isEnabled ? Color.secondary : (prominent ? Self.prominentText : Color.primary))
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(prominent ? Color.uiAccent : Color.primary.opacity(hovered ? 0.13 : 0.07))
+                    .fill(!isEnabled ? Color.primary.opacity(0.05) : (prominent ? Color.uiAccent : Color.primary.opacity(hovered ? 0.13 : 0.07)))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.white.opacity(prominent && hovered ? 0.08 : 0))
+                    .fill(Color.white.opacity(isEnabled && prominent && hovered ? 0.08 : 0))
             )
-            .opacity(configuration.isPressed ? 0.75 : 1)
+            .opacity(!isEnabled ? 0.65 : (configuration.isPressed ? 0.75 : 1))
             .contentShape(Rectangle())
     }
 }
@@ -851,6 +868,7 @@ private struct CommandBarTextButton: View {
                     Text(title)
                     if let key {
                         Text(key).font(.system(size: 11)).opacity(0.55)
+                            .accessibilityHidden(true)
                     }
                 }
             }
@@ -871,24 +889,51 @@ private struct CommandBarSheet: View {
             if model.showsHistory {
                 VStack(alignment: .leading, spacing: CommandPanelView.sheetSpacing) {
                     CommandBarHistory(model: model)
-                    if let hint = model.setupHint {
+                    if model.checkingModelID == nil, let hint = model.setupHint {
                         CommandBarHint(text: hint, actionTitle: model.setupHintActionTitle,
                                        actionHintKey: model.setupHintActionHintKey, onAction: model.onSetupHintAction)
+                            .transition(.identity)
                     }
                 }
                 .padding(.bottom, CommandPanelView.conversationBottom)
             } else {
                 switch model.surface {
                 case .typing:
-                    if let hint = model.setupHint {
+                    if model.checkingModelID == nil, let hint = model.setupHint {
                         CommandBarHint(text: hint, actionTitle: model.setupHintActionTitle,
                                        actionHintKey: model.setupHintActionHintKey, onAction: model.onSetupHintAction)
                             .padding(.bottom, CommandPanelView.sheetBottom)
+                            .transition(.identity)
                     }
                 case .confirming:
-                    if let question = model.confirmation {
+                    if let requestID = model.appleSpeechRequestID {
+                        CommandBarAppleSpeechConsentCard(
+                            requestID: requestID,
+                            attemptRefused: model.appleSpeechAttemptRefused,
+                            onAnswer: model.onAppleSpeechAnswer
+                        )
+                        .id(requestID)
+                        .transition(.identity)
+                    } else if let question = model.confirmation {
+                        let confirmationID = model.confirmationID ?? UUID()
                         VStack(spacing: 0) {
-                            CommandBarConfirm(question: question, showsKeys: model.panelIsKey) { model.onConfirm($0) }
+                            CommandBarConfirm(
+                                confirmationID: confirmationID,
+                                question: question,
+                                showsEscapeKey: model.panelIsKey,
+                                showsReturnKey: model.panelIsKey && model.input.isEmpty,
+                                attemptRefused: model.confirmationAttemptRefused,
+                                privateInCapture: model.confirmationPrivateInCapture,
+                                maxCardHeight: model.maxCardHeight,
+                                onAnswer: { id, approved in
+                                    if model.confirmationID != nil {
+                                        model.onConfirmAnswer(id, approved)
+                                    } else {
+                                        model.onConfirm(approved)
+                                    }
+                                }
+                            )
+                            .id(confirmationID)
                             if model.panelIsKey {
                                 // Typed words answer the card as a steer (it declines, then sends them).
                                 CommandBarFieldRow(model: model, meter: meter, glyph: .none,
@@ -896,13 +941,11 @@ private struct CommandBarSheet: View {
                                                    isFirst: false)
                             }
                         }
+                        .transition(.identity)
                     }
                 case .error:
                     if let message = model.newestError {
-                        CommandBarErrorBody(message: message,
-                                            retryInstruction: model.retryInstruction,
-                                            onRetry: { model.onRetry() },
-                                            onSettings: { model.onSettings() })
+                        CommandBarErrorBody(model: model, message: message)
                     }
                 case .listening, .transcribing:
                     if let message = model.voiceReply {
@@ -923,14 +966,15 @@ private struct CommandBarSheet: View {
                         .padding(.top, model.isPushToTalkSession ? 6 : 0)
                     }
                 default:
-                    if model.latestReply != nil || (model.surface == .finished && model.setupHint != nil) {
+                    if model.latestReply != nil || (model.surface == .finished && model.setupHint != nil && model.checkingModelID == nil) {
                         VStack(alignment: .leading, spacing: CommandPanelView.sheetSpacing) {
                             if let reply = model.latestReply {
                                 CommandBarReply(message: reply, isClip: model.outcome == .described)
                             }
-                            if model.surface == .finished, let hint = model.setupHint {
+                            if model.surface == .finished, model.checkingModelID == nil, let hint = model.setupHint {
                                 CommandBarHint(text: hint, actionTitle: model.setupHintActionTitle,
                                                actionHintKey: model.setupHintActionHintKey, onAction: model.onSetupHintAction)
+                                    .transition(.identity)
                             }
                         }
                         .padding(.bottom, CommandPanelView.sheetBottom)
@@ -941,6 +985,34 @@ private struct CommandBarSheet: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(CommandPanelDragArea(onClick: { model.onRowClicked() }, onDragStarted: { model.onDragStarted() },
                                          onDragEnded: { model.onDragEnded() }))
+    }
+}
+
+private struct CommandBarModelCheckingRow: View {
+    let modelID: String
+    let onCancel: () -> Void
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    var body: some View {
+        HStack(spacing: CommandPanelView.controlGap) {
+            ProgressView()
+                .controlSize(.small)
+                .frame(width: CommandPanelView.glyphWidth)
+                .padding(.leading, CommandPanelView.leadingPadding)
+                .accessibilityHidden(true)
+            Text(l10n.tr("settings.claude.checking"))
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            CommandBarTextButton(title: l10n.tr("provider.key.cancel"), prominent: false, action: onCancel)
+                .fixedSize()
+                .accessibilityLabel(l10n.tr("provider.key.cancel"))
+                .accessibilityHint(l10n.format("bar.model.cancel_a11y_hint", ModelChoice.displayName(for: modelID)))
+        }
+        .padding(.trailing, CommandPanelView.buttonRowTrailing)
+        .padding(.top, 4)
     }
 }
 
@@ -1077,6 +1149,7 @@ private struct CommandBarHistory: View {
                             message: message,
                             actions: message.id == newestErrorID
                                 ? CommandBarErrorActions(retryInstruction: model.retryInstruction,
+                                                         retryEnabled: model.checkingModelID == nil,
                                                          onRetry: { model.onRetry() }, onSettings: { model.onSettings() })
                                 : nil)
                             .padding(.top, index == 0 ? 0 : Self.spacing(after: messages[index - 1], before: message))
@@ -1093,9 +1166,12 @@ private struct CommandBarHistory: View {
     }
 }
 
-/// Buttons on the newest error: run the task again, or open Settings to fix the provider.
+/// Buttons on the newest error: run the task again, or open Settings (or the matching repair) to fix the provider.
 private struct CommandBarErrorActions {
     let retryInstruction: String?
+    let retryEnabled: Bool
+    var settingsTitle: String? = nil
+    var settingsHintKey: String? = nil
     let onRetry: () -> Void
     let onSettings: () -> Void
 }
@@ -1103,14 +1179,15 @@ private struct CommandBarErrorActions {
 private struct CommandBarHistoryItem: View {
     let message: CommandPanelModel.Message
     let actions: CommandBarErrorActions?
+    @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Group {
                 switch message.role {
-                case .user: Text(message.isSteer ? "Ty ↳" : "Ty").foregroundStyle(.secondary)
+                case .user: Text(l10n.tr(message.isSteer ? "bar.message.you_steer" : "bar.message.you")).foregroundStyle(.secondary)
                 case .agent: Text("Hyperglide").foregroundStyle(Color.uiAccent)
-                case .error: Text("Błąd").foregroundStyle(Color.red)
+                case .error: Text(l10n.tr("bar.message.error")).foregroundStyle(Color.red)
                 }
             }
             .font(.system(size: 12, weight: .semibold))
@@ -1154,11 +1231,15 @@ private struct CommandBarErrorButtons: View {
     @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
+        let settingsTitle = actions.settingsTitle ?? l10n.tr("bar.error.settings")
         HStack(spacing: CommandPanelView.controlGap) {
             Spacer(minLength: 0)
-            CommandBarTextButton(title: l10n.tr("bar.error.settings"), prominent: false) { actions.onSettings() }
+            CommandBarTextButton(title: settingsTitle, prominent: false) { actions.onSettings() }
+                .accessibilityLabel(settingsTitle)
+                .accessibilityHint(actions.settingsHintKey.map { l10n.tr($0) } ?? "")
             if let instruction = actions.retryInstruction {
                 CommandBarTextButton(title: l10n.tr("bar.error.try_again"), prominent: true) { actions.onRetry() }
+                    .disabled(!actions.retryEnabled)
                     .help(l10n.format("bar.error.try_again_help", instruction.truncatedForDisplay(60)))
             }
         }
@@ -1166,14 +1247,26 @@ private struct CommandBarErrorButtons: View {
     }
 }
 
-/// The error message in primary text (only the glyph is red), then Settings… and Try Again.
+/// The error message in primary text (only the glyph is red), then Settings… (or the matching repair) and Try Again.
 private struct CommandBarErrorBody: View {
+    @ObservedObject var model: CommandPanelModel
     let message: CommandPanelModel.Message
-    let retryInstruction: String?
-    let onRetry: () -> Void
-    let onSettings: () -> Void
+
+    private var repairAction: (title: String, hintKey: String?, action: () -> Void)? {
+        guard model.checkingModelID == nil,
+              let rawHint = model.setupHint,
+              let rawTitle = model.setupHintActionTitle,
+              let onRepair = model.onSetupHintAction else { return nil }
+        let hint = rawHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !hint.isEmpty, !title.isEmpty else { return nil }
+        let astraBlocked = AstraClipPolicy.errorText(AstraClipPolicy.Blocked(message: hint))
+        guard message.text == hint || message.text == astraBlocked else { return nil }
+        return (title, model.setupHintActionHintKey, onRepair)
+    }
 
     var body: some View {
+        let repair = repairAction
         VStack(alignment: .leading, spacing: 0) {
             Text(CommandPanelCommandText.attributed(message.text, baseSize: 13))
                 .font(.system(size: 13))
@@ -1184,42 +1277,318 @@ private struct CommandBarErrorBody: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, CommandPanelView.textColumnX)
                 .padding(.trailing, CommandPanelView.sheetTextTrailing)
-            CommandBarErrorButtons(actions: CommandBarErrorActions(retryInstruction: retryInstruction,
-                                                                   onRetry: onRetry, onSettings: onSettings))
-                .padding(.top, 14)
+            CommandBarErrorButtons(actions: CommandBarErrorActions(
+                retryInstruction: model.retryInstruction,
+                retryEnabled: model.checkingModelID == nil,
+                settingsTitle: repair?.title,
+                settingsHintKey: repair?.hintKey,
+                onRetry: { model.onRetry() },
+                onSettings: repair?.action ?? { model.onSettings() }
+            ))
+            .padding(.top, 14)
         }
         .padding(.bottom, CommandPanelView.sheetBottom)
     }
 }
 
 private struct CommandBarConfirm: View {
+    let confirmationID: UUID
     let question: String
-    /// Return / Escape only answer while the panel has keyboard focus; otherwise the keys aren't shown.
-    let showsKeys: Bool
-    let onAnswer: (Bool) -> Void
+    /// Escape declines while the panel has keyboard focus.
+    let showsEscapeKey: Bool
+    /// Return approves only while the panel has keyboard focus and the steer field is empty.
+    let showsReturnKey: Bool
+    let attemptRefused: Bool
+    let privateInCapture: Bool
+    let maxCardHeight: CGFloat
+    let onAnswer: (UUID, Bool) -> Void
     @ObservedObject private var l10n = AppLocalization.shared
+    @State private var questionHeight: CGFloat = 0
+
+    private var questionMaxHeight: CGFloat {
+        let chrome: CGFloat = 200
+            + (showsEscapeKey ? CommandPanelView.rowHeight : 0)
+            + (attemptRefused ? 48 : 0)
+        let available = maxCardHeight.isFinite
+            ? max(88, maxCardHeight - chrome)
+            : CommandPanelView.confirmMaxHeight
+        return min(available, CommandPanelView.confirmMaxHeight)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(question)
-                .font(.system(size: 15))
-                .foregroundStyle(.primary)
-                .lineSpacing(2)
-                .lineLimit(6)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, CommandPanelView.textColumnX)
-                .padding(.trailing, CommandPanelView.sheetTextTrailing)
-            HStack(spacing: CommandPanelView.controlGap) {
-                Spacer(minLength: 0)
-                CommandBarTextButton(title: l10n.tr("bar.confirm.cancel"), prominent: false, key: showsKeys ? "esc" : nil) { onAnswer(false) }
-                CommandBarTextButton(title: l10n.tr("bar.confirm.continue"), prominent: true, key: showsKeys ? "↩" : nil) { onAnswer(true) }
+        let questionOverflows = questionHeight > questionMaxHeight
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                if privateInCapture {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            oneTimeBadge.fixedSize()
+                            privateBadge.fixedSize()
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            oneTimeBadge.fixedSize()
+                            privateBadge.fixedSize()
+                        }
+                    }
+                } else {
+                    oneTimeBadge.fixedSize()
+                }
+
+                ScrollView(.vertical) {
+                    Text(verbatim: question)
+                        .font(.system(size: 14.5))
+                        .foregroundStyle(.primary)
+                        .lineSpacing(3)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 9)
+                        .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { height in
+                            questionHeight = height
+                        }
+                }
+                .scrollIndicators(questionOverflows ? .automatic : .never)
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: min(max(questionHeight, 1), questionMaxHeight))
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.white.opacity(0.05))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75)
+                )
+
+                Text(l10n.format("bar.confirm.scope_note", String(Int(CommandPanelController.confirmTimeout))))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.top, 14)
+            .padding(.leading, CommandPanelView.textColumnX)
+            .padding(.trailing, CommandPanelView.sheetTextTrailing)
+
+            if attemptRefused {
+                CommandBarAttemptRefusedNote(text: l10n.tr("bar.confirm.attempt_refused"))
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: CommandPanelView.controlGap) {
+                    Spacer(minLength: 0)
+                    cancelButton.fixedSize()
+                    continueButton.fixedSize()
+                }
+                VStack(alignment: .trailing, spacing: CommandPanelView.controlGap) {
+                    HStack(spacing: CommandPanelView.controlGap) {
+                        Spacer(minLength: 0)
+                        cancelButton.fixedSize()
+                    }
+                    HStack(spacing: CommandPanelView.controlGap) {
+                        Spacer(minLength: 0)
+                        continueButton.fixedSize()
+                    }
+                }
+            }
+            .padding(.top, 2)
+            .padding(.leading, CommandPanelView.textColumnX)
             .padding(.trailing, CommandPanelView.buttonRowTrailing)
         }
         .padding(.bottom, CommandPanelView.sheetBottom)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(l10n.tr("bar.headline.confirm"))
+    }
+
+    private var oneTimeBadge: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "checkmark.shield.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .accessibilityHidden(true)
+            Text(l10n.tr("bar.confirm.one_time_badge"))
+                .font(.system(size: 11, weight: .semibold))
+        }
+        .foregroundStyle(Color.uiAccent)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Color.uiAccent.opacity(0.15), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.uiAccent.opacity(0.35), lineWidth: 0.6))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var privateBadge: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "eye.slash.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .accessibilityHidden(true)
+            Text(l10n.tr("bar.confirm.private_badge"))
+                .font(.system(size: 11, weight: .semibold))
+        }
+        .foregroundStyle(Color.orange)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Color.orange.opacity(0.15), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.6))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var cancelButton: some View {
+        CommandBarTextButton(title: l10n.tr("bar.confirm.cancel"), prominent: false,
+                             key: showsEscapeKey ? "esc" : nil) {
+            onAnswer(confirmationID, false)
+        }
+        .accessibilityLabel(l10n.tr("bar.confirm.cancel"))
+        .accessibilityHint(l10n.tr("bar.confirm.cancel_hint"))
+    }
+
+    private var continueButton: some View {
+        CommandBarTextButton(title: l10n.tr("bar.confirm.continue"), prominent: true,
+                             key: showsReturnKey ? "↩" : nil) {
+            onAnswer(confirmationID, true)
+        }
+        .accessibilityLabel(l10n.tr("bar.confirm.continue"))
+        .accessibilityHint(l10n.tr("bar.confirm.continue_hint"))
+    }
+}
+
+private struct CommandBarAttemptRefusedNote: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(Color.orange)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.orange.opacity(0.38), lineWidth: 0.75))
+        .padding(.leading, CommandPanelView.textColumnX)
+        .padding(.trailing, CommandPanelView.sheetTextTrailing)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Apple Speech Consent (R6)
+
+/// Explicit consent card shown on `.confirming` (classic and hybrid bar) before audio may leave this Mac
+/// via Apple Speech Recognition. Captures the rendered `requestID` directly, has no default Return or text
+/// field, never calls `onConfirm()`, and never starts the microphone on approval.
+private struct CommandBarAppleSpeechConsentCard: View {
+    let requestID: UUID
+    let attemptRefused: Bool
+    let onAnswer: (UUID, AppleSpeechChoice) -> Void
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        micOffBadge.fixedSize()
+                        recipientBadge.fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        micOffBadge.fixedSize()
+                        recipientBadge.fixedSize()
+                    }
+                }
+                Text(l10n.tr("speech.consent.title"))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(l10n.tr("speech.consent.body"))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, CommandPanelView.textColumnX)
+            .padding(.trailing, CommandPanelView.sheetTextTrailing)
+
+            if attemptRefused {
+                CommandBarAttemptRefusedNote(text: l10n.tr("speech.consent.attempt_refused"))
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: CommandPanelView.controlGap) {
+                    Spacer(minLength: 0)
+                    localOnlyButton.fixedSize()
+                    typeButton.fixedSize()
+                    allowButton.fixedSize()
+                }
+                VStack(alignment: .trailing, spacing: CommandPanelView.controlGap) {
+                    HStack(spacing: CommandPanelView.controlGap) {
+                        Spacer(minLength: 0)
+                        localOnlyButton.fixedSize()
+                        typeButton.fixedSize()
+                    }
+                    HStack(spacing: CommandPanelView.controlGap) {
+                        Spacer(minLength: 0)
+                        allowButton.fixedSize()
+                    }
+                }
+            }
+            .padding(.top, 2)
+            .padding(.leading, CommandPanelView.textColumnX)
+            .padding(.trailing, CommandPanelView.buttonRowTrailing)
+        }
+        .padding(.bottom, CommandPanelView.sheetBottom)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(l10n.tr("speech.consent.title"))
+    }
+
+    private var micOffBadge: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "mic.slash.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .accessibilityHidden(true)
+            Text(l10n.tr("speech.consent.mic_off"))
+                .font(.system(size: 11, weight: .semibold))
+        }
+        .foregroundStyle(Color.orange)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Color.orange.opacity(0.15), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.6))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var recipientBadge: some View {
+        Text(l10n.tr("speech.consent.recipient_badge"))
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(Color.uiAccent)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Color.uiAccent.opacity(0.15), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.uiAccent.opacity(0.35), lineWidth: 0.6))
+    }
+
+    private var localOnlyButton: some View {
+        CommandBarTextButton(title: l10n.tr("speech.consent.action.local_only"), prominent: false) {
+            onAnswer(requestID, .localOnly)
+        }
+        .accessibilityHint(l10n.tr("speech.consent.action.local_only_hint"))
+    }
+
+    private var typeButton: some View {
+        CommandBarTextButton(title: l10n.tr("speech.consent.action.type"), prominent: false) {
+            onAnswer(requestID, .type)
+        }
+        .accessibilityHint(l10n.tr("speech.consent.action.type_hint"))
+    }
+
+    private var allowButton: some View {
+        CommandBarTextButton(title: l10n.tr("speech.consent.action.allow"), prominent: true) {
+            onAnswer(requestID, .allow)
+        }
+        .accessibilityHint(l10n.tr("speech.consent.action.allow_hint"))
     }
 }
 

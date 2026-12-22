@@ -160,6 +160,8 @@ public enum ActionParser {
             return .action(.done)
 
         default:
+            // A line of the Shelf's own language, also behind a quote or other markup: never shown as text.
+            if ShelfInterpretationReply.isCommandLine(line) { return .invalid(line: line, reason: shelfCommandReason) }
             // Natural language slipped in ("Sure! Opening Safari."). Show it rather than fail.
             if first.text.first?.isLetter == true, line.contains(" ") || line.last.map({ ".!?".contains($0) }) == true {
                 return .prose(line)
@@ -171,6 +173,10 @@ public enum ActionParser {
     /// Why a `type` or `set` line whose quote never closes is not run. Typing the part before the line
     /// break and pressing a later `key enter` would send a half-written message.
     public static let unterminatedQuoteReason = "unterminated quote: nothing was typed; close the quote and use \\n for line breaks"
+
+    /// Why a line of the Shelf's own language (`ShelfInterpretationReply`) is refused in a task: it belongs to the separate
+    /// interpretation turn, where Hyperglide checks it against the user's words. Here it neither runs nor shows.
+    public static let shelfCommandReason = "shelf is not a command in a task: nothing was done"
 
     /// Words that start a sentence rather than an app name after a capitalized "Open".
     private static let sentenceStarters: Set<String> = ["the", "a", "an", "it", "this", "that", "your", "my", "up", "into"]

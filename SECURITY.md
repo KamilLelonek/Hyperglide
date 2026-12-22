@@ -24,7 +24,7 @@ In scope:
 - API keys leaking: written to disk outside the Keychain, logged, printed, included in error messages, sent to a host other than the provider they belong to, or exposed to other processes.
 - Screen contents, screenshots or password-field values sent somewhere other than the selected provider, or password-field values being read at all.
 - Ways for on-screen content (a web page, email, document or notification) to make Hyperglide act without the user's instruction, or to forge the user's `<user>` input.
-- Ways to bypass confirmations: the model's `confirm`, the risk gate, password-field approval, guarded shortcuts or risky `open`s.
+- Ways to bypass confirmations: the model's `confirm`, the risk gate, the refusal to enter text into password fields, guarded shortcuts or risky `open`s.
 - Ways for a declined confirmation, Stop or a user takeover to be ignored.
 - Problems in the build or CI scripts that could compromise contributors.
 

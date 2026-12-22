@@ -15,8 +15,9 @@ final class ModelEffortTests: XCTestCase {
         suite = "app.glide.tests.effort.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)!
         settings = AppSettings(defaults: defaults)
-        keys = APIKeyStore()
-        keys.usesKeychain = false
+        // Keys in memory only: never the Keychain, never a GLIDE_*_API_KEY from the environment.
+        keys = APIKeyStore(storage: InMemoryAPIKeyStorage(), allowsEnvironment: false, environment: { [:] },
+                           address: { [weak settings] in settings?.keyAddress(for: $0) })
     }
 
     override func tearDown() {
@@ -152,8 +153,8 @@ final class ModelEffortTests: XCTestCase {
         L10n.setSelection(.english)
         defer { L10n.setSelection(.system) }
         XCTAssertEqual(ModelChoice.displayName(for: "haiku"), "Haiku 5.5")
-        XCTAssertEqual(ModelChoice.displayName(for: "sonnet"), "Sonnet 5.5")
-        XCTAssertEqual(ModelChoice.displayName(for: "opus"), "Opus 5.5")
+        XCTAssertEqual(ModelChoice.displayName(for: "sonnet"), "Sonnet 5.6")
+        XCTAssertEqual(ModelChoice.displayName(for: "opus"), "Opus 5.6")
         XCTAssertEqual(ModelChoice.named("sonnet").tier, "Balanced")
         XCTAssertEqual(ModelChoice.displayName(for: "codex/gpt-6.3-astra"), "GPT-6.3 Astra")
         XCTAssertEqual(ModelChoice.displayName(for: "codex/gpt-6-luna"), "GPT-6 Luna")
@@ -178,25 +179,72 @@ final class CodexMenuWithoutSettingsTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = AppSettings(defaults: defaults)
-        let keys = APIKeyStore()
-        keys.usesKeychain = false
-        settings.model = "sonnet"
+        let keys = APIKeyStore(storage: InMemoryAPIKeyStorage(), allowsEnvironment: false, environment: { [:] },
+                               address: { [weak settings] in settings?.keyAddress(for: $0) })
+        settings.activateAI(model: "sonnet")
 
-        let installed = settings.modelMenuSections(keys: keys, codexInstalled: true)
+        // Found by its files, its ChatGPT session not confirmed: listed, nothing to pick ("Check account" instead).
+        for status in [nil, .unavailable, .signedOut, .apiKey, .programFailed] as [CodexAccountStatus?] {
+            let unconfirmed = settings.modelMenuSections(keys: keys, codexInstalled: true, codexStatus: { status })
+                .first { $0.id == "codex" }
+            XCTAssertEqual(unconfirmed?.evidence, .detected, "\(String(describing: status))")
+            XCTAssertEqual(unconfirmed?.choices, [], "\(String(describing: status))")
+            XCTAssertEqual(unconfirmed?.offersCodexAccountCheck, true, "\(String(describing: status))")
+        }
+
+        let installed = settings.modelMenuSections(keys: keys, codexInstalled: true, codexStatus: { .chatGPT })
         XCTAssertEqual(installed.first?.id, AppSettings.claudeProviderID)
         let codex = installed.first { $0.id == "codex" }
+        XCTAssertEqual(codex?.evidence, .detected, "found by its files, not configured")
+        XCTAssertEqual(codex?.title, ModelPreset.codex.localizedTitle, "no \"used earlier\" label for a detected CLI")
         XCTAssertEqual(codex?.choices.first?.id, "codex/gpt-6.3-astra")
         XCTAssertEqual(codex?.choices.first?.displayName, "GPT-6.3 Astra")
+        XCTAssertEqual(codex?.offersCodexAccountCheck, false)
         XCTAssertFalse(installed.contains { $0.id == "openai" }, "providers that need a key still wait for one")
         XCTAssertFalse(installed.contains { $0.id == "ollama" })
 
         let missing = settings.modelMenuSections(keys: keys, codexInstalled: false)
         XCTAssertFalse(missing.contains { $0.id == "codex" }, "no Codex entry that couldn't run")
 
-        // Picking it from the bar is an ordinary model change: provider, model and its own level.
-        settings.model = "codex/gpt-6.3-astra"
+        // Picking it from the bar activates it (`AppDelegate` calls `activateAI`): provider, model and its own level.
+        settings.activateAI(model: "codex/gpt-6.3-astra")
         XCTAssertEqual(settings.providerID, "codex")
         XCTAssertEqual(settings.selectedEffort, "low")
-        XCTAssertTrue(settings.modelMenuSections(keys: keys, codexInstalled: false).contains { $0.id == "codex" })
+        XCTAssertEqual(settings.modelMenuSections(keys: keys, codexInstalled: false).first { $0.id == "codex" }?.evidence, .active)
+        // Active, its status undetermined: the section and the model in use stay, unchecked, nothing to pick.
+        let notChecked = ModelPreset.codex.localizedTitle + " · " + L10n.tr("codex.status.not_checked")
+        let active = settings.modelMenuSections(keys: keys, codexInstalled: true, codexStatus: { .unavailable })
+            .first { $0.id == "codex" }
+        XCTAssertEqual(active?.evidence, .active)
+        XCTAssertEqual(active?.title, notChecked)
+        XCTAssertEqual(active?.choices, [])
+        XCTAssertEqual(active?.offersCodexAccountCheck, true)
+        XCTAssertEqual(settings.model, "codex/gpt-6.3-astra")
+
+        // Once used, it stays listed without the CLI check, also after a restart.
+        settings.activateAI(model: "sonnet")
+        XCTAssertEqual(settings.modelMenuSections(keys: keys, codexInstalled: false).first { $0.id == "codex" }?.evidence,
+                       .configured)
+        // Saved: its models only with a confirmed session; the label only for an undetermined status.
+        for (status, title) in [(nil, notChecked), (.unavailable, notChecked), (.signedOut, ModelPreset.codex.localizedTitle)]
+            as [(CodexAccountStatus?, String)] {
+            let saved = settings.modelMenuSections(keys: keys, codexInstalled: true, codexStatus: { status })
+                .first { $0.id == "codex" }
+            XCTAssertEqual(saved?.evidence, .configured, "\(String(describing: status))")
+            XCTAssertEqual(saved?.title, title, "\(String(describing: status))")
+            XCTAssertEqual(saved?.choices, [], "\(String(describing: status))")
+        }
+        let confirmed = settings.modelMenuSections(keys: keys, codexInstalled: true, codexStatus: { .chatGPT })
+            .first { $0.id == "codex" }
+        XCTAssertTrue(confirmed?.choices.contains { $0.id == "codex/gpt-6.3-astra" } ?? false)
+        XCTAssertEqual(confirmed?.title, ModelPreset.codex.localizedTitle)
+
+        // After a restart, before any account read: listed, unchecked, nothing to pick.
+        let reloaded = AppSettings(defaults: defaults)
+        let restarted = reloaded.modelMenuSections(keys: keys, codexInstalled: false, codexStatus: { nil })
+            .first { $0.id == "codex" }
+        XCTAssertEqual(restarted?.evidence, .configured)
+        XCTAssertEqual(restarted?.title, notChecked)
+        XCTAssertEqual(restarted?.choices, [])
     }
 }

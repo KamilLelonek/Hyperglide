@@ -9,6 +9,12 @@ final class MockSession: ClaudeSessioning {
     var isRunning = false
     var startError: Error?
     var keepsEarlierScreens = true
+    /// Another account than the conversation was launched with, until the next launch.
+    var accountHasChanged = false
+    /// Nothing tells the account: it only may have changed once something was sent.
+    var accountIsUnknown = false
+    private var hasMessages = false
+    var accountMayHaveChanged: Bool { accountHasChanged || (accountIsUnknown && hasMessages) }
     private(set) var sent: [(text: String, image: Data?)] = []
     private(set) var interrupts = 0
     private(set) var restarts = 0
@@ -25,6 +31,7 @@ final class MockSession: ClaudeSessioning {
     func send(text: String, imageJPEG: Data?, priority: MessagePriority?) throws {
         try start()
         sent.append((text, imageJPEG))
+        hasMessages = true
     }
 
     func interrupt() { interrupts += 1 }
@@ -33,9 +40,18 @@ final class MockSession: ClaudeSessioning {
         if let startError { throw startError }
         restarts += 1
         isRunning = true
+        forgetConversation()
     }
 
-    func shutdown() { isRunning = false }
+    func shutdown() {
+        isRunning = false
+        forgetConversation()
+    }
+
+    private func forgetConversation() {
+        accountHasChanged = false
+        hasMessages = false
+    }
 
     func push(_ events: ClaudeEvent...) {
         for event in events { eventHandler?(event) }
@@ -73,8 +89,6 @@ final class MockPerception: Perceiving {
     var windowTitleForCall: ((Int) -> String)?
     /// `includeScreenshot` of every call.
     private(set) var calls: [Bool] = []
-    /// When each of `calls` began.
-    private(set) var callTimes: [ContinuousClock.Instant] = []
     /// When true, `observe(screenshotIf:)` is one pass that decides on the screenshot after reading, as the
     /// real perception layer does (its call is recorded as whether it took one). Otherwise the protocol's
     /// default (a second observation with a screenshot) runs.
@@ -89,7 +103,6 @@ final class MockPerception: Perceiving {
 
     func observe(includeScreenshot: Bool) async -> ScreenObservation {
         calls.append(includeScreenshot)
-        callTimes.append(.now)
         let n = calls.count
         if holdNext {
             holdNext = false
@@ -159,8 +172,6 @@ final class MockExecutor: ActionExecuting {
     private(set) var enqueued: [Action] = []
     /// Actions actually performed during drain().
     private(set) var performed: [Action] = []
-    /// When each of `performed` ran.
-    private(set) var performedTimes: [ContinuousClock.Instant] = []
     private(set) var cancelCount = 0
     private var queue: [Action] = []
     var isIdle: Bool { queue.isEmpty }
@@ -170,7 +181,16 @@ final class MockExecutor: ActionExecuting {
     /// The next action that touches the UI fails with this message, and the rest of the batch is
     /// dropped as the real executor does (`BatchDrop`).
     var failNext: String?
+    /// Called after each performed action, before the next one.
+    var didPerform: ((Action) -> Void)?
     private var batchDrop = BatchDrop()
+
+    private(set) var instantActions: [Action] = []
+
+    func enqueueInstant(_ action: Action) {
+        instantActions.append(action)
+        enqueue(action)
+    }
 
     func enqueue(_ action: Action) {
         enqueued.append(action)
@@ -185,7 +205,9 @@ final class MockExecutor: ActionExecuting {
     func drain() async {
         while !queue.isEmpty {
             let action = queue.removeFirst()
+            let cancelsBefore = cancelCount
             delegate?.executorWillPerform(action, description: action.shortDescription)
+            guard cancelCount == cancelsBefore else { return } // As the app's executor: the action is abandoned.
             switch action {
             case let .confirm(message):
                 let approved = await delegate?.executorNeedsConfirmation(message) ?? false
@@ -206,7 +228,7 @@ final class MockExecutor: ActionExecuting {
                 }
             }
             performed.append(action)
-            performedTimes.append(.now)
+            didPerform?(action)
         }
     }
 
@@ -215,6 +237,9 @@ final class MockExecutor: ActionExecuting {
         queue.removeAll()
         batchDrop = BatchDrop()
     }
+
+    private(set) var taskEndedCount = 0
+    func taskEnded() { taskEndedCount += 1 }
 
     func takeFeedback() -> [String] {
         if let note = batchDrop.takeNote() { pendingFeedback.append(note) }
@@ -248,14 +273,38 @@ final class MockUI: AgentUI {
         preview = text
     }
     func agentError(_ text: String) { errors.append(text) }
+    /// Called while a question is up.
+    var onConfirm: (() -> Void)?
     func agentConfirm(_ question: String) async -> Bool {
         questions.append(question)
+        onConfirm?()
         return confirmAnswer
     }
     func agentMetrics(_ metrics: TurnMetrics) { self.metrics.append(metrics) }
     func agentTaskStarted(_ instruction: String) { tasks.append(instruction) }
     private(set) var notSent: [String] = []
     func agentInstructionNotSent(_ instruction: String) { notSent.append(instruction) }
+    /// `unsent` of every `agentConnectionChanged`.
+    private(set) var connectionChanges: [String?] = []
+    func agentConnectionChanged(unsent: String?) { connectionChanges.append(unsent) }
+}
+
+/// Holds whoever waits until a test opens it.
+@MainActor
+final class AsyncGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        for waiter in waiters { waiter.resume() }
+        waiters = []
+    }
 }
 
 /// Polls `condition` while letting main-actor tasks and main-queue blocks run.

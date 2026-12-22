@@ -80,7 +80,7 @@ struct CommandBarComposerToolbar: View {
                 .accessibilityLabel(l10n.tr("bar.hybrid.disc.start_a11y"))
             }
             if !hybrid || (model.showsComposerToolbar && model.canSend) {
-                CommandBarSendButton(enabled: model.canSend) { model.onReturn() }
+                CommandBarSendButton(enabled: model.canSend && model.checkingModelID == nil) { model.onReturn() }
                     .padding(.leading, hybrid ? 6 : 0)
             }
         }
@@ -277,6 +277,7 @@ struct CommandBarModelPill: View {
 
     var body: some View {
         let choice = ModelChoice.named(model.modelID)
+        let modelLabel = l10n.tr("voice.model.a11y")
         let unselected = model.modelID == AppSettings.unselectedModelID
         CommandBarHoverReader { hovered in
             Menu {
@@ -287,17 +288,30 @@ struct CommandBarModelPill: View {
                 let selection = Binding(get: { model.modelID }, set: { model.onSelectModel($0) })
                 ForEach(model.modelSections) { section in
                     Section(section.title) {
-                        Picker(section.title, selection: selection) {
-                            ForEach(section.choices) { choice in
-                                Text(CommandBarComposer.menuTitle(for: choice)).tag(choice.id)
+                        if section.choices.isEmpty {
+                            let actionKey = section.offersCodexAccountCheck
+                                ? "codex.status.check"
+                                : "provider.center.action.configure"
+                            Button(l10n.tr(actionKey)) {
+                                model.onOpenAISetupTarget(.provider(section.id))
                             }
+                            .accessibilityLabel("\(section.title), \(l10n.tr(actionKey))")
+                        } else {
+                            Picker(section.title, selection: selection) {
+                                ForEach(section.choices) { choice in
+                                    Text(CommandBarComposer.menuTitle(for: choice)).tag(choice.id)
+                                }
+                            }
+                            .pickerStyle(.inline)
+                            .labelsHidden()
                         }
-                        .pickerStyle(.inline)
-                        .labelsHidden()
                     }
                 }
-                Divider()
+                if !model.modelSections.isEmpty {
+                    Divider()
+                }
                 Button(l10n.tr("bar.menu.add_provider")) { model.onOpenAISetupTarget(.catalog) }
+                Button(l10n.tr("bar.menu.manage_connections")) { model.onOpenAISetupTarget(.connections) }
                 Divider()
                 Button(l10n.tr("bar.resting.new_thread")) { model.onNewConversation() }
                     .disabled(model.phase.isBusy)
@@ -306,14 +320,18 @@ struct CommandBarModelPill: View {
                 CommandBarPillLabel(symbol: CommandBarComposer.symbol(for: model.modelID),
                                     title: CommandBarComposer.modelLabel(for: model.modelID),
                                     tintsSymbol: true, hovered: hovered, minimal: model.usesHybridCard)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(modelLabel)
+                    .accessibilityValue(choice.displayName)
             }
             .menuStyle(.button)
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
-            .accessibilityLabel(l10n.tr("voice.model.a11y"))
+            .accessibilityLabel(modelLabel)
             .accessibilityValue(choice.displayName)
             .accessibilityHint(l10n.tr("bar.composer.model_hint"))
+            .accessibilityIdentifier("command-bar-model")
         }
         .help(choice.detail)
     }

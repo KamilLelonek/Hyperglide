@@ -5,25 +5,45 @@ import SwiftUI
 
 @MainActor
 final class NoteShelf: NSObject, ObservableObject {
+    typealias Filter = NoteCommand.PositionScope
+
     @Published private(set) var notes: [ClipNote] = []
-    @Published var query = ""
+    @Published var filter: Filter = .all {
+        didSet {
+            if selectedID == nil { selectedID = filtered.first?.id }
+        }
+    }
+    @Published var query = "" {
+        didSet {
+            if selectedID == nil { selectedID = filtered.first?.id }
+        }
+    }
     @Published var selectedID: UUID?
     @Published var problem: String?
     @Published var copiedID: UUID?
+    var onAttachToT3: (() -> Void)?
     let archive: NoteArchive
     private let studioMode: GlideStudioMode
     private let offscreen: Bool
     private let read: @MainActor (ClipNote.Kind) async throws -> NoteCapture.Contents
+    /// Where a voice command copies a note to (the system clipboard; tests pass a private one).
+    private let pasteboard: NSPasteboard
+    private let allowsScreenSave: @MainActor () -> Bool
     private var window: NSWindow?
     private var localizationCancellable: AnyCancellable?
     private var captureCancellable: AnyCancellable?
+    #if DEBUG
+    /// Runs after the last look at the expected entry, right before it is copied or shown. Only for commands with one.
+    var beforeExpectedEffectForTesting: (@MainActor () async -> Void)?
+    #endif
 
     convenience init(settings: AppSettings,
                      screenCapture: PerceptionScreenCapture? = nil,
                      studioMode: GlideStudioMode? = nil,
                      offscreen: Bool = false) {
         let capture = screenCapture ?? NoteCapture.sharedScreenCapture
-        self.init(archive: NoteArchive(), studioMode: studioMode, offscreen: offscreen) {
+        self.init(archive: NoteArchive(), studioMode: studioMode, offscreen: offscreen,
+                  allowsScreenSave: { settings.screenshotPolicy != .never }) {
             try await NoteCapture.read($0, settings: settings, screenCapture: capture)
         }
     }
@@ -31,10 +51,14 @@ final class NoteShelf: NSObject, ObservableObject {
     init(archive: NoteArchive,
          studioMode: GlideStudioMode? = nil,
          offscreen: Bool = false,
+         pasteboard: NSPasteboard = .general,
+         allowsScreenSave: @escaping @MainActor () -> Bool = { true },
          read: @escaping @MainActor (ClipNote.Kind) async throws -> NoteCapture.Contents) {
         self.archive = archive
         self.studioMode = studioMode ?? .shared
         self.offscreen = offscreen
+        self.pasteboard = pasteboard
+        self.allowsScreenSave = allowsScreenSave
         self.read = read
         super.init()
         captureCancellable = self.studioMode.$showNoteShelfInCapture
@@ -51,22 +75,258 @@ final class NoteShelf: NSObject, ObservableObject {
         window?.close()
     }
 
-    var filtered: [ClipNote] { notes.filter { $0.matches(query) } }
-    var selected: ClipNote? {
-        let visible = filtered
-        return visible.first { $0.id == selectedID } ?? visible.first
+    /// Takes the window off screen without closing it, as hiding the app, minimizing or another display does.
+    func orderOutWindowForTesting() {
+        window?.orderOut(nil)
     }
 
-    func perform(_ command: NoteCommand) async throws -> String {
+    var visibleRows: [NoteArchive.ResolvedEntry] {
+        NoteArchive.numbered(notes).filter { filter.includes($0.note) && $0.note.matches(query) }
+    }
+
+    var filtered: [ClipNote] { visibleRows.map(\.note) }
+
+    func selection(in rows: [NoteArchive.ResolvedEntry]) -> NoteArchive.ResolvedEntry? {
+        rows.first { $0.note.id == selectedID } ?? rows.first
+    }
+
+    var selected: ClipNote? { selection(in: visibleRows)?.note }
+
+    private func approvalPositionLabel(_ row: NoteArchive.ResolvedEntry, scope: Filter) -> String {
+        if scope == .all && row.position == row.typePosition { return String(row.position) }
+        let key = row.note.hasImage ? "local_change.shelf.position_image" : "local_change.shelf.position_text"
+        return L10n.format(key, String(row.position), String(row.typePosition))
+    }
+
+    // Capture before the nonactivating command bar hands focus back to the previous app. While the bar has the keyboard,
+    // T3 may not say which field is focused: only then the action, which runs after the hand-back, looks again briefly.
+    func bindActiveT3(t3: T3ShelfEnvironment? = nil) -> LocalCommandActions.NoteAction {
+        let submitted = T3VoiceAction.submittedLook(environment: t3)
+        return { command, approve in
+            let recipient = try await T3VoiceAction.settledShelfRecipient(submitted, environment: t3)
+            return try await self.perform(command, t3: t3, pinned: recipient, approve: approve)
+        }
+    }
+
+    /// Prepares a Shelf command that is already typed for the entry it was made for. As in `bindActiveT3`, the look at T3
+    /// is taken now, before the bar hands the focus back.
+    func bindEntry(_ command: NoteCommand, t3: T3ShelfEnvironment? = nil) -> LocalCommandActions.EntryAction {
+        guard case .draftT3(_, _, _, _, true) = command.withDestination else {
+            return { entry, approve in try await self.perform(command, t3: t3, entry: entry, approve: approve) }
+        }
+        let submitted = T3VoiceAction.submittedLook(environment: t3)
+        return { entry, approve in
+            let recipient = try await T3VoiceAction.settledShelfRecipient(submitted, environment: t3)
+            return try await self.perform(command, t3: t3, pinned: recipient, entry: entry, approve: approve)
+        }
+    }
+
+    /// A paste that names no destination goes where the user worked (`target`): with T3 Code in front as in
+    /// `bindActiveT3`, elsewhere into the field they worked in. T3 is looked at here, at the submit. `entry`, when given,
+    /// is the only one that may be pasted (`perform`).
+    func bindPaste(target: CommandTargetReading?, t3: T3ShelfEnvironment? = nil,
+                   field: FieldPasteEnvironment? = nil, entry: ClipNote? = nil) -> LocalCommandActions.NoteAction {
+        let paste = preparePaste(target: target, t3: t3, field: field)
+        return { command, approve in try await paste(command, entry, approve) }
+    }
+
+    /// `bindPaste` for a command that isn't known yet: T3 is looked at now, at the submit, while the paste and its entry
+    /// come with the call. `pinsWindow`: T3 Code must also still show the window of the submit, for a command that waited for
+    /// the model.
+    func preparePaste(target: CommandTargetReading?, t3: T3ShelfEnvironment? = nil, field: FieldPasteEnvironment? = nil,
+                      pinsWindow: Bool = false) -> LocalCommandActions.PreparedPaste {
+        let submitted = T3VoiceAction.submittedLook(environment: t3)
+        return { command, entry, approve in
+            let environment = field ?? FieldPasteEnvironment()
+            guard let place = try await target?.value(within: environment.placeLimit) else {
+                // T3 in front only chooses the hint here: without the place nothing is pasted.
+                throw submitted.read == .refused ? FieldPasteError.unknownPlace : .t3Hint(for: command)
+            }
+            if place.isT3 {
+                let recipient = try await T3VoiceAction.settledShelfRecipient(submitted, environment: t3)
+                guard place.isSameT3(as: recipient) == true else { throw FieldPasteError.t3Hint(for: command) }
+                return try await self.perform(command, t3: t3, pinned: recipient, pinsWindow: pinsWindow, entry: entry,
+                                              approve: approve)
+            }
+            return try await self.pasteIntoField(command, place: place, environment: environment, expected: entry,
+                                                 approve: approve)
+        }
+    }
+
+    /// The same for the conversation of T3 Code that is in front now (“do obecnego wątku w T3”): whatever comes in front
+    /// later takes nothing. Nil when no T3 Code that could take a paste is in front, or its window isn't known.
+    func prepareActiveT3(t3: T3ShelfEnvironment? = nil) -> LocalCommandActions.PreparedPaste? {
+        let submitted = T3VoiceAction.submittedLook(environment: t3)
+        switch submitted.read {
+        case .ready(let recipient), .unreadable(let recipient):
+            guard recipient.windowNumber != nil else { return nil }
+        case .refused:
+            return nil
+        }
+        return { command, entry, approve in
+            guard case .draftT3(_, _, _, _, true) = command else { throw T3VoiceActionError.shelfFieldUnavailable }
+            let recipient = try await T3VoiceAction.settledShelfRecipient(submitted, environment: t3)
+            // Without its document nothing tells this conversation from the one the user may have opened meanwhile.
+            guard recipient.documentID?.isEmpty == false else { throw T3VoiceActionError.shelfFieldUnavailable }
+            return try await self.perform(command, t3: t3, pinned: recipient, pinsWindow: true, entry: entry, approve: approve)
+        }
+    }
+
+    private func pasteIntoField(_ command: NoteCommand, place: CommandTarget, environment: FieldPasteEnvironment,
+                                expected: ClipNote?, approve: Approval?) async throws -> String {
+        guard case .paste(let position, let content, let scope) = command else { throw FieldPasteError.unknownPlace }
+        let resolved = try await confirmedEntry(at: position, content: content, scope: scope, entry: expected)
+        let note = resolved.note
+        let payload: FieldPaste.Content
+        let approvalDetails: String
+        if note.hasImage {
+            try FieldPaste.checkPlace(place, for: .image(Data(), captionSkipped: false))
+            let raw = try? await archive.image(for: note.id, maxBytes: FieldPaste.maxImageBytes)
+            try Task.checkCancellation()
+            guard let raw, let png = try await FieldPaste.encodedPNG(from: raw) else { throw NoteError.missingImage }
+            // The archive may have changed while the image was decoded off the main actor.
+            guard try await confirmedEntry(at: position, content: content, scope: scope) == resolved else {
+                throw NoteError.unreadable
+            }
+            let captionSkipped = content == .imageWithCaption
+                || !note.caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            payload = .image(png, captionSkipped: captionSkipped)
+            approvalDetails = L10n.tr(captionSkipped ? "local_change.image_caption_skipped" : "local_change.image")
+        } else {
+            let text = FieldPaste.pasteable(note.quote.isEmpty ? note.caption : note.quote)
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw NoteError.empty }
+            payload = .text(text)
+            approvalDetails = text
+            try FieldPaste.checkPlace(place, for: payload)
+        }
+        try await FieldPaste.settle(place, for: payload, environment: environment)
+        if let approve {
+            try await approve(L10n.format("local_change.shelf.here", approvalPositionLabel(resolved, scope: scope), approvalDetails))
+            try Task.checkCancellation()
+            guard try await confirmedEntry(at: position, content: content, scope: scope) == resolved else {
+                throw NoteError.unreadable
+            }
+            // The card may have had the keyboard.
+            try await FieldPaste.settle(place, for: payload, environment: environment)
+        }
+        return try await FieldPaste.paste(payload, into: place, environment: environment) {
+            try await self.archive.prepareInsertion(resolved)
+        }
+    }
+
+    typealias Approval = @MainActor (String) async throws -> Void
+
+    /// Runs a voice or typed note command. Cancelling the calling task (Stop, a mode change) withdraws the
+    /// right to act: the command throws `CancellationError` before its next effect, so a late answer from
+    /// the archive or the capture never opens the window, copies or saves. Manual buttons use `copy`/`save`.
+    /// With `entry` the command acts only while its number still names that entry, unchanged: checked again right before
+    /// the effect. `show` and `save` name no entry and ignore it.
+    /// `pinsWindow`: see `T3VoiceAction.shelfDraft`.
+    func perform(_ command: NoteCommand, t3: T3ShelfEnvironment? = nil, pinned: T3ShelfRecipient? = nil,
+                 pinsWindow: Bool = false, entry: ClipNote? = nil, approve: Approval? = nil) async throws -> String {
+        try Task.checkCancellation()
         switch command {
         case .show:
-            try await reload()
+            try await reload(select: selected?.id)
+            try Task.checkCancellation()
             showWindow()
             return ""
-        case .copyLatest:
-            guard let note = try await archive.list().first else { throw NoteError.noNote }
-            try await copy(note)
-            return L10n.tr("notes.feedback.copied_latest")
+        case .select(let position, let content, let scope):
+            let resolved = try await confirmedEntry(at: position, content: content, scope: scope, entry: entry)
+            try Task.checkCancellation()
+            if entry == nil {
+                try await reload(select: resolved.note.id)
+            } else {
+                // A refusal must leave the selection, the filter and the search alone, so the list is checked unpublished.
+                #if DEBUG
+                await beforeExpectedEffectForTesting?()
+                #endif
+                let entries = try await archive.list(requireComplete: true)
+                try Task.checkCancellation()
+                guard (try? NoteArchive.resolve(in: entries, at: position, content: content, scope: scope)) == resolved else {
+                    throw NoteError.unreadable
+                }
+                publish(entries, select: resolved.note.id)
+            }
+            try Task.checkCancellation()
+            guard (try? NoteArchive.resolve(in: notes, at: position, content: content, scope: scope)) == resolved,
+                  selectedID == resolved.note.id else {
+                throw NoteError.unreadable
+            }
+            showWindow()
+            return ""
+        case .copyLatest, .copyEntry:
+            let (position, content, scope): (Int, NoteCommand.Content, NoteCommand.PositionScope)
+            if case .copyEntry(let number, let kind, let entryScope) = command { (position, content, scope) = (number, kind, entryScope) }
+            else { (position, content, scope) = (1, .entry, .all) }
+            let resolved = try await confirmedEntry(at: position, content: content, scope: scope, entry: entry)
+            let expected = entry == nil ? nil : resolved
+            try Task.checkCancellation()
+            if let approve {
+                let stamp = pasteboard.changeCount
+                let note = resolved.note
+                let details = note.hasImage ? note.kind.name : (note.quote.isEmpty ? note.caption : note.quote)
+                let positionLabel = approvalPositionLabel(resolved, scope: scope)
+                try await approve(L10n.format("local_change.copy", positionLabel, details))
+                guard try await confirmedEntry(at: position, content: content, scope: scope) == resolved else {
+                    throw NoteError.unreadable
+                }
+                try await copy(note, to: pasteboard, expectedChangeCount: stamp, expected: expected)
+            } else {
+                try await copy(resolved.note, to: pasteboard, expected: expected)
+            }
+            return L10n.tr(resolved.position == 1 && scope == .all ? "notes.feedback.copied_latest" : "notes.feedback.copied_entry")
+        case .paste:
+            return try await perform(command.withDestination, t3: t3, pinned: pinned, pinsWindow: pinsWindow, entry: entry,
+                                     approve: approve)
+        case .draftT3(let newThread, let requested, let content, let requestedScope, let activeT3Only):
+            let initial: T3ShelfRecipient?
+            if activeT3Only {
+                guard !newThread, let target = pinned ?? T3VoiceAction.activeShelfRecipient(environment: t3) else {
+                    throw T3VoiceActionError.shelfFieldUnavailable
+                }
+                initial = target
+            } else {
+                initial = nil
+            }
+            let scope: Filter = requested == nil ? .all : requestedScope
+            let position = try draftPosition(requested, scope: scope)
+            var expected = window == nil ? nil : try NoteArchive.resolve(in: notes, at: position, content: content, scope: scope)
+            if let entry {
+                // From here `shelfDraft` holds on to this row up to the write itself (`prepareInsertion`).
+                let row = try await archive.resolvedEntry(at: position, content: content, scope: scope)
+                guard row.note == entry, expected == nil || expected == row else { throw NoteError.unreadable }
+                expected = row
+            }
+            var approveInsertion: LocalCommandActions.Approval?
+            if let approve {
+                let row = try await archive.resolvedEntry(at: position, content: content, scope: scope)
+                if let expected, row != expected { throw NoteError.unreadable }
+                let note = row.note
+                let details: String
+                if note.hasImage {
+                    details = content == .imageWithCaption
+                        ? L10n.format("local_change.image_caption", note.caption) : L10n.tr("local_change.image")
+                } else {
+                    details = note.quote.isEmpty ? note.caption : note.quote
+                }
+                let key = newThread ? "local_change.shelf.new" : "local_change.shelf.current"
+                let positionLabel = approvalPositionLabel(row, scope: scope)
+                if !activeT3Only {
+                    try await approve(L10n.tr(newThread ? "local_change.t3.new" : "local_change.t3.open"))
+                    guard try draftPosition(requested, scope: scope) == position else { throw NoteError.unreadable }
+                }
+                expected = row
+                approveInsertion = {
+                    try await approve(L10n.format(key, positionLabel, details))
+                    guard try self.draftPosition(requested, scope: scope) == position else { throw NoteError.unreadable }
+                }
+            }
+            return try await T3VoiceAction.shelfDraft(from: archive, newThread: newThread,
+                                                      position: position, expected: expected, content: content,
+                                                      scope: scope, initialRecipient: initial, pinsWindow: pinsWindow,
+                                                      environment: t3,
+                                                      approveInsertion: approveInsertion)
         case .save(let kind, let caption):
             let target = NSWorkspace.shared.frontmostApplication
             let source = kind != .clipboard && target?.processIdentifier != ProcessInfo.processInfo.processIdentifier
@@ -76,22 +336,79 @@ final class NoteShelf: NSObject, ObservableObject {
             try Task.checkCancellation()
             let note = ClipNote(kind: kind, source: source, caption: caption, quote: captured.quote,
                                 hasImage: captured.jpeg != nil)
+            if let approve {
+                let details = [kind.name, captured.quote, caption].filter { !$0.isEmpty }.joined(separator: "\n")
+                try await approve(L10n.format("local_change.save", details))
+            }
+            if kind == .screen && !allowsScreenSave() { throw NoteError.disabled }
             try await archive.save(note, image: captured.jpeg)
-            if window?.isVisible == true { try await reload(select: note.id) }
+            if window != nil { try await reload(select: note.id) }
             return L10n.tr("notes.feedback.saved")
         }
     }
 
+    /// A numbered command acts only on the entry the user can see under that number. While the Shelf is open
+    /// (also hidden, minimized or on another display: only closing it clears `window` and `notes`), the
+    /// list on screen and the archive on disk must give the same pair of numbers (global and per kind) for
+    /// the same note; a change on disk since the list was read refuses instead of picking other data.
+    /// A closed Shelf shows no numbers, so the archive alone decides. `entry`, when given, must be the one found.
+    private func confirmedEntry(at position: Int, content: NoteCommand.Content, scope: NoteCommand.PositionScope,
+                                entry: ClipNote? = nil) async throws -> NoteArchive.ResolvedEntry {
+        let resolved = try await archive.resolvedEntry(at: position, content: content, scope: scope)
+        if let entry, resolved.note != entry { throw NoteError.unreadable }
+        if window != nil {
+            guard (try? NoteArchive.resolve(in: notes, at: position, content: content, scope: scope)) == resolved else {
+                throw NoteError.unreadable
+            }
+        }
+        return resolved
+    }
+
+    /// The entries as the archive has them now, with the highlighted row while the Shelf is open. Throws when an entry can't
+    /// be read, or when the open Shelf shows another list: its numbers would mean something else.
+    func interpretationContents() async throws -> ShelfContents {
+        let entries = try await archive.list(requireComplete: true)
+        guard window != nil else { return ShelfContents(entries: entries, selectedID: nil) }
+        guard notes == entries else { throw NoteError.unreadable }
+        return ShelfContents(entries: entries, selectedID: selectedID == nil ? nil : selected?.id)
+    }
+
+    // Row numbers always refer to the unfiltered list (or unfiltered list of the requested scope).
+    // An empty search or filter must not substitute a different entry.
+    func draftPosition(_ requested: Int?, scope: NoteCommand.PositionScope = .all) throws -> Int {
+        guard window != nil else { return requested ?? 1 }
+        guard !notes.isEmpty else { throw NoteError.noNote }
+        if let requested {
+            _ = try NoteArchive.resolve(in: notes, at: requested, content: .entry, scope: scope)
+            return requested
+        }
+        guard selectedID != nil, let id = selected?.id, let index = notes.firstIndex(where: { $0.id == id }) else {
+            throw NoteError.noSelectedEntry
+        }
+        return index + 1
+    }
+
     func reload(select id: UUID? = nil) async throws {
-        notes = try await archive.list()
+        let entries = try await archive.list()
+        try Task.checkCancellation()
+        publish(entries, select: id)
+    }
+
+    private func publish(_ entries: [ClipNote], select id: UUID?) {
+        notes = entries
+        filter = .all
         query = ""
         copiedID = nil
-        selectedID = id ?? notes.first?.id
+        selectedID = notes.first { $0.id == id }?.id ?? notes.first?.id
     }
 
     func save(_ note: ClipNote) async throws {
+        let previousFilter = filter
+        let previousQuery = query
         try await archive.save(note)
         try await reload(select: note.id)
+        if previousFilter.includes(note) { filter = previousFilter }
+        if note.matches(previousQuery) { query = previousQuery }
     }
 
     func remove(_ note: ClipNote) async throws {
@@ -100,9 +417,33 @@ final class NoteShelf: NSObject, ObservableObject {
         selectedID = filtered.first?.id
     }
 
-    func copy(_ note: ClipNote, to board: NSPasteboard = .general) async throws {
+    /// A cancelled task (a voice command after Stop or a mode change) stops after the image has loaded,
+    /// before the pasteboard is written. The button's own task is never cancelled, so it copies as before.
+    /// With `expected` the entry must still be in the archive under the same number, unchanged, once the image has loaded,
+    /// and any later change of the archive withdraws the one right to write (`NoteArchive.Insertion`).
+    func copy(_ note: ClipNote, to board: NSPasteboard = .general, expectedChangeCount: Int? = nil,
+              expected: NoteArchive.ResolvedEntry? = nil) async throws {
         let image = note.hasImage ? try await archive.image(for: note.id) : nil
-        try NoteCapture.copy(note, image: image, to: board)
+        var insertion: NoteArchive.Insertion?
+        if let expected {
+            insertion = try await archive.prepareInsertion(expected)
+            #if DEBUG
+            await beforeExpectedEffectForTesting?()
+            #endif
+        }
+        try Task.checkCancellation()
+        if let expectedChangeCount, board.changeCount != expectedChangeCount { throw NoteError.copy }
+        if let insertion {
+            var failure: Error?
+            let isCopied = insertion.perform {
+                do { try NoteCapture.copy(note, image: image, to: board) } catch { failure = error }
+                return failure == nil
+            }
+            if let failure { throw failure }
+            guard isCopied else { throw NoteError.unreadable }
+        } else {
+            try NoteCapture.copy(note, image: image, to: board)
+        }
         copiedID = note.id
     }
 
@@ -126,6 +467,7 @@ final class NoteShelf: NSObject, ObservableObject {
             }
             window.backgroundColor = SettingsTheme.nsCanvas
             window.isReleasedWhenClosed = false
+            if !offscreen { window.collectionBehavior.insert(.moveToActiveSpace) }
             let host = NSHostingView(rootView: NoteShelfView(shelf: self))
             host.sizingOptions = [.minSize]
             window.contentView = host
@@ -139,7 +481,9 @@ final class NoteShelf: NSObject, ObservableObject {
             window?.ignoresMouseEvents = true
             window?.orderFrontRegardless()
         } else {
+            if NSApp.isHidden { NSApp.unhide(nil) }
             NSApp.activate()
+            if window?.isMiniaturized == true { window?.deminiaturize(nil) }
             window?.makeKeyAndOrderFront(nil)
         }
     }
@@ -151,30 +495,43 @@ extension NoteShelf: NSWindowDelegate {
         notes = []
         selectedID = nil
         query = ""
+        filter = .all
     }
 }
 
 struct NoteShelfView: View {
+    static let minimumContentSize = CGSize(width: 656, height: 416)
+
     @ObservedObject var shelf: NoteShelf
     @State private var editing: ClipNote?
     @State private var deleting: ClipNote?
     @ObservedObject private var l10n = AppLocalization.shared
 
+    static func positionLabel(position: Int, typePosition: Int, hasImage: Bool, l10n: AppLocalization) -> String {
+        hasImage
+            ? l10n.format("notes.row.position_image", String(position), String(typePosition))
+            : l10n.format("notes.row.position_text", String(position), String(typePosition))
+    }
+
     var body: some View {
+        let visible = shelf.visibleRows
+        let selectedRow = shelf.selection(in: visible)
         HStack(spacing: 0) {
-            sidebar.frame(width: 266)
+            sidebar(visible: visible, selectedID: selectedRow?.note.id).frame(width: 266)
             Rectangle().fill(SettingsTheme.hairline).frame(width: 1)
             Group {
-                if let note = shelf.selected {
-                    NoteDetail(shelf: shelf, note: note, edit: { editing = note }, remove: { deleting = note })
-                        .id(note.id)
+                if let selectedRow {
+                    NoteDetail(shelf: shelf, note: selectedRow.note,
+                               position: selectedRow.position, typePosition: selectedRow.typePosition,
+                               edit: { editing = selectedRow.note }, remove: { deleting = selectedRow.note })
+                        .id(selectedRow.note.id)
                 } else {
                     empty
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 656, minHeight: 416)
+        .frame(minWidth: Self.minimumContentSize.width, minHeight: Self.minimumContentSize.height)
         .background(SettingsTheme.canvas)
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
@@ -193,12 +550,12 @@ struct NoteShelfView: View {
         .alert(l10n.tr("notes.alert.error_title"), isPresented: Binding(get: { shelf.problem != nil }, set: { if !$0 { shelf.problem = nil } })) {
             Button(l10n.tr("notes.ok")) {}
         } message: { Text(shelf.problem ?? "") }
-        .onChange(of: shelf.selectedID) { _, _ in shelf.copiedID = nil }
+        .onChange(of: selectedRow?.note.id) { _, _ in shelf.copiedID = nil }
         .onExitCommand { NSApp.keyWindow?.performClose(nil) }
     }
 
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 15) {
+    private func sidebar(visible: [NoteArchive.ResolvedEntry], selectedID: UUID?) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
             HStack {
                 Text(l10n.tr("notes.sidebar.title")).font(.system(size: 21, weight: .semibold))
                 Text("\(shelf.notes.count)").foregroundStyle(.secondary).monospacedDigit()
@@ -225,43 +582,69 @@ struct NoteShelfView: View {
             .padding(9)
             .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
             .padding(.horizontal, 4)
+            Picker(l10n.tr("notes.filter.a11y"), selection: $shelf.filter) {
+                Text(l10n.tr("notes.filter.all")).tag(NoteShelf.Filter.all)
+                Text(l10n.tr("notes.filter.images")).tag(NoteShelf.Filter.images)
+                Text(l10n.tr("notes.filter.texts")).tag(NoteShelf.Filter.texts)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 4)
             ScrollView {
-                let visible = shelf.filtered
-                let selected = shelf.selected?.id
                 LazyVStack(alignment: .leading, spacing: 3) {
-                    ForEach(visible) { note in
+                    ForEach(visible, id: \.note.id) { row in
+                        let note = row.note
+                        let isSelected = selectedID == note.id
+                        let badge = Self.positionLabel(position: row.position, typePosition: row.typePosition,
+                                                       hasImage: note.hasImage, l10n: l10n)
+                        let sourceLabel = note.source.isEmpty ? note.kind.name : note.source
                         Button { shelf.selectedID = note.id } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: note.kind.symbol)
-                                    .foregroundStyle(selected == note.id ? Color.uiAccent : Color.secondary)
+                                    .foregroundStyle(isSelected ? Color.uiAccent : Color.secondary)
                                     .frame(width: 30, height: 30)
                                     .background(.white.opacity(0.05), in: Circle())
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(note.title).lineLimit(2).font(.system(size: 13, weight: .medium))
-                                    Text(note.source.isEmpty ? note.kind.name : note.source).lineLimit(1)
-                                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(badge)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .monospacedDigit()
+                                        .foregroundStyle(isSelected ? Color.uiAccent : Color.secondary)
+                                        .lineLimit(1)
+                                    Text(note.title)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .lineLimit(2)
+                                    Text(sourceLabel)
+                                        .lineLimit(1)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
                                 }
                                 Spacer(minLength: 0)
                             }
-                            .padding(10)
-                            .background(selected == note.id ? SettingsTheme.rowActive : Color.clear,
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(isSelected ? SettingsTheme.rowActive : Color.clear,
                                         in: RoundedRectangle(cornerRadius: 12))
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
             }
             Label(l10n.tr("notes.local_only"), systemImage: "lock")
                 .font(.system(size: 11)).foregroundStyle(.secondary).padding(.leading, 7)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 12).padding(.vertical, 18)
+        .padding(.horizontal, 12).padding(.vertical, 16)
         .background(SettingsTheme.sidebar)
     }
 
     private var empty: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Image(systemName: shelf.notes.isEmpty ? "bookmark" : "magnifyingglass")
+            Image(systemName: shelf.notes.isEmpty ? "bookmark" : (shelf.query.isEmpty ? "line.3.horizontal.decrease.circle" : "magnifyingglass"))
                 .font(.title2).foregroundStyle(Color.uiAccent)
             if shelf.notes.isEmpty {
                 Text(l10n.tr("notes.empty.title")).font(.title3.weight(.semibold))
@@ -272,7 +655,14 @@ struct NoteShelfView: View {
                 }
             } else {
                 Text(l10n.tr("notes.empty.no_matches")).font(.headline)
-                Button(l10n.tr("notes.empty.clear_search")) { shelf.query = "" }
+                if shelf.filter != .all {
+                    Button(l10n.tr("notes.empty.show_all")) {
+                        shelf.filter = .all
+                        shelf.query = ""
+                    }
+                } else {
+                    Button(l10n.tr("notes.empty.clear_search")) { shelf.query = "" }
+                }
             }
         }
         .padding(24)
@@ -282,57 +672,125 @@ struct NoteShelfView: View {
 private struct NoteDetail: View {
     @ObservedObject var shelf: NoteShelf
     let note: ClipNote
+    let position: Int
+    let typePosition: Int
     let edit: () -> Void
     let remove: () -> Void
     @State private var image: NSImage?
     @State private var missing = false
     @ObservedObject private var l10n = AppLocalization.shared
 
+    private var hasCaption: Bool {
+        !note.caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var positionLabel: String {
+        return NoteShelfView.positionLabel(position: position, typePosition: typePosition,
+                                           hasImage: note.hasImage, l10n: l10n)
+    }
+
+    private var captionActionTitle: String {
+        hasCaption ? l10n.tr("notes.detail.edit_help") : l10n.tr("notes.detail.add_caption")
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 8) {
                 Label(note.kind.name, systemImage: note.kind.symbol)
                     .foregroundStyle(Color.uiAccent)
-                Spacer()
-                Button(action: edit) { Image(systemName: "pencil") }
-                    .help(l10n.tr("notes.detail.edit_help")).accessibilityLabel(l10n.tr("notes.detail.edit_help"))
+                    .lineLimit(1)
+                Text("·")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Text(positionLabel)
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if !note.hasImage {
+                    Button(action: edit) { Image(systemName: "pencil") }
+                        .help(l10n.tr("notes.detail.edit_help")).accessibilityLabel(l10n.tr("notes.detail.edit_help"))
+                }
                 Button(action: remove) { Image(systemName: "trash") }
                     .help(l10n.tr("notes.detail.delete_help")).accessibilityLabel(l10n.tr("notes.detail.delete_help"))
             }
             .buttonStyle(.borderless)
             .font(.system(size: 13, weight: .medium))
-            ScrollView {
-                VStack(alignment: .leading, spacing: 15) {
-                    if note.hasImage {
-                        if let image {
-                            Image(nsImage: image).resizable().scaledToFit()
-                                .clipShape(RoundedRectangle(cornerRadius: 13))
-                                .accessibilityLabel(l10n.tr("notes.detail.image_a11y"))
-                        } else if missing {
-                            Text(l10n.tr("notes.detail.image_unavailable")).foregroundStyle(.secondary)
-                        } else { ProgressView() }
+            GeometryReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if note.hasImage {
+                            VStack(alignment: .leading, spacing: 10) {
+                                if let image {
+                                    Image(nsImage: image).resizable().scaledToFit()
+                                        .frame(maxHeight: max(120, proxy.size.height - 96))
+                                        .clipShape(RoundedRectangle(cornerRadius: 13))
+                                        .accessibilityLabel(l10n.tr("notes.detail.image_a11y"))
+                                } else if missing {
+                                    Text(l10n.tr("notes.detail.image_unavailable")).foregroundStyle(.secondary)
+                                } else { ProgressView() }
+                                HStack(alignment: .top, spacing: 12) {
+                                    if hasCaption {
+                                        Text(note.caption).font(.system(size: 17, weight: .medium))
+                                            .lineSpacing(3).textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    Button(action: edit) {
+                                        Label(captionActionTitle, systemImage: "pencil").fixedSize()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .help(captionActionTitle)
+                                    .accessibilityLabel(captionActionTitle)
+                                    if !hasCaption {
+                                        Spacer(minLength: 0)
+                                    }
+                                }
+                            }
+                        } else if !note.caption.isEmpty {
+                            Text(note.caption).font(.system(size: 19, weight: .medium))
+                                .lineSpacing(4).textSelection(.enabled)
+                        }
+                        if !note.quote.isEmpty {
+                            Text(note.quote).textSelection(.enabled).lineSpacing(3)
+                                .font(.system(size: 14))
+                                .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                                .background(SettingsTheme.card, in: RoundedRectangle(cornerRadius: 14))
+                        }
+                        Text([note.source, note.created.formatted(.dateTime.day().month().year().hour().minute().locale(l10n.language.locale))]
+                            .filter { !$0.isEmpty }.joined(separator: "  ·  "))
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
                     }
-                    if !note.caption.isEmpty {
-                        Text(note.caption).font(.system(size: 19, weight: .medium))
-                            .lineSpacing(4).textSelection(.enabled)
-                    }
-                    if !note.quote.isEmpty {
-                        Text(note.quote).textSelection(.enabled).lineSpacing(3)
-                            .font(.system(size: 14))
-                            .padding(16).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(SettingsTheme.card, in: RoundedRectangle(cornerRadius: 14))
-                    }
-                    Text([note.source, note.created.formatted(date: .abbreviated, time: .shortened)]
-                        .filter { !$0.isEmpty }.joined(separator: "  ·  "))
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack {
-                Button(l10n.tr("notes.detail.reveal_finder")) {
+                Button {
                     NSWorkspace.shared.activateFileViewerSelecting([shelf.archive.directory(for: note.id)])
-                }.buttonStyle(.borderless).foregroundStyle(.secondary)
+                } label: {
+                    ViewThatFits(in: .horizontal) {
+                        Text(l10n.tr("notes.detail.reveal_finder")).fixedSize()
+                        Image(systemName: "folder").frame(width: 24, height: 24)
+                    }
+                }
+                .buttonStyle(.borderless).foregroundStyle(.secondary)
+                .accessibilityLabel(l10n.tr("notes.detail.reveal_finder"))
+                .help(l10n.tr("notes.detail.reveal_finder"))
                 Spacer()
+                if note.hasImage, let attach = shelf.onAttachToT3 {
+                    Button(action: attach) {
+                        ViewThatFits(in: .horizontal) {
+                            Label(l10n.tr("notes.detail.to_t3"), systemImage: "paperclip").fixedSize()
+                            Image(systemName: "paperclip")
+                        }
+                    }
+                    .accessibilityLabel(l10n.tr("notes.detail.to_t3"))
+                    .help(l10n.tr("notes.detail.to_t3_hint"))
+                    .accessibilityHint(l10n.tr("notes.detail.to_t3_hint"))
+                    .fixedSize()
+                    .disabled(image == nil)
+                }
                 Button {
                     Task {
                         do { try await shelf.copy(note) } catch { shelf.problem = error.localizedDescription }
@@ -344,9 +802,10 @@ private struct NoteDetail: View {
                         .padding(.horizontal, 8)
                 }
                 .buttonStyle(.borderedProminent).tint(.uiAccent).controlSize(.large)
+                .fixedSize()
             }
         }
-        .padding(26)
+        .padding(24)
         .task(id: note.id) {
             guard note.hasImage else { return }
             if let data = try? await shelf.archive.image(for: note.id), !Task.isCancelled {

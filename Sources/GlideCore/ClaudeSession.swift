@@ -6,9 +6,13 @@ public enum ClaudeSessionError: Error, LocalizedError, Equatable {
     case cliNotFound
     case launchFailed(String)
     case notRunning
+    /// The conversation was held with an account that isn't, or may not be, the current one: nothing was sent.
+    case accountChanged
 
     public var errorDescription: String? {
         switch self {
+        case .accountChanged:
+            return ConnectionIdentity.changedMessage
         case .cliNotFound:
             return L10n.tr("claude.error.cli_not_found")
         case let .launchFailed(reason):
@@ -38,6 +42,8 @@ public final class ClaudeSession: ClaudeSessioning {
     public var isRunning: Bool { active?.isRunning ?? false }
 
     private let configProvider: @MainActor () -> ClaudeLaunchConfig?
+    /// Whom Claude Code is signed in as now. Each process keeps what it was when it was launched.
+    private let readAccount: @MainActor () -> ClaudeAccountMark
     private let prewarmStandby: Bool
     private let standbyDelayAfterInit: Duration
     private let standbyDelayAfterPromotion: Duration
@@ -53,15 +59,18 @@ public final class ClaudeSession: ClaudeSessioning {
     ///   - configProvider: Called whenever a process must be launched; nil means the CLI wasn't found.
     ///   - prewarmStandby: Keep a spare process running so `restart` is instant.
     public convenience init(configProvider: @escaping @MainActor () -> ClaudeLaunchConfig?, prewarmStandby: Bool = true) {
-        self.init(configProvider: configProvider, prewarmStandby: prewarmStandby,
+        let account = ClaudeAccountReader()
+        self.init(configProvider: configProvider, readAccount: { account.read() }, prewarmStandby: prewarmStandby,
                   standbyDelayAfterInit: .seconds(2), standbyDelayAfterPromotion: .milliseconds(1500))
     }
 
-    /// Designated initializer with adjustable standby timing (tests use short delays).
-    init(configProvider: @escaping @MainActor () -> ClaudeLaunchConfig?, prewarmStandby: Bool,
+    /// Designated initializer with adjustable standby timing (tests use short delays) and a replaceable account.
+    init(configProvider: @escaping @MainActor () -> ClaudeLaunchConfig?,
+         readAccount: @escaping @MainActor () -> ClaudeAccountMark, prewarmStandby: Bool,
          standbyDelayAfterInit: Duration, standbyDelayAfterPromotion: Duration) {
         _ = claudeIgnoreSIGPIPE
         self.configProvider = configProvider
+        self.readAccount = readAccount
         self.prewarmStandby = prewarmStandby
         self.standbyDelayAfterInit = standbyDelayAfterInit
         self.standbyDelayAfterPromotion = standbyDelayAfterPromotion
@@ -81,8 +90,13 @@ public final class ClaudeSession: ClaudeSessioning {
     }
 
     public func send(text: String, imageJPEG: Data?, priority: MessagePriority?) throws {
+        // Before `start()`: a process that died must not be replaced by one of another account for this message.
+        guard !accountMayHaveChanged else { throw ClaudeSessionError.accountChanged }
+        // Nor by any other: the conversation died with it. Its exit is reported on its own.
+        if let active, active.hasMessages, !active.isRunning { throw ClaudeSessionError.notRunning }
         try start()
         guard let active else { throw ClaudeSessionError.notRunning }
+        active.hasMessages = true
         // Base64 + JSON encoding of a screenshot takes milliseconds: do it on the writer queue.
         active.write { ClaudeStreamEncoder.userMessage(text: text, imageJPEG: imageJPEG, priority: priority) }
     }
@@ -112,6 +126,16 @@ public final class ClaudeSession: ClaudeSessioning {
         for process in processes { process?.terminate() }
     }
 
+    /// The process reads Claude Code's sign-in again by itself, so a conversation can end up with another account.
+    public var accountHasChanged: Bool { active.map { $0.account != readAccount() } ?? false }
+
+    /// Also true once something was sent while no account is known.
+    public var accountMayHaveChanged: Bool {
+        guard let active else { return false }
+        let now = readAccount()
+        return now != active.account || (now == .unknown && active.hasMessages)
+    }
+
     // MARK: Test hooks
 
     /// Process id of the active / standby child (nil when there is none).
@@ -122,11 +146,13 @@ public final class ClaudeSession: ClaudeSessioning {
 
     // MARK: Process management
 
-    /// Makes a process running `config` the active one: promotes a matching standby (instant) or launches anew.
+    /// Makes a process running `config` the active one: promotes a matching standby (instant) or launches anew. A
+    /// standby launched under another account, or one nobody can tell, is never promoted.
     private func activate(config: ClaudeLaunchConfig) throws {
         standbyLaunchTask?.cancel()
         standbyLaunchTask = nil
-        if let spare = standby, spare.isRunning, spare.config == config {
+        if let spare = standby, spare.isRunning, spare.config == config,
+           spare.account != .unknown, spare.account == readAccount() {
             standby = nil
             active = spare
             claudeLog.info("Promoted standby claude (pid \(spare.pid, privacy: .public))")
@@ -154,8 +180,9 @@ public final class ClaudeSession: ClaudeSessioning {
     private func launch(config: ClaudeLaunchConfig) throws -> ClaudeChildProcess {
         nextProcessID += 1
         let id = nextProcessID
+        // The account is read before the launch: a sign-in while the process starts counts as a change.
         let child = try ClaudeChildProcess.launch(
-            id: id, config: config,
+            id: id, config: config, account: readAccount(),
             onEvents: { [weak self] events in self?.receive(events, fromProcess: id) },
             onExit: { [weak self] status, stderrTail in
                 self?.processExited(id: id, status: status, stderrTail: stderrTail)
@@ -178,6 +205,7 @@ public final class ClaudeSession: ClaudeSessioning {
     private func launchStandbyIfNeeded() {
         standbyLaunchTask = nil
         guard prewarmStandby, standby == nil, let active, active.isRunning else { return }
+        guard readAccount() != .unknown else { return } // It could never be promoted.
         do {
             standby = try launch(config: active.config)
         } catch {
@@ -235,6 +263,8 @@ private struct ClaudeInitInfo: Sendable {
 private final class ClaudeChildProcess: @unchecked Sendable {
     let id: UInt64
     let config: ClaudeLaunchConfig
+    /// Whom Claude Code was signed in as just before the launch.
+    let account: ClaudeAccountMark
     private let process: Process
     private let stdin: FileHandle
     private let writeQueue: DispatchQueue
@@ -243,13 +273,16 @@ private final class ClaudeChildProcess: @unchecked Sendable {
 
     /// Set once the process reported `system/init`.
     @MainActor var initInfo: ClaudeInitInfo?
+    /// A message was sent to it.
+    @MainActor var hasMessages = false
 
     var isRunning: Bool { process.isRunning }
     var pid: Int32 { process.processIdentifier }
 
-    private init(id: UInt64, config: ClaudeLaunchConfig, process: Process, stdin: FileHandle) {
+    private init(id: UInt64, config: ClaudeLaunchConfig, account: ClaudeAccountMark, process: Process, stdin: FileHandle) {
         self.id = id
         self.config = config
+        self.account = account
         self.process = process
         self.stdin = stdin
         self.writeQueue = DispatchQueue(label: "app.hyperglide.claude.stdin.\(id)", qos: .userInteractive)
@@ -260,7 +293,7 @@ private final class ClaudeChildProcess: @unchecked Sendable {
         if !stdinClosed { try? stdin.close() }
     }
 
-    static func launch(id: UInt64, config: ClaudeLaunchConfig,
+    static func launch(id: UInt64, config: ClaudeLaunchConfig, account: ClaudeAccountMark,
                        onEvents: @escaping @MainActor @Sendable ([ClaudeEvent]) -> Void,
                        onExit: @escaping @MainActor @Sendable (Int32, String?) -> Void) throws -> ClaudeChildProcess {
         guard ClaudeCLI.isExecutableFile(config.executablePath) else {
@@ -279,7 +312,7 @@ private final class ClaudeChildProcess: @unchecked Sendable {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
-        let child = ClaudeChildProcess(id: id, config: config, process: process, stdin: stdinPipe.fileHandleForWriting)
+        let child = ClaudeChildProcess(id: id, config: config, account: account, process: process, stdin: stdinPipe.fileHandleForWriting)
         let stdoutDone = DispatchSemaphore(value: 0)
         let stderrDone = DispatchSemaphore(value: 0)
         let stderrTail = ClaudeStderrTail(capacity: 40)

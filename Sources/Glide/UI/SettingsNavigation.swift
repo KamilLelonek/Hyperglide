@@ -54,15 +54,6 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
-    /// Sidebar group: rows of one group sit together, groups are separated by space instead of labels.
-    var sidebarGroup: Int {
-        switch self {
-        case .ai, .voice, .shortcuts, .commands: return 0
-        case .astraClips: return 1
-        case .behavior, .permissions: return 2
-        }
-    }
-
     /// 1-based keyboard shortcut index (`⌘1`…`⌘7`).
     var shortcutNumber: Int {
         (Self.allCases.firstIndex(of: self) ?? 0) + 1

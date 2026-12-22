@@ -13,6 +13,8 @@ final class ClaudeSessionTests: XCTestCase {
     private var events: [ClaudeEvent] = []
     private var terminations: [String?] = []
     private var config: ClaudeLaunchConfig?
+    /// Made up: these tests never look at the sign-in of the Mac they run on.
+    private var account = ClaudeAccountMark.account(Data([1]))
 
     override func setUp() async throws {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: Self.fakeCLI)
@@ -32,7 +34,8 @@ final class ClaudeSessionTests: XCTestCase {
     }
 
     private func makeSession(prewarm: Bool) -> ClaudeSession {
-        let session = ClaudeSession(configProvider: { [unowned self] in self.config }, prewarmStandby: prewarm,
+        let session = ClaudeSession(configProvider: { [unowned self] in self.config },
+                                    readAccount: { [unowned self] in self.account }, prewarmStandby: prewarm,
                                     standbyDelayAfterInit: .milliseconds(30),
                                     standbyDelayAfterPromotion: .milliseconds(30))
         session.eventHandler = { [unowned self] in self.events.append($0) }
@@ -146,6 +149,79 @@ final class ClaudeSessionTests: XCTestCase {
         XCTAssertTrue(terminations.isEmpty)
     }
 
+    func testAStandbyOfAnotherAccountIsNeverPromoted() async throws {
+        let session = makeSession(prewarm: true)
+        try session.start()
+        await waitUntil("standby ready") { session.standbyIsInitialized }
+        let old = [try XCTUnwrap(session.activePID), try XCTUnwrap(session.standbyPID)]
+        XCTAssertFalse(session.accountHasChanged)
+        account = .account(Data([2]))
+        XCTAssertTrue(session.accountHasChanged)
+        XCTAssertTrue(session.accountMayHaveChanged)
+
+        try session.restart(config: nil)
+        XCTAssertFalse(old.contains(try XCTUnwrap(session.activePID)), "a process that starts under the account there is now")
+        XCTAssertFalse(session.accountMayHaveChanged)
+        await waitUntil("the old processes are gone") { old.allSatisfy { !isAlive($0) } }
+        try session.send(text: "fresh", imageJPEG: nil, priority: nil)
+        await waitUntil("result") { results.count == 1 }
+        XCTAssertTrue(terminations.isEmpty)
+    }
+
+    func testAnAccountNobodyCanTellGetsOneMessagePerProcess() async throws {
+        account = .unknown
+        let session = makeSession(prewarm: false)
+        try session.start()
+        XCTAssertFalse(session.accountMayHaveChanged, "warming up says nothing to anyone")
+        try session.send(text: "one", imageJPEG: nil, priority: nil)
+        XCTAssertTrue(session.accountMayHaveChanged)
+        XCTAssertFalse(session.accountHasChanged, "its reply still counts")
+        await waitUntil("result") { results.count == 1 }
+        XCTAssertThrowsError(try session.send(text: "two", imageJPEG: nil, priority: nil)) {
+            XCTAssertEqual($0 as? ClaudeSessionError, .accountChanged)
+        }
+        let first = session.activePID
+        try session.restart(config: nil)
+        XCTAssertNotEqual(session.activePID, first)
+        XCTAssertFalse(session.accountMayHaveChanged)
+        account = .account(Data([1]))
+        XCTAssertTrue(session.accountHasChanged, "signed in since the launch")
+    }
+
+    /// The process died and its exit wasn't reported yet: a message for its conversation must not start another one.
+    func testAMessageIsNotHandedToAReplacementOfAnotherAccount() async throws {
+        let session = makeSession(prewarm: false)
+        try session.send(text: "SECRET-A", imageJPEG: nil, priority: nil)
+        await waitUntil("result") { results.count == 1 }
+        let pid = try XCTUnwrap(session.activePID)
+        account = .account(Data([2]))
+        kill(pid, SIGKILL)
+        for _ in 0..<2_000 where session.isRunning { usleep(1_000) } // The main thread is kept, so is the report.
+        XCTAssertFalse(session.isRunning)
+        XCTAssertThrowsError(try session.send(text: "next", imageJPEG: nil, priority: nil)) {
+            XCTAssertEqual($0 as? ClaudeSessionError, .accountChanged)
+        }
+        XCTAssertEqual(session.activePID, pid, "nothing was launched for it")
+        XCTAssertEqual(results.count, 1)
+    }
+
+    /// Even with the same account: the conversation the message belongs to died with the process.
+    func testAMessageForADeadProcessStartsNoOther() async throws {
+        let session = makeSession(prewarm: false)
+        try session.send(text: "first", imageJPEG: nil, priority: nil)
+        await waitUntil("result") { results.count == 1 }
+        let pid = try XCTUnwrap(session.activePID)
+        kill(pid, SIGKILL)
+        for _ in 0..<2_000 where session.isRunning { usleep(1_000) }
+        XCTAssertThrowsError(try session.send(text: "second", imageJPEG: nil, priority: nil)) {
+            XCTAssertEqual($0 as? ClaudeSessionError, .notRunning)
+        }
+        XCTAssertEqual(session.activePID, pid)
+        await waitUntil("the report") { terminations.count == 1 }
+        try session.start()
+        XCTAssertNotEqual(session.activePID, pid, "a new conversation may")
+    }
+
     func testShutdownTerminatesEverything() async throws {
         let session = makeSession(prewarm: true)
         try session.start()
@@ -185,5 +261,109 @@ final class ClaudeSessionTests: XCTestCase {
         }
         XCTAssertFalse(session.isRunning)
         session.interrupt() // No-op when nothing runs.
+    }
+}
+
+/// Whom Claude Code is signed in as, read from made-up settings in a temporary folder.
+@MainActor
+final class ClaudeAccountReaderTests: XCTestCase {
+    private var folder: URL!
+    private var file: URL { folder.appendingPathComponent(".claude.json") }
+    private var settingsFile: URL { folder.appendingPathComponent(".claude/settings.json") }
+    private var managedFile: URL { folder.appendingPathComponent("managed-settings.json") }
+
+    override func setUp() async throws {
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("glide-claude-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent(".claude"), withIntermediateDirectories: true)
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    private func makeReader(_ environment: [String: String] = [:]) -> ClaudeAccountReader {
+        ClaudeAccountReader(environment: ["HOME": folder.path].merging(environment) { _, new in new }, managedSettings: managedFile)
+    }
+
+    private func write(_ object: [String: Any], to file: URL) throws {
+        try JSONSerialization.data(withJSONObject: object).write(to: file, options: .atomic)
+    }
+
+    private func signIn(_ user: String?, organization: String = "org-1", launches: Int = 1) throws {
+        var state: [String: Any] = ["numStartups": launches]
+        if let user { state["oauthAccount"] = ["accountUuid": user, "organizationUuid": organization, "emailAddress": "a@example.com"] }
+        try write(state, to: file)
+    }
+
+    func testOnlyTheAccountAndTheOrganizationCount() throws {
+        let reader = makeReader()
+        XCTAssertEqual(reader.read(), .unknown, "nothing there yet")
+        try signIn("user-1")
+        let first = reader.read()
+        XCTAssertNotEqual(first, .unknown)
+        try signIn("user-1", launches: 2)
+        XCTAssertEqual(reader.read(), first, "Claude Code rewrites the file all the time")
+        try signIn("user-1", organization: "org-2")
+        XCTAssertNotEqual(reader.read(), first)
+        try signIn("user-2")
+        XCTAssertNotEqual(reader.read(), first)
+        try signIn(nil)
+        XCTAssertEqual(reader.read(), .unknown, "signed out")
+        try signIn("user-1")
+        XCTAssertEqual(reader.read(), first)
+        try Data("{".utf8).write(to: file, options: .atomic)
+        XCTAssertEqual(reader.read(), .unknown)
+    }
+
+    func testTheMarkNamesNobody() throws {
+        try signIn("user-1")
+        let mark = makeReader().read()
+        var dumped = ""
+        dump(mark, to: &dumped)
+        XCTAssertFalse(dumped.contains("user-1") || "\(mark)".contains("user-1"), dumped)
+        XCTAssertNotEqual(mark, makeReader().read(), "worth nothing in another run")
+    }
+
+    func testCredentialsThatComeBeforeTheAccount() throws {
+        try signIn("user-1")
+        XCTAssertEqual(makeReader(["ANTHROPIC_API_KEY": "sk-test"]).read(), .environment)
+        XCTAssertNotEqual(makeReader(["ANTHROPIC_API_KEY": ""]).read(), .environment)
+        for name in ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_PROFILE"] {
+            XCTAssertEqual(makeReader([name: "1"]).read(), .unknown, "\(name): that sign-in can change by itself")
+            XCTAssertEqual(makeReader([name: "1", "ANTHROPIC_API_KEY": "sk-test"]).read(), .unknown, name)
+        }
+    }
+
+    func testSettingsThatNameCredentialsProveNothing() throws {
+        try signIn("user-1")
+        let reader = makeReader()
+        XCTAssertNotEqual(reader.read(), .unknown)
+        for settings in [settingsFile, managedFile] {
+            let others: [[String: Any]] = [["apiKeyHelper": "/bin/key"], ["env": ["CLAUDE_CODE_USE_VERTEX": "1"]],
+                                           ["env": ["ANTHROPIC_AUTH_TOKEN": "t"]]]
+            for other in others {
+                try write(other, to: settings)
+                XCTAssertEqual(reader.read(), .unknown, "\(other.keys)")
+            }
+            try write(["env": ["EDITOR": "vi"]], to: settings)
+            XCTAssertNotEqual(reader.read(), .unknown)
+        }
+    }
+
+    func testOnlyARegularFileOfReasonableSizeIsRead() throws {
+        XCTAssertEqual(mkfifo(file.path, 0o600), 0)
+        XCTAssertEqual(makeReader().read(), .unknown, "and it doesn't wait for anyone to write")
+        try FileManager.default.removeItem(at: file)
+        try signIn("user-1")
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: UInt64(ClaudeAccountReader.sizeLimit) + 1)
+        try handle.close()
+        XCTAssertEqual(makeReader().read(), .unknown)
+    }
+
+    func testTheFilesFollowClaudeCodesFolder() throws {
+        try signIn("user-1")
+        let elsewhere = folder.appendingPathComponent("elsewhere")
+        XCTAssertEqual(makeReader(["CLAUDE_CONFIG_DIR": elsewhere.path]).read(), .unknown)
     }
 }

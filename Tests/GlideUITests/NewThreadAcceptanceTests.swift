@@ -88,8 +88,9 @@ final class NewThreadAcceptanceTests: XCTestCase {
             setRecording: { _ in },
             setConversation: { _ in },
             feedback: { text, error in panel.showLocalFeedback(text, error: error) },
-            actions: LocalCommandActions(openT3: { _ in "" }, screenStudio: { _ in "" }, note: { _ in "" }),
-            perf: perf
+            actions: LocalCommandActions(openT3: { _, _ in "" }, screenStudio: { _, _ in "" }, note: { _, _ in "" }),
+            perf: perf,
+            keys: APIKeyStore(storage: InMemoryAPIKeyStorage(), allowsEnvironment: false, environment: { [:] })
         )
 
         let delegate = AcceptanceDelegate(
@@ -229,8 +230,9 @@ final class NewThreadAcceptanceTests: XCTestCase {
             setRecording: { _ in },
             setConversation: { _ in },
             feedback: { _, _ in },
-            actions: LocalCommandActions(openT3: { _ in "" }, screenStudio: { _ in "" }, note: { _ in "" }),
-            perf: perf
+            actions: LocalCommandActions(openT3: { _, _ in "" }, screenStudio: { _, _ in "" }, note: { _, _ in "" }),
+            perf: perf,
+            keys: APIKeyStore(storage: InMemoryAPIKeyStorage(), allowsEnvironment: false, environment: { [:] })
         )
 
         let voiceCommands = ["nowy wątek", "nowa rozmowa", "wyczyść historię", "zacznij od nowa"]

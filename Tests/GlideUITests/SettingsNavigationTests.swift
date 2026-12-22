@@ -52,7 +52,6 @@ final class SettingsNavigationTests: XCTestCase {
         XCTAssertNil(SettingsSection.section(forShortcutNumber: 8))
         XCTAssertEqual(SettingsSection.section(forShortcutNumber: 4), .commands)
         XCTAssertEqual(Set(sections.map(\.title)).count, sections.count, "Titles must not repeat")
-        XCTAssertEqual(sections.map(\.sidebarGroup), [0, 0, 0, 0, 1, 2, 2])
         XCTAssertEqual(SettingsBrand.wordmark, "Hyperglide")
 
         XCTAssertEqual(SettingsSection.ai.stepped(by: -1), .ai)

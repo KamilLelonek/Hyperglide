@@ -61,4 +61,65 @@ final class SpeechActivityTests: XCTestCase {
         XCTAssertEqual(next.count, 16_000, "0.3 s of quiet and both stretches of voice, nothing of the first utterance")
         XCTAssertLessThan(next.prefix(4_800).map(abs).max() ?? 1, 0.001)
     }
+
+    /// Revoked consent: once `setConsumer` returns, the old recognizer gets nothing more, not even a buffer the tap
+    /// had already taken in, and that buffer does not go to the next recognizer instead. After `close`, nobody.
+    /// The tap is held in the sink's clock, which it reads before the levels are worked out and the buffer handed on.
+    func testAReplacedConsumerGetsNothingOnceTheSwitchReturns() throws {
+        var random = SystemRandomNumberGenerator()
+        let log = DeliveryLog()
+        let limit: TimeInterval = 5
+        let entered = DispatchSemaphore(value: 0), gate = DispatchSemaphore(value: 0)
+        let switching = DispatchSemaphore(value: 0), switched = DispatchSemaphore(value: 0)
+        let consumed = DispatchSemaphore(value: 0)
+        defer { gate.signal() } // Whatever fails, the tap is let go.
+        let sink = SpeechAudioSink(recorder: nil, now: {
+            if log.isFirstClockRead() {
+                entered.signal()
+                _ = gate.wait(timeout: .now() + limit)
+            }
+            return 0
+        }, levelHandler: { _ in })
+        sink.setConsumer { _ in log.append("old") }
+        nonisolated(unsafe) let first = try buffer(0.3, frames: 1_600, rate: 16_000, random: &random)
+        DispatchQueue.global().async {
+            sink.consume(first)
+            consumed.signal()
+        }
+        guard entered.wait(timeout: .now() + limit) == .success else {
+            return XCTFail("the tap never took the buffer in")
+        }
+        DispatchQueue.global().async {
+            switching.signal()
+            sink.setConsumer { _ in log.append("new") }
+            log.append("switched")
+            switched.signal()
+        }
+        guard switching.wait(timeout: .now() + limit) == .success else {
+            return XCTFail("the switch never started")
+        }
+        // A signal that must not come while the tap holds the buffer.
+        let early = switched.wait(timeout: .now() + 0.2)
+        XCTAssertEqual(early, .timedOut, "the switch waits for the buffer the tap took in")
+        gate.signal()
+        if early == .timedOut {
+            XCTAssertEqual(switched.wait(timeout: .now() + limit), .success, "the switch ends once the buffer is handed on")
+        }
+        XCTAssertEqual(consumed.wait(timeout: .now() + limit), .success, "the tap finished")
+        XCTAssertEqual(log.entries, ["old", "switched"], "the buffer taken in stays with the old consumer")
+
+        sink.consume(try buffer(0.3, frames: 1_600, rate: 16_000, random: &random))
+        sink.close()
+        sink.consume(try buffer(0.3, frames: 1_600, rate: 16_000, random: &random))
+        XCTAssertEqual(log.entries, ["old", "switched", "new"], "one buffer for the new one, none after close")
+    }
+}
+
+private final class DeliveryLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _entries: [String] = []
+    private var clockReads = 0
+    var entries: [String] { lock.withLock { _entries } }
+    func append(_ entry: String) { lock.withLock { _entries.append(entry) } }
+    func isFirstClockRead() -> Bool { lock.withLock { clockReads += 1; return clockReads == 1 } }
 }

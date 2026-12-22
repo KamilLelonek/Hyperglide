@@ -163,6 +163,96 @@ final class ScreenStudioMCPClientTests: XCTestCase {
         print("LIVE phase=\(state.phase) displays=\(state.displays.count) canRecord=\(permissions?["canRecord"] ?? false)")
     }
 
+    // MARK: Cancellation
+
+    func testCancelledCallSendsNothing() async {
+        for tool in ["recording_get_state", "recording_start"] {
+            let task = Task { _ = try await self.client.callTool(tool, action: "a", timeout: 1) }
+            task.cancel()
+            await assertCancelled(task, tool)
+        }
+        XCTAssertTrue(server.methods.isEmpty, "not even initialize")
+        XCTAssertEqual(server.phase, "idle")
+    }
+
+    /// `connect` has no check of its own on entry: the request's child task stops before the transport.
+    func testCancelledConnectReachesNoTransport() async {
+        let client = self.client!
+        let task = Task { try await client.connect(timeout: 1) }
+        task.cancel()
+
+        await assertCancelled(task)
+        XCTAssertTrue(server.methods.isEmpty, "initialize never reached the transport")
+        XCTAssertNil(client.sessionID)
+    }
+
+    func testInitializeReplyAfterCancellationOpensNoSessionAndCallsNoTool() async {
+        let transport = ScreenStudioCancellingTransport(server)
+        let client = ScreenStudioMCPClient(transport: transport)
+        server.phase = "recording"
+        let task = Task { _ = try await client.callTool("recording_pause", action: "wstrzymaj nagrywanie", timeout: 1) }
+        transport.cancel(task, after: "initialize")
+
+        await assertCancelled(task)
+        XCTAssertEqual(transport.cancellations, 1)
+        XCTAssertEqual(server.methods, ["initialize"], "no notifications/initialized, no tools/call")
+        XCTAssertTrue(server.toolCalls.isEmpty)
+        XCTAssertEqual(server.phase, "recording", "the pause was not executed")
+        XCTAssertNil(client.sessionID, "the late reply opened no session")
+    }
+
+    func testReadReplyAfterCancellationIsNotReturned() async {
+        let transport = ScreenStudioCancellingTransport(server)
+        let client = ScreenStudioMCPClient(transport: transport)
+        let task = Task { _ = try await client.callTool("recording_get_state", action: "s", timeout: 1) }
+        transport.cancel(task, after: "recording_get_state")
+
+        await assertCancelled(task)
+        XCTAssertEqual(transport.cancellations, 1)
+        XCTAssertEqual(server.toolCalls, ["recording_get_state"])
+    }
+
+    func testExpiredSessionIsNotRenewedAfterCancellation() async throws {
+        let transport = ScreenStudioCancellingTransport(server)
+        let client = ScreenStudioMCPClient(transport: transport)
+        _ = try await client.callTool("recording_get_state", action: "s", timeout: 1)
+        server.expireSessionBeforeNextCall = true
+        let task = Task { _ = try await client.callTool("recording_get_state", action: "s", timeout: 1) }
+        transport.cancel(task, after: "recording_get_state")
+
+        await assertCancelled(task)
+        XCTAssertEqual(transport.cancellations, 1)
+        XCTAssertEqual(server.methods.filter { $0 == "initialize" }.count, 1, "no new session after cancellation")
+        XCTAssertEqual(server.toolCalls, ["recording_get_state"], "the read was not repeated")
+    }
+
+    func testControlToolCancelledInFlightIsNotRetried() async throws {
+        _ = try await client.callTool("recording_get_state", action: "s", timeout: 1)
+        server.phase = "recording"
+        server.hangingTools = ["recording_pause"]
+        let client = self.client!
+        let task = Task { _ = try await client.callTool("recording_pause", action: "wstrzymaj nagrywanie", timeout: 5) }
+        for _ in 0..<500 where !server.toolCalls.contains("recording_pause") {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertTrue(server.toolCalls.contains("recording_pause"), "the pause reached the server")
+        task.cancel()
+
+        await assertCancelled(task)
+        XCTAssertEqual(server.toolCalls.filter { $0 == "recording_pause" }.count, 1, "sent once, never repeated")
+    }
+
+    private func assertCancelled(_ task: Task<Void, Error>, _ message: String = "",
+                                 file: StaticString = #filePath, line: UInt = #line) async {
+        do {
+            try await task.value
+            XCTFail("expected CancellationError \(message)", file: file, line: line)
+        } catch is CancellationError {
+        } catch {
+            XCTFail("expected CancellationError, got \(error) \(message)", file: file, line: line)
+        }
+    }
+
     // MARK: Decoding
 
     func testExtractMessageSkipsNotificationsAndOtherIDs() {
@@ -221,5 +311,79 @@ final class ScreenStudioMCPClientTests: XCTestCase {
         }
         XCTAssertTrue(ScreenStudioError.mcpUnavailable.errorDescription!.contains("127.0.0.1:38240"))
         XCTAssertTrue(ScreenStudioError.noResponse(action: "x", seconds: 45).errorDescription!.contains("Nie ponawiam"))
+    }
+}
+
+/// Passes every request to the fake server. `cancel(_:after:)` cancels a task right after the fake replied
+/// to a step (a late answer together with Stop), once. `hold(_:)` defers every later request for a step
+/// until its task is cancelled (at most 30 s) and counts them. A step is a tool name or a JSON-RPC method
+/// such as "initialize". Also used by ScreenStudioControlTests.
+final class ScreenStudioCancellingTransport: ScreenStudioHTTPTransport, @unchecked Sendable {
+    let server: FakeScreenStudioServer
+    private let lock = NSLock()
+    private var step: String?
+    private var cancelTask: (@Sendable () -> Void)?
+    private var fired = 0
+    private var heldStep: String?
+    private var held = 0
+
+    init(_ server: FakeScreenStudioServer) {
+        self.server = server
+    }
+
+    var cancellations: Int {
+        lock.lock(); defer { lock.unlock() }
+        return fired
+    }
+
+    func cancel<Success: Sendable, Failure: Error>(_ task: Task<Success, Failure>, after step: String) {
+        lock.lock(); defer { lock.unlock() }
+        self.step = step
+        cancelTask = { task.cancel() }
+    }
+
+    var heldRequests: Int {
+        lock.lock(); defer { lock.unlock() }
+        return held
+    }
+
+    func hold(_ step: String) {
+        lock.lock(); defer { lock.unlock() }
+        heldStep = step
+    }
+
+    func send(_ request: ScreenStudioHTTPRequest) async throws -> ScreenStudioHTTPResponse {
+        let object = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any]
+        let method = object?["method"] as? String
+        let tool = (object?["params"] as? [String: Any])?["name"] as? String
+        if countHold(method: method, tool: tool) {
+            // Ends with CancellationError when the task is cancelled; never forwards a cancelled request.
+            try await Task.sleep(nanoseconds: 30_000_000_000)
+        }
+        let response = try await server.send(request)
+        takeTrigger(method: method, tool: tool)?()
+        return response
+    }
+
+    private static func matches(_ step: String?, method: String?, tool: String?) -> Bool {
+        guard let step else { return false }
+        return step == method || (method == "tools/call" && step == tool)
+    }
+
+    private func countHold(method: String?, tool: String?) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard Self.matches(heldStep, method: method, tool: tool) else { return false }
+        held += 1
+        return true
+    }
+
+    private func takeTrigger(method: String?, tool: String?) -> (@Sendable () -> Void)? {
+        lock.lock(); defer { lock.unlock() }
+        guard Self.matches(step, method: method, tool: tool) else { return nil }
+        self.step = nil
+        fired += 1
+        let action = cancelTask
+        cancelTask = nil
+        return action
     }
 }

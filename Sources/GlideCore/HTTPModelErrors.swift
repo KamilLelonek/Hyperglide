@@ -90,7 +90,61 @@ enum HTTPModelFeature: String, Sendable, Hashable, CaseIterable {
     case maxTokensField
 }
 
-enum HTTPModelErrors {
+public enum HTTPModelErrors {
+
+    /// Specific provider error reasons that callers may handle specially (e.g. automatic model fallback).
+    public enum Reason: Sendable, Equatable {
+        /// Anthropic refused the request (HTTP 400) because 30-day data retention is disabled.
+        case dataRetentionRequired
+    }
+
+    /// Case-insensitive substrings matched in an HTTP 400 error message for Anthropic's 30-day data
+    /// retention refusal. Kept in one place so a wording change in the API needs only a single edit.
+    /// Source: Anthropic API docs (`platform.claude.com/docs`: `api-and-data-retention` and `api/errors`):
+    /// HTTP 400, `error.type = "invalid_request_error"`,
+    /// `"In order to access this model, your organization or workspace must have data retention enabled."`.
+    static let dataRetentionErrorPhrases = ["must have data retention enabled"]
+
+    /// User-facing reason when Anthropic rejects Opus 5.6 because 30-day data retention is disabled.
+    public static var dataRetentionMessage: String { L10n.tr("http.error.data_retention_opus56") }
+
+    /// User-facing reason when Hyperglide automatically switches the active model from Opus 5.6 to Opus 5.5.
+    public static var dataRetentionSwitchedMessage: String { L10n.tr("http.error.data_retention_opus56_switched") }
+
+    /// User-facing reason when a late refusal updates the remembered Anthropic choice without changing the active model.
+    public static var dataRetentionRememberedMessage: String { L10n.tr("http.error.data_retention_opus56_remembered") }
+
+    /// True when an HTTP 400 error refuses the request because the account lacks required data retention.
+    /// Key errors always take precedence (`messageSaysKeyIsInvalid`).
+    static func isDataRetentionRefusal(status: Int?, type: String?, message: String?, code: Int? = nil) -> Bool {
+        guard effectiveStatus(status: status, type: type, code: code) == 400 else { return false }
+        guard !messageSaysKeyIsInvalid(message) else { return false }
+        if let type, type != "invalid_request_error", type != "INVALID_ARGUMENT", type != "FAILED_PRECONDITION" {
+            return false
+        }
+        let lowered = (message ?? "").lowercased()
+        return !lowered.isEmpty && dataRetentionErrorPhrases.contains { lowered.contains($0) }
+    }
+
+    /// True for the built-in Anthropic preset's Opus 5.6 model (not OpenRouter or custom endpoints).
+    static func isAnthropicOpus56(_ config: HTTPModelConfig) -> Bool {
+        config.isAnthropicPreset && HTTPModelConfig.isOpus56Model(config.model)
+    }
+
+    /// Classifies a failure into a specific reason when the response body matches a known pattern.
+    static func reason(for failure: HTTPModelFailure) -> Reason? {
+        guard case let .api(status, type, message, code) = failure else { return nil }
+        if isDataRetentionRefusal(status: status, type: type, message: message, code: code) {
+            return .dataRetentionRequired
+        }
+        return nil
+    }
+
+    /// Classifies `error` when it is the built-in Anthropic preset's Opus 5.6 data-retention refusal.
+    public static func reason(for error: Error, config: HTTPModelConfig) -> Reason? {
+        guard isAnthropicOpus56(config), let failure = error as? HTTPModelFailure else { return nil }
+        return reason(for: failure)
+    }
 
     // MARK: Parsing error bodies
 
@@ -264,6 +318,10 @@ enum HTTPModelErrors {
         case let .some(code) where (500...599).contains(code):
             return L10n.format("http.error.5xx", provider, String(code), details)
         case 400:
+            if isAnthropicOpus56(config),
+               isDataRetentionRefusal(status: status, type: type, message: message, code: code) {
+                return dataRetentionMessage
+            }
             return L10n.format("http.error.400", provider, details)
         case let .some(code):
             return L10n.format("http.error.http_code", provider, String(code), details)

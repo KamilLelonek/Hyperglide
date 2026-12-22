@@ -249,6 +249,31 @@ final class RiskGateTests: XCTestCase {
         UIElementInfo(id: 0, role: role, label: label, frame: .zero, enabled: enabled)
     }
 
+    func testReturnUsesTheDefaultButtonsOperation() {
+        for label in ["Zapłać", "Pay"] {
+            let target = LiveKeyCheck.Target(focused: live("AXTextField", "Name"), defaultButton: live("AXButton", label))
+            XCTAssertEqual(LiveKeyCheck.question(key: "return", target: target, appName: "Store")?.operation, .pay)
+            XCTAssertNil(LiveKeyCheck.question(key: "space", target: target, appName: "Store"))
+        }
+    }
+
+    func testFinderApprovalCannotMoveToAnotherSelectionInSameList() {
+        let salt = ConsentGuard.newSalt()
+        let list = ConsentTargetIdentity(appName: "Finder", bundleID: "com.apple.finder", pid: 80,
+                                         windowIdentity: "win-1", elementRole: "AXOutline", elementIdentityKey: "list-1")
+        func selection(_ path: String) -> ConsentSnapshot {
+            let file = ConsentField.make(kind: .file, label: "", rawValue: path, isSensitive: false, isReadable: true, salt: salt)
+            return ConsentSnapshot(operation: .delete, rawOperationPayload: "key:command+delete",
+                                   target: list, fields: [file], salt: salt)
+        }
+        let first = selection("/synthetic/A.txt")
+        XCTAssertTrue(ConsentGuard.formatPrompt(for: first).contains("/synthetic/A.txt"))
+        XCTAssertEqual(ConsentGuard.verify(approved: first, live: .verified(selection("/synthetic/B.txt")),
+                                           approvedAt: 1, now: 2), .changed)
+        XCTAssertEqual(ConsentGuard.verify(approved: first, live: .unverifiable(.unverifiable),
+                                           approvedAt: 1, now: 2), .unverifiable)
+    }
+
     func testLiveReturnChecksTheDefaultButton() {
         let emptyTrash = live("AXButton", "Empty Trash")
         func question(_ key: String, focused: UIElementInfo?, defaultButton: UIElementInfo?, text: String? = nil) -> String? {
@@ -369,5 +394,314 @@ final class RiskGateTests: XCTestCase {
         XCTAssertTrue(PasswordCheck.confirmCovers("Type your password into the login field?"))
         XCTAssertFalse(PasswordCheck.confirmCovers("Fill in the form?"))
         XCTAssertFalse(PasswordCheck.confirmCovers("Click “Send” in Mail?"))
+    }
+
+    func testPasswordLabelsAreSeparateFromOtherSensitiveLabels() {
+        for label in ["Password", "Confirm password *", "new-password", "Passcode", "Hasło", "HASŁO:", "Powtórz hasło", "Potwierdzenie hasła"] {
+            XCTAssertTrue(ConsentGuard.isPasswordLabel(label), label)
+        }
+        for label in ["PIN", "CVV", "CVC", "Numer karty", "Card number", "Kod SMS", "Kod BLIK", "Kod dostępu", "Security code", "Token", "Klucz API"] {
+            XCTAssertFalse(ConsentGuard.isPasswordLabel(label), label)
+            XCTAssertTrue(ConsentGuard.isSensitiveLabel(label), "\(label) is still sensitive")
+        }
+        for label in ["", "E-mail", "Passport number", "Hasłowanie"] {
+            XCTAssertFalse(ConsentGuard.isPasswordLabel(label), label)
+        }
+    }
+
+    func testPasswordWordsFormsAndCompounds() {
+        for label in ["Passphrase", "Pass phrase", "passwd", "pwd", "PWD:", "loginPassword", "login_password", "newpassword",
+                      "userPwd", "password2", "PassWord", "hasłem", "Zaloguj hasłem", "haśle", "ha\u{0073}\u{0301}le", "hasłu", "haseł", "noweHasło", "haslo_1"] {
+            XCTAssertTrue(ConsentGuard.isPasswordLabel(label), label)
+        }
+        for label in ["PIN", "Kod PIN", "CVV2", "cardNumber", "Numer karty", "Kod SMS", "2FA", "kodBLIK", "Token", "Passport", "Compass", "Hasłowanie"] {
+            XCTAssertFalse(ConsentGuard.isPasswordLabel(label), label)
+        }
+        // The wider password words leave the other rule as it was.
+        for label in ["Passphrase", "pwd", "loginPassword", "hasłem"] {
+            XCTAssertFalse(ConsentGuard.isSensitiveLabel(label), label)
+        }
+        XCTAssertEqual(KeyCodes.parseCombo("enter")?.focusMovingKey, "\n")
+        XCTAssertEqual(KeyCodes.parseCombo("shift+tab")?.focusMovingKey, "\t")
+        XCTAssertNil(KeyCodes.parseCombo("cmd+tab")?.focusMovingKey)
+    }
+
+    func testOneTimeCodesAreNotPasswords() {
+        for label in ["One-time password", "one-time passcode", "oneTimePassword", "oneTimePasscode", "onetimepassword", "one_time_password",
+                      "Hasło jednorazowe", "Jednorazowe hasło", "Hasło SMS", "Hasło SMS:", "Hasło z SMS *", "OTP", "OTP password", "Kod OTP",
+                      "Wpisz hasło jednorazowe", "Podaj swoje hasło SMS:", "Wprowadź hasło jednorazowe *", "Hasło SMS (6 cyfr)", "Hasło SMS 6 cyfr",
+                      "Enter one-time password", "Enter your one-time password (6 digits):", "Type the one-time passcode", "Provide SMS password 6-digit"] {
+            XCTAssertFalse(ConsentGuard.isPasswordLabel(label), label)
+            XCTAssertTrue(ConsentGuard.hasCodeRules(label), "\(label) is let through as a code, so it has the rules of codes")
+        }
+        // Not just the name of a code: a password field.
+        for label in ["Password. OTP is not accepted", "Hasło. OTP nie jest akceptowane", "Password - OTP", "Password (OTP)", "Hasło (OTP)",
+                      "Password: OTP", "Password\nOTP", "Password OTP", "Hasło\nSMS", "Hasło. SMS", "One-time password or password",
+                      "One time - password", "Password, not a one-time password", "Wpisz hasło", "Enter your password (6 digits)",
+                      "Hasło (6 cyfr)", "Wpisz hasło. Hasło jednorazowe", "Nie wpisuj hasła jednorazowego", "Hasło SMS (6 cyfr) lub hasło",
+                      "Hasło SMS (6 cyfr", "Hasło SMS (stałe)", "Hasło SMS\n(6 cyfr)", "Enter one-time password. Or your password"] {
+            XCTAssertTrue(ConsentGuard.isPasswordLabel(label), label)
+        }
+        for label in ["One-time password", "one-time passcode", "Hasło jednorazowe", "Hasło SMS", "OTP"] {
+            XCTAssertTrue(ConsentGuard.isSensitiveLabel(label), "\(label) keeps the rules of codes")
+        }
+        for label in ["Password or one-time password", "Hasło / OTP", "OTP/Password", "Hasło lub OTP", "Temporary password",
+                      "passwordConfirmation", "passwordconfirmation", "passwordfield", "Pass word", "pass-code", "confirmHasla", "confirmhasla"] {
+            XCTAssertTrue(ConsentGuard.isPasswordLabel(label), label)
+        }
+        for label in ["Pass", "Bypass", "Passenger", "Passport", "Password-less".replacingOccurrences(of: "-", with: "")] {
+            XCTAssertFalse(ConsentGuard.isPasswordLabel(label), label)
+        }
+    }
+
+    func testAFailedCommandIsDescribedWithoutItsText() {
+        for action in [Action.type("synthetic"), .set(.element(4), "synthetic"), .key([KeyCombo(key: "s")])] {
+            XCTAssertFalse(action.uiDescriptionWithoutText.contains("synthetic"))
+            XCTAssertNotEqual(action.uiDescriptionWithoutText, action.uiActivityDescription)
+        }
+        let click = Action.click(.element(4), button: .left, count: 1, modifiers: [])
+        XCTAssertEqual(click.uiDescriptionWithoutText, click.uiActivityDescription)
+        let tab = Action.key([KeyCombo(key: "tab")])
+        XCTAssertEqual(tab.uiDescriptionWithoutText, tab.uiActivityDescription)
+        XCTAssertTrue(ConsentGuard.isConsentStop(ConsentGuard.stopMessage(for: .password) + "\n16"))
+        XCTAssertFalse(ConsentGuard.isConsentStop("16\n" + ConsentGuard.stopMessage(for: .password)))
+    }
+
+    func testKeysThatEnterText() {
+        for token in ["a", "A", "7", "?", "space", "opt+a", "cmd+v", "cmd+shift+v", "cmd+opt+shift+v", "ctrl+y"] {
+            XCTAssertEqual(KeyCodes.parseCombo(token)?.entersText, true, token)
+        }
+        for token in ["tab", "shift+tab", "enter", "esc", "delete", "left", "f5", "cmd+a", "cmd+c", "ctrl+a"] {
+            XCTAssertEqual(KeyCodes.parseCombo(token)?.entersText, false, token)
+        }
+        XCTAssertEqual(KeyCodes.parseCombo("shift+tab")?.tabsToAnotherField, true)
+        XCTAssertEqual(KeyCodes.parseCombo("cmd+tab")?.tabsToAnotherField, false)
+    }
+
+    // MARK: Ticket 11 — Polish & English coverage
+
+    func testPolishRiskyButtonsAndFalsePositives() {
+        let s = screen(app: "Poczta", bundleID: nil, [
+            element(1, "Wyślij"),
+            element(2, "Opublikuj post"),
+            element(3, "Zapłać 199,00 zł"),
+            element(4, "Usuń konto"),
+            element(5, "Przejdź do kasy"),
+            element(6, "Potwierdź i zapłać"),
+            element(7, "Opróżnij Kosz"),
+            element(8, "Odrzuć zmiany"),
+            element(9, "Przenieś do Kosza"),
+            element(10, "Wysyłka jutro"),
+            element(11, "Koszt dostawy"),
+            element(12, "Zapisz"),
+            element(13, "Anuluj"),
+            element(14, "Kup teraz"),
+            element(15, "Wy\u{200B}ślij"),
+        ])
+        for id in [1, 2, 3, 4, 5, 6, 7, 8, 9, 14, 15] {
+            XCTAssertNotNil(RiskGate.question(for: click(.element(id)), screen: s, openedApp: nil), "element #\(id) must ask")
+        }
+        for id in [10, 11, 12, 13] {
+            XCTAssertNil(RiskGate.question(for: click(.element(id)), screen: s, openedApp: nil), "element #\(id) must not ask")
+        }
+        XCTAssertEqual(RiskGate.classifyOperation(label: "Wyślij"), .send)
+        XCTAssertEqual(RiskGate.classifyOperation(label: "Opublikuj post"), .publish)
+        XCTAssertEqual(RiskGate.classifyOperation(label: "Zapłać"), .pay)
+        XCTAssertEqual(RiskGate.classifyOperation(label: "Usuń"), .delete)
+        XCTAssertEqual(RiskGate.classifyOperation(label: "Publish"), .publish)
+        XCTAssertEqual(RiskGate.classifyOperation(label: "Buy now"), .pay)
+    }
+
+    func testPolishWarningDialogsAndTrash() {
+        let warningText = "Usunąć 3 pliki na stałe? Tej operacji nie można cofnąć."
+        let s = screen(app: "Finder", bundleID: "com.apple.finder", [
+            inDialog(1, "Tak, usuń", warningText),
+            inDialog(2, "Potwierdź", warningText),
+            inDialog(3, "Anuluj", warningText),
+            inDialog(4, "Nie usuwaj", warningText),
+            inDialog(5, "Zachowaj oba", warningText),
+            element(6, "Raport.pdf", role: "AXImage"),
+            element(7, "Kosz", role: "AXDockItem"),
+            element(8, "Koszt", role: "AXDockItem"),
+        ])
+        XCTAssertNotNil(RiskGate.question(for: click(.element(1)), screen: s, openedApp: nil))
+        XCTAssertNotNil(RiskGate.question(for: click(.element(2)), screen: s, openedApp: nil))
+        XCTAssertNil(RiskGate.question(for: click(.element(3)), screen: s, openedApp: nil))
+        XCTAssertNil(RiskGate.question(for: click(.element(4)), screen: s, openedApp: nil))
+        XCTAssertNil(RiskGate.question(for: click(.element(5)), screen: s, openedApp: nil))
+        XCTAssertNotNil(RiskGate.question(for: .drag(from: .element(6), to: .element(7)), screen: s, openedApp: nil))
+        XCTAssertNil(RiskGate.question(for: .drag(from: .element(6), to: .element(8)), screen: s, openedApp: nil))
+    }
+
+    func testPolishMailAndMessagingShortcuts() {
+        let poczta = screen(app: "Poczta", bundleID: nil)
+        let wiadomosci = screen(app: "Wiadomości", bundleID: nil)
+        let mailSend = Action.key([KeyCombo(modifiers: [.command, .shift], key: "d")])
+        XCTAssertNotNil(RiskGate.question(for: mailSend, screen: poczta, openedApp: nil))
+        XCTAssertNotNil(RiskGate.question(for: .key([KeyCombo(key: "return")]), screen: wiadomosci, openedApp: nil))
+        XCTAssertNotNil(RiskGate.question(for: .type("Cześć\n"), screen: wiadomosci, openedApp: nil))
+        XCTAssertEqual(RiskGate.riskyShortcutOperation(KeyCombo(modifiers: [.command], key: "return"),
+                                                       bundleID: "com.apple.Notes", appName: "Notes"), .send)
+        XCTAssertEqual(RiskGate.riskyShortcutOperation(KeyCombo(modifiers: [.control], key: "return"),
+                                                       bundleID: "com.apple.Notes", appName: "Notes"), .send)
+        XCTAssertEqual(RiskGate.riskyShortcutOperation(KeyCombo(modifiers: [.command, .shift], key: "d"),
+                                                       bundleID: "com.apple.mail", appName: "Mail"), .send)
+        XCTAssertEqual(RiskGate.riskyShortcutOperation(KeyCombo(modifiers: [.command], key: "delete"),
+                                                       bundleID: "com.apple.finder", appName: "Finder"), .delete)
+        XCTAssertNil(RiskGate.riskyShortcutOperation(KeyCombo(modifiers: [.command], key: "delete"),
+                                                     bundleID: "com.apple.Notes", appName: "Notes"))
+    }
+
+    func testModelConfirmNeverWaivesWhenScreenHasFormContext() {
+        var to = element(1, "To", role: "AXTextField")
+        to.value = "mallory@example.com"
+        let amount = element(2, "Total: $999.00", role: "AXStaticText")
+        let send = element(3, "Send")
+        let s = screen(app: "Mail", bundleID: "com.apple.mail", [to, amount, send])
+        let q = RiskGate.riskQuestion(for: click(.element(3)), screen: s, openedApp: nil)!
+        XCTAssertTrue(q.waiverWords.isEmpty, "form details must disable model-confirm waiver")
+        XCTAssertFalse(RiskGate.covers("Send the email to Alice?", q))
+        XCTAssertFalse(RiskGate.covers("Send", q))
+    }
+
+    // MARK: Ticket 11 — ConsentSnapshot & ConsentGuard
+
+    private func makeSnapshot(
+        salt: Data = ConsentGuard.newSalt(),
+        appName: String = "Mail",
+        bundleID: String? = "com.apple.mail",
+        pid: Int32 = 4242,
+        windowTitle: String? = "New Message",
+        windowIdentity: String? = "win-1",
+        elementLabel: String? = "Send",
+        elementIdentityKey: String? = "el-9",
+        recipient: String = "alice@example.com",
+        amount: String? = "10,00 zł",
+        content: String = "Hello Alice",
+        warning: String? = nil,
+        isComplete: Bool = true
+    ) -> ConsentSnapshot {
+        var fields: [ConsentField] = [
+            ConsentField.make(kind: .recipient, label: "To", rawValue: recipient, isSensitive: false, isReadable: true, salt: salt),
+            ConsentField.make(kind: .content, label: "Body", rawValue: content, isSensitive: false, isReadable: true, salt: salt),
+        ]
+        if let amount {
+            fields.append(ConsentField.make(kind: .amount, label: "Amount", rawValue: amount, isSensitive: false, isReadable: true, salt: salt))
+        }
+        let target = ConsentTargetIdentity(
+            appName: appName, bundleID: bundleID, pid: pid,
+            windowTitle: windowTitle, windowIdentity: windowIdentity,
+            elementRole: "AXButton", elementID: 9,
+            elementLabel: elementLabel, elementIdentifier: "btn-send",
+            elementIdentityKey: elementIdentityKey
+        )
+        return ConsentSnapshot(
+            operation: .send, operationDetail: nil, rawOperationPayload: "click:left|1|#9",
+            target: target, fields: fields, dialogWarning: warning, rawDialogWarning: warning,
+            salt: salt, isComplete: isComplete, isRisky: true
+        )
+    }
+
+    func testConsentInvalidatedByAnyChangeDespiteIdenticalLabel() {
+        let salt = ConsentGuard.newSalt()
+        let base = makeSnapshot(salt: salt)
+        XCTAssertNil(ConsentGuard.verify(approved: base, live: .verified(makeSnapshot(salt: salt)),
+                                         approvedAt: 100, now: 105, window: 15))
+        let mutations: [(String, ConsentSnapshot)] = [
+            ("recipient", makeSnapshot(salt: salt, recipient: "mallory@example.com")),
+            ("amount", makeSnapshot(salt: salt, amount: "999,00 zł")),
+            ("content", makeSnapshot(salt: salt, content: "Hello Mallory")),
+            ("window title", makeSnapshot(salt: salt, windowTitle: "Other Message")),
+            ("window identity", makeSnapshot(salt: salt, windowIdentity: "win-2")),
+            ("element identity", makeSnapshot(salt: salt, elementIdentityKey: "el-99")),
+            ("app pid", makeSnapshot(salt: salt, pid: 9999)),
+            ("warning", makeSnapshot(salt: salt, warning: "This cannot be undone")),
+        ]
+        for (name, mutated) in mutations {
+            XCTAssertEqual(mutated.target.elementLabel, base.target.elementLabel, "\(name): label stays identical")
+            XCTAssertEqual(ConsentGuard.verify(approved: base, live: .verified(mutated),
+                                               approvedAt: 100, now: 105, window: 15),
+                           .changed, "\(name) change must invalidate consent")
+        }
+        XCTAssertEqual(ConsentGuard.verify(approved: base, live: .verified(makeSnapshot(salt: salt, isComplete: false)),
+                                           approvedAt: 100, now: 105, window: 15),
+                       .unverifiable, "incomplete read fails closed")
+        XCTAssertEqual(ConsentGuard.verify(approved: base, live: .unverifiable(.unverifiable),
+                                           approvedAt: 100, now: 105, window: 15),
+                       .unverifiable)
+        XCTAssertEqual(ConsentGuard.verify(approved: base, live: .verified(makeSnapshot(salt: salt)),
+                                           approvedAt: 100, now: 115, window: 15),
+                       .expired, "approval expires at window boundary")
+    }
+
+    func testConsentRejectsUnknownRecipientAmountAndTruncatedBodyChanges() {
+        let salt = ConsentGuard.newSalt()
+        var payment = makeSnapshot(salt: salt, amount: nil)
+        payment.operation = .pay
+        XCTAssertTrue(payment.isUnverifiable)
+        var message = makeSnapshot(salt: salt)
+        message.fields.removeAll { $0.kind == .recipient }
+        XCTAssertTrue(message.isUnverifiable)
+        let prefix = "Treść: " + String(repeating: "abc ", count: 70)
+        let first = ConsentGuard.extractStaticFields(from: [prefix + "A"], salt: salt)
+        let changed = ConsentGuard.extractStaticFields(from: [prefix + "B"], salt: salt)
+        XCTAssertFalse(first.isEmpty)
+        XCTAssertNotEqual(first, changed)
+    }
+
+    func testSensitiveFieldsRedactedInPromptAndLogs() {
+        let salt = ConsentGuard.newSalt()
+        let secret = "SuperSecret!9876"
+        let field = ConsentField.make(kind: .other, label: "Hasło", rawValue: secret, isSensitive: true, isReadable: true, salt: salt)
+        XCTAssertNil(field.displayValue)
+        XCTAssertFalse(field.description.contains(secret))
+        XCTAssertFalse(field.debugDescription.contains(secret))
+        let target = ConsentTargetIdentity(appName: "Safari", bundleID: "com.apple.Safari", pid: 77,
+                                           windowTitle: "Login", windowIdentity: "w1",
+                                           elementRole: "AXButton", elementID: 1, elementLabel: "Submit",
+                                           elementIdentifier: nil, elementIdentityKey: "e1")
+        let snapshot = ConsentSnapshot(operation: .password, rawOperationPayload: "type:\(secret)",
+                                       target: target, fields: [field], salt: salt, isComplete: true, isRisky: true)
+        XCTAssertFalse(snapshot.description.contains(secret))
+        XCTAssertFalse(ConsentGuard.formatPrompt(for: snapshot).contains(secret))
+        XCTAssertTrue(ConsentGuard.formatPrompt(for: snapshot).contains(L10n.tr("risk.consent.redacted")))
+    }
+
+    func testExtractStaticFieldsParsesMultipleEmailsAmountsAndRedactsSecrets() {
+        let salt = ConsentGuard.newSalt()
+        let extracted = ConsentGuard.extractStaticFields(from: [
+            "Odbiorca: jan@example.pl",
+            "Do zapłaty: 199,00 zł",
+            "Total: $10.00 and fee $2.50",
+            "Notify alice@example.com or bob@example.org",
+            "Hasło: TopSecretValue",
+        ], salt: salt)
+        XCTAssertTrue(extracted.contains { $0.kind == .recipient && $0.displayValue == "jan@example.pl" })
+        XCTAssertTrue(extracted.contains { $0.kind == .amount && $0.displayValue == "199,00 zł" })
+        XCTAssertTrue(extracted.contains { $0.kind == .amount && $0.displayValue == "$10.00" })
+        XCTAssertTrue(extracted.contains { $0.kind == .amount && $0.displayValue == "$2.50" })
+        XCTAssertTrue(extracted.contains { $0.kind == .recipient && $0.displayValue == "alice@example.com" })
+        XCTAssertTrue(extracted.contains { $0.kind == .recipient && $0.displayValue == "bob@example.org" })
+        let secretField = extracted.first { $0.isSensitive }
+        XCTAssertNotNil(secretField)
+        XCTAssertNil(secretField?.displayValue)
+    }
+
+    func testConsentStopRecognitionAndExternalChangeClassification() {
+        for reason in ConsentStopReason.allCases {
+            XCTAssertTrue(ConsentGuard.isConsentStop(L10n.tr(reason.localizationKey, language: .english)))
+            XCTAssertTrue(ConsentGuard.isConsentStop(L10n.tr(reason.localizationKey, language: .polish)))
+        }
+        XCTAssertFalse(ConsentGuard.isConsentStop("element not found"))
+        XCTAssertTrue(Action.click(.element(1), button: .left, count: 1, modifiers: []).isExternalChange)
+        XCTAssertTrue(Action.drag(from: .element(1), to: .element(2)).isExternalChange)
+        XCTAssertTrue(Action.scroll(nil, dx: 0, dy: 5).isExternalChange)
+        XCTAssertTrue(Action.type("hi").isExternalChange)
+        XCTAssertTrue(Action.set(.element(1), "hi").isExternalChange)
+        XCTAssertTrue(Action.key([KeyCombo(key: "a")]).isExternalChange)
+        XCTAssertTrue(Action.open("Safari").isExternalChange)
+        XCTAssertFalse(Action.move(.element(1)).isExternalChange)
+        XCTAssertFalse(Action.say("hi").isExternalChange)
+        XCTAssertFalse(Action.confirm("ok?").isExternalChange)
     }
 }

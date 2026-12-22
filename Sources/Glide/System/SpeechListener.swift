@@ -16,6 +16,10 @@ enum SpeechListenerError: LocalizedError {
     case noInputDevice
     case localModelNotReady
     case audioEngineFailed(String)
+    /// Apple Speech would get the voice, and the user hasn't answered whether it may (R6). Nothing was asked of macOS.
+    case appleSpeechConsentRequired
+    /// Apple Speech would get the voice, and the user said no (R6). Nothing was asked of macOS.
+    case appleSpeechDenied
 
     var errorDescription: String? {
         switch self {
@@ -37,6 +41,10 @@ enum SpeechListenerError: LocalizedError {
             return L10n.tr("speech.error.no_input")
         case .audioEngineFailed(let detail):
             return L10n.format("speech.error.engine_failed", detail)
+        case .appleSpeechConsentRequired:
+            return L10n.tr("speech.error.apple_consent_required")
+        case .appleSpeechDenied:
+            return L10n.tr("speech.error.apple_denied")
         }
     }
 }
@@ -76,6 +84,12 @@ protocol LiveSpeechEngine: AnyObject {
 ///
 /// A held shortcut with a ready local model uses that model alone: no Apple recognizer is made. Its
 /// microphone opens when the key goes down (`preRoll(for:allowed:)`) and closes at once if the press was a tap.
+///
+/// Apple Speech may send the voice off this Mac, so every session that uses it needs the user's answer first
+/// (`AppSettings.appleSpeechConsent`, R6): without `.granted`, `start` throws before asking macOS for anything. A session
+/// on the local model alone never needs it. Revoking the answer ends the session on the spot, drops the audio not yet
+/// handed on and every utterance still waiting to be sent. A failing recognizer ends the session: no other engine
+/// takes over, as one could send the audio to Apple's servers.
 /// All callbacks run on the main actor.
 @MainActor
 final class SpeechListener: SpeechListening {
@@ -85,6 +99,12 @@ final class SpeechListener: SpeechListening {
     var onCommitEmpty: (() -> Void)?
     var onLevel: ((Float) -> Void)?
     var onError: ((String) -> Void)?
+    /// Where the user works now, asked once for each utterance: when a hold starts listening, and in a conversation when its
+    /// first words come. Those trail the voice, so the user may already be elsewhere. Transcripts arrive later still, when
+    /// the next utterance may have begun.
+    var targetForUtterance: ((SpeechListeningMode) -> CommandTargetReading?)?
+    /// The target of the utterance being handed to `onUtterance`; nil outside that call.
+    private(set) var deliveredTarget: CommandTargetReading?
 
     private(set) var isListening = false
     private var listeningMode: SpeechListeningMode = .continuous
@@ -136,11 +156,19 @@ final class SpeechListener: SpeechListening {
     private var partTimer: Task<Void, Never>?
     /// The on-device model's language for this session (nil: Apple's text).
     private var modelLanguage: String?
+    /// The local models that failed to load (`VoiceModelState.failed`), each until it is ready. A hold meant for one is
+    /// not handed to Apple instead (R6): a failure isn't a model that merely isn't ready yet. Kept here because the next
+    /// `prepare()` replaces that state at once; per model, so switching to another that fails too forgets neither.
+    private var failedLocalModels: Set<VoiceAccuracy> = []
     nonisolated(unsafe) private var configurationObserver: NSObjectProtocol?
     private var cancellables = Set<AnyCancellable>()
 
-    /// Bumped by `start()` and `stop()` so an earlier `start()` still awaiting authorization gives up.
+    /// Bumped by `start()` and `stop()` so an earlier `start()` still awaiting authorization gives up, and a recognizer
+    /// connected before is not heard any more.
     private var startToken = 0
+    /// The user's answer for Apple Speech as this listener last heard it. `$appleSpeechConsent` publishes before the
+    /// setting changes, so within that moment this is newer than `settings.appleSpeechConsent`.
+    private var appleSpeechConsent: AppleSpeechConsent
     /// Bumped only by `cancelPendingDeliveries()` so an explicitly cancelled PTT session does not emit late text.
     private var deliveryGeneration: UInt64 = 0
 
@@ -149,6 +177,9 @@ final class SpeechListener: SpeechListening {
     private var lastDeliveredPartial = ""
     /// `uncommittedText` reduced to letters and digits; only changes here count as new speech.
     private var lastNormalizedText = ""
+    /// The current utterance's target (`targetForUtterance`), and whether it is settled: it may be nil.
+    private var utteranceTarget: CommandTargetReading?
+    private var hasUtteranceTarget = false
 
     /// The newest committed utterance still waiting for the on-device model; later ones wait for it.
     private var deliveryTail: Task<Void, Never>?
@@ -173,6 +204,23 @@ final class SpeechListener: SpeechListening {
         self.settings = settings
         self.voiceModel = voiceModel
         self.environment = environment ?? .live
+        appleSpeechConsent = settings.appleSpeechConsent
+
+        // Synchronously, on the main actor where `setAppleSpeechConsent` publishes: nothing more may reach Apple once
+        // that returns, so the change isn't put off to a later turn of the run loop.
+        settings.$appleSpeechConsent
+            .dropFirst()
+            .sink { [weak self] consent in
+                MainActor.assumeIsolated { self?.appleSpeechConsentChanged(to: consent) }
+            }
+            .store(in: &cancellables)
+
+        // Not `dropFirst`: a model that failed before this listener existed counts too.
+        voiceModel.$state
+            .sink { [weak self] state in
+                MainActor.assumeIsolated { self?.voiceModelStateChanged(to: state) }
+            }
+            .store(in: &cancellables)
 
         settings.$voiceInputDeviceUID
             .dropFirst()
@@ -188,6 +236,40 @@ final class SpeechListener: SpeechListening {
 
     deinit {
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
+    }
+
+    // MARK: - Apple Speech consent (R6)
+
+    /// Apple Speech may be used now: only on the user's explicit yes, which neither setting has taken back.
+    private var appleSpeechAllowed: Bool {
+        appleSpeechConsent == .granted && settings.appleSpeechConsent == .granted
+    }
+
+    /// Throws unless Apple Speech may be used. Asks nobody.
+    private func requireAppleSpeechConsent() throws {
+        guard !appleSpeechAllowed else { return }
+        if appleSpeechConsent == .denied || settings.appleSpeechConsent == .denied {
+            throw SpeechListenerError.appleSpeechDenied
+        }
+        throw SpeechListenerError.appleSpeechConsentRequired
+    }
+
+    /// The yes for Apple Speech was taken back: end the session and a `start` still waiting (`stop` bumps
+    /// `startToken`), and drop every utterance not sent yet, whatever engine heard it. A new session on the local
+    /// model alone may start right after.
+    private func appleSpeechConsentChanged(to consent: AppleSpeechConsent) {
+        let previous = appleSpeechConsent
+        appleSpeechConsent = consent
+        guard previous == .granted, consent != .granted else { return }
+        log.info("Voice: Apple Speech consent withdrawn, listening ended")
+        stop()
+        abandonPendingDeliveries()
+    }
+
+    /// Nothing queued is sent any more, and what is sent next doesn't wait for it.
+    private func abandonPendingDeliveries() {
+        deliveryGeneration &+= 1
+        deliveryTail = nil
     }
 
     // MARK: - Held shortcut
@@ -226,12 +308,25 @@ final class SpeechListener: SpeechListening {
     }
 
     /// Whether a session in `mode` does without Apple Speech. Throws when the user asked for that themselves
-    /// and the model isn't ready: their voice must not go to Apple instead.
+    /// and the model isn't ready, or when the model meant for the hold failed (chosen or by default): their voice
+    /// must not go to Apple instead. A model that merely isn't ready, or a language it doesn't have, leaves Apple
+    /// to the user's consent; so do `.appleOnly` and a conversation.
     private func usesLocalModelAlone(_ mode: SpeechListeningMode) throws -> Bool {
         guard mode == .pushToTalk, settings.localPushToTalk, settings.voiceAccuracy != .appleOnly else { return false }
         if settings.voiceModelLanguage != nil, voiceModel.isReady { return true }
         if settings.localPushToTalkWasChosen { throw SpeechListenerError.localModelNotReady }
+        if settings.voiceModelLanguage != nil, failedLocalModels.contains(settings.voiceAccuracy) {
+            throw SpeechListenerError.localModelNotReady
+        }
         return false
+    }
+
+    private func voiceModelStateChanged(to state: VoiceModelState) {
+        switch state {
+        case .failed: failedLocalModels.insert(voiceModel.selection)
+        case .ready: failedLocalModels.remove(voiceModel.selection)
+        default: break
+        }
     }
 
     // MARK: - SpeechListening
@@ -260,23 +355,30 @@ final class SpeechListener: SpeechListening {
             }
         }
         let modelLanguage = settings.voiceModelLanguage
+        // Decided before `prepare()`, which may replace a failure with "preparing"; it is thrown after it, so a
+        // failed model is still tried again.
+        let route = Result { try usesLocalModelAlone(mode) }
         if modelLanguage != nil { voiceModel.prepare() }
-        let localOnly = try usesLocalModelAlone(mode)
+        let localOnly = try route.get()
+        // After every wait below: still this start, and Apple still allowed if it is used.
+        func stillWanted() -> Bool { token == startToken && !Task.isCancelled && (localOnly || appleSpeechAllowed) }
         if !localOnly {
             discardHeldMicrophone()
+            // Before any prompt, microphone or recognizer: Apple Speech gets nothing without the user's yes.
+            try requireAppleSpeechConsent()
             switch await environment.requestSpeechRecognition() {
             case .authorized: break
             case .restricted: throw SpeechListenerError.speechRecognitionRestricted
             default: throw SpeechListenerError.speechRecognitionDenied
             }
         }
-        guard token == startToken, !Task.isCancelled else { return }
+        guard stillWanted() else { return }
         switch await environment.requestMicrophone() {
         case .authorized: break
         case .restricted: throw SpeechListenerError.microphoneRestricted
         default: throw SpeechListenerError.microphoneDenied
         }
-        guard token == startToken, !isListening, !Task.isCancelled else { return }
+        guard stillWanted(), !isListening else { return }
 
         let recognizer: LiveSpeechEngine?
         if localOnly {
@@ -286,7 +388,7 @@ final class SpeechListener: SpeechListening {
             self.modelLanguage = modelLanguage
         } else {
             let apple = try await makeRecognizer(locale: settings.speechLocale)
-            guard token == startToken, !isListening, !Task.isCancelled else {
+            guard stillWanted(), !isListening else {
                 apple.end()
                 return
             }
@@ -308,6 +410,7 @@ final class SpeechListener: SpeechListening {
 
         self.recognizer = recognizer
         isListening = true
+        if mode == .pushToTalk { noteUtteranceTarget() }
         observeConfigurationChanges()
         if let recognizer { connect(recognizer) }
         if localOnly {
@@ -350,9 +453,14 @@ final class SpeechListener: SpeechListening {
 
         discardHeldMicrophone()
         closeMicrophone(inBackground: listeningMode == .pushToTalk)
+        // Late words or a late failure of this recognizer reach nobody (`connect` also checks `startToken`).
+        recognizer?.onText = nil
+        recognizer?.onFailure = nil
         recognizer?.end()
         recognizer = nil
         heardSpeech = false
+        // Parts nobody will send: `stopAndCommit` took its own before this.
+        for part in heldParts { part.cancel() }
         heldParts = []
         recorder?.erase()
         recorder = nil
@@ -377,12 +485,15 @@ final class SpeechListener: SpeechListening {
         let hasMeaningfulSpeech = heardSpeech || audioSink?.hasMeaningfulSpeech ?? false
         let language = modelLanguage
         let shouldTryModelOnly = pending.isEmpty && hasMeaningfulSpeech && language != nil && voiceModel.isReady
+        noteUtteranceTarget() // Apple heard no words, but the local model still may.
+        let target = utteranceTarget
         let parts = heldParts
+        heldParts = [] // Delivered below, so `stop` doesn't cancel them.
         let audio = (!pending.isEmpty || shouldTryModelOnly || !parts.isEmpty) ? recorder?.takeUtterance() : nil
         stop()
 
         if let language, !parts.isEmpty {
-            deliverHold(parts, last: audio, language: language, trace: perf.utteranceEnded(perfMode))
+            deliverHold(parts, last: audio, language: language, target: target, trace: perf.utteranceEnded(perfMode))
             return .transcribing(preview: "")
         }
         if pending.isEmpty {
@@ -391,21 +502,21 @@ final class SpeechListener: SpeechListening {
                   Double(audio.count) / Double(UtteranceRecorder.sampleRate) >= 0.2 else {
                 return .empty
             }
-            deliver(appleText: "", audio: audio, language: language, trace: perf.utteranceEnded(perfMode))
+            deliver(appleText: "", audio: audio, language: language, target: target, trace: perf.utteranceEnded(perfMode))
             return .transcribing(preview: "")
         }
 
         let trace = perf.utteranceEnded(perfMode)
         guard let language else {
             if deliveryTail == nil {
-                emitUtterance(pending, generation: deliveryGeneration, trace: trace)
+                emitUtterance(pending, generation: deliveryGeneration, target: target, trace: trace)
                 return .committedSynchronously(pending)
             }
-            deliver(appleText: pending, audio: nil, language: nil, trace: trace)
+            deliver(appleText: pending, audio: nil, language: nil, target: target, trace: trace)
             return .transcribing(preview: pending)
         }
 
-        deliver(appleText: pending, audio: audio, language: language, trace: trace)
+        deliver(appleText: pending, audio: audio, language: language, target: target, trace: trace)
         return .transcribing(preview: pending)
     }
 
@@ -421,26 +532,26 @@ final class SpeechListener: SpeechListening {
         return try await environment.makeRecognizer(locale)
     }
 
+    /// Only this session hears `recognizer`: after `stop` or a newer `start`, even the same engine's words are ignored.
     private func connect(_ recognizer: LiveSpeechEngine) {
-        recognizer.onText = { [weak self] text in self?.recognized(text) }
-        recognizer.onFailure = { [weak self] message in self?.recognizerFailed(message) }
+        let token = startToken
+        recognizer.onText = { [weak self] text in
+            guard let self, self.startToken == token else { return }
+            self.recognized(text)
+        }
+        recognizer.onFailure = { [weak self] message in
+            guard let self, self.startToken == token else { return }
+            self.recognizerFailed(message)
+        }
         if let audioSink { recognizer.attach(audioSink) }
     }
 
-    /// SpeechAnalyzer stopped: carry on with `SFSpeechRecognizer` (keeping the words heard so far) if
-    /// there is one, else stop listening.
+    /// The recognizer stopped: listening ends. No other engine takes over, as that one could send the audio to Apple's
+    /// servers (R6); the user may try again, or type.
     private func recognizerFailed(_ message: String) {
         guard isListening else { return }
-        log.error("Live recognition failed: \(message, privacy: .public)")
-        guard !(recognizer is LegacySpeechEngine),
-              let fallback = try? LegacySpeechEngine.makeRecognizer(locale: settings.speechLocale) else {
-            fail(with: message)
-            return
-        }
-        recognizer?.end()
-        let replacement = LegacySpeechEngine(recognizer: fallback, carriedText: uncommittedText)
-        recognizer = replacement
-        connect(replacement)
+        log.error("Live recognition failed: \(message, privacy: .private)")
+        fail(with: message)
     }
 
     /// Opens the selected input device with a fresh sink, on this thread.
@@ -543,6 +654,11 @@ final class SpeechListener: SpeechListening {
         engineRestartTimer?.cancel()
         engineRestartTimer = nil
         guard isListening else { return }
+        // A session with Apple Speech reopens the microphone only while Apple may still have its audio.
+        guard recognizer == nil || appleSpeechAllowed else {
+            stop()
+            return
+        }
 
         heardSpeech = heardSpeech || audioSink?.hasMeaningfulSpeech ?? false
         do {
@@ -583,6 +699,7 @@ final class SpeechListener: SpeechListening {
             commitTimer?.cancel()
             commitTimer = nil
         } else {
+            noteUtteranceTarget()
             scheduleCommit()
             commitIfQuiet()
         }
@@ -632,8 +749,16 @@ final class SpeechListener: SpeechListening {
         let trace = perf.utteranceEnded(perfMode, silence: audioSink?.silence, reason: .fixedPause)
         let voiced = audioSink?.activity.voicedSeconds ?? 0
         let audio = recorder?.takeUtterance()
+        let target = utteranceTarget
         startNextUtterance(voicedBefore: voiced)
-        deliver(appleText: text, audio: audio, language: modelLanguage, trace: trace)
+        deliver(appleText: text, audio: audio, language: modelLanguage, target: target, trace: trace)
+    }
+
+    /// Settles the current utterance's target, unless it is already known: a hold starts, or the words came.
+    private func noteUtteranceTarget() {
+        guard !hasUtteranceTarget else { return }
+        hasUtteranceTarget = true
+        utteranceTarget = targetForUtterance?(listeningMode)
     }
 
     private func startNextUtterance(voicedBefore voiced: TimeInterval) {
@@ -674,8 +799,9 @@ final class SpeechListener: SpeechListening {
         let trace = perf.utteranceEnded(perfMode, silence: audioSink.silence, reason: end.reason)
         perf.transcript(from: voiceModel.selection.rawValue, in: trace)
         recorder.endUtteranceAtPeek()
+        let target = utteranceTarget
         startNextUtterance(voicedBefore: activity.voicedSeconds)
-        deliver(appleText: text, audio: nil, language: nil, trace: trace) // Nothing left to ask the model.
+        deliver(appleText: text, audio: nil, language: nil, target: target, trace: trace) // Nothing left to ask the model.
     }
 
     private func decodeEarly(from recorder: UtteranceRecorder, voicedWindows: Int) {
@@ -688,6 +814,11 @@ final class SpeechListener: SpeechListening {
         isDecodingEarly = true
         let token = startToken
         Task { [weak self, voiceModel] in
+            // The session ended before this began (`stop` bumps `startToken`): its audio stays out of the model.
+            guard let current = self?.startToken, current == token else {
+                self?.isDecodingEarly = false
+                return
+            }
             let outcome = await voiceModel.transcribe(audio, language: language)
             guard let self else { return }
             self.isDecodingEarly = false
@@ -700,13 +831,14 @@ final class SpeechListener: SpeechListening {
 
     /// Sends a committed utterance: with Apple's text at once, or after asking the on-device model
     /// (at most `FinalTranscriptDecision.deadline`). Keeps the order utterances were spoken in.
-    private func deliver(appleText: String, audio: [Float]?, language: String?, trace: PerfTrace.ID?) {
+    private func deliver(appleText: String, audio: [Float]?, language: String?, target: CommandTargetReading?,
+                         trace: PerfTrace.ID?) {
         let generation = deliveryGeneration
         guard let language else {
             if deliveryTail == nil {
-                emitUtterance(appleText, generation: generation, trace: trace) // Nothing pending: send synchronously, as before.
+                emitUtterance(appleText, generation: generation, target: target, trace: trace) // Nothing pending: send synchronously, as before.
             } else {
-                enqueueDelivery(generation: generation, trace: trace) { appleText }
+                enqueueDelivery(generation: generation, target: target, trace: trace) { appleText }
             }
             return
         }
@@ -714,7 +846,7 @@ final class SpeechListener: SpeechListening {
         let voiceModel = self.voiceModel
         let log = self.log
         let perf = self.perf
-        enqueueDelivery(generation: generation, trace: trace) { [weak self] in
+        enqueueDelivery(generation: generation, target: target, trace: trace) { [weak self] in
             let outcome: ModelTranscriptOutcome
             if let audio {
                 let decode = perf.begin(.asrDecode, in: trace)
@@ -755,7 +887,11 @@ final class SpeechListener: SpeechListening {
         let seconds = recorder.utteranceSeconds
         guard seconds >= Tuning.partLimit || (seconds >= Tuning.partAfter && !isHearingSpeech) else { return }
         let audio = recorder.takeUtterance()
-        heldParts.append(Task { [voiceModel] in await Self.transcribe(audio, language: language, with: voiceModel) })
+        // Cancelled by `stop` before it begins: the part is never handed to the model.
+        heldParts.append(Task { [voiceModel] in
+            guard !Task.isCancelled else { return nil }
+            return await Self.transcribe(audio, language: language, with: voiceModel)
+        })
     }
 
     /// The text of one part; "" when nothing was said in it, nil when it couldn't be transcribed.
@@ -770,14 +906,22 @@ final class SpeechListener: SpeechListening {
 
     /// Sends all parts of a long hold as one utterance, or nothing if one is missing: an instruction with a hole
     /// in it could mean something else.
-    private func deliverHold(_ parts: [Task<String?, Never>], last: [Float]?, language: String, trace: PerfTrace.ID?) {
+    private func deliverHold(_ parts: [Task<String?, Never>], last: [Float]?, language: String, target: CommandTargetReading?,
+                             trace: PerfTrace.ID?) {
         let voiceModel = self.voiceModel, perf = self.perf, log = self.log
         let generation = deliveryGeneration
-        enqueueDelivery(generation: generation, trace: trace) { [weak self] in
+        enqueueDelivery(generation: generation, target: target, trace: trace) { [weak self] in
             let decode = perf.begin(.asrDecode, in: trace)
             defer { perf.end(decode) }
             var texts: [String?] = []
-            for part in parts { texts.append(await part.value) }
+            for (index, part) in parts.enumerated() {
+                texts.append(await part.value)
+                // Withdrawn meanwhile: parts not begun yet and the last stretch stay out of the model.
+                guard generation == self?.deliveryGeneration else {
+                    for later in parts[(index + 1)...] { later.cancel() }
+                    return ""
+                }
+            }
             // Less than this after the last cut holds no word.
             if let last, Double(last.count) / Double(UtteranceRecorder.sampleRate) >= 0.2 {
                 texts.append(await Self.transcribe(last, language: language, with: voiceModel))
@@ -807,12 +951,19 @@ final class SpeechListener: SpeechListening {
     }
 
     /// Works out an utterance's text (which may wait for the model) and sends it after every earlier one.
-    private func enqueueDelivery(generation: UInt64, trace: PerfTrace.ID?, _ text: @escaping @MainActor () async -> String) {
+    private func enqueueDelivery(generation: UInt64, target: CommandTargetReading?, trace: PerfTrace.ID?,
+                                 _ text: @escaping @MainActor () async -> String) {
         let previous = deliveryTail
+        let perf = self.perf
         let task = Task { @MainActor [weak self] in
+            // Withdrawn before its turn (`cancelPendingDeliveries`, consent revoked): its audio stays out of the model.
+            guard let current = self?.deliveryGeneration, current == generation else {
+                perf.discard(trace)
+                return
+            }
             let final = await text()
             await previous?.value
-            self?.emitUtterance(final, generation: generation, trace: trace)
+            self?.emitUtterance(final, generation: generation, target: target, trace: trace)
         }
         deliveryTail = task
         Task { @MainActor [weak self] in
@@ -821,7 +972,7 @@ final class SpeechListener: SpeechListening {
         }
     }
 
-    private func emitUtterance(_ text: String, generation: UInt64, trace: PerfTrace.ID?) {
+    private func emitUtterance(_ text: String, generation: UInt64, target: CommandTargetReading?, trace: PerfTrace.ID?) {
         guard generation == deliveryGeneration else {
             perf.discard(trace)
             return
@@ -833,7 +984,9 @@ final class SpeechListener: SpeechListening {
             return
         }
         perf.mark(.transcriptReady, in: trace)
+        deliveredTarget = target
         perf.deliver(trace) { onUtterance?(trimmed) }
+        deliveredTarget = nil
         // The panel clears the live words when an utterance arrives: show what's been said since.
         onPartial?(isListening ? lastDeliveredPartial : "")
     }
@@ -844,6 +997,8 @@ final class SpeechListener: SpeechListening {
         uncommittedText = ""
         lastDeliveredPartial = ""
         lastNormalizedText = ""
+        utteranceTarget = nil
+        hasUtteranceTarget = false
         early = nil
     }
 

@@ -35,6 +35,11 @@ struct SpeechEnvironment {
     /// SpeechAnalyzer when it can serve the language now (macOS 26+), else `SFSpeechRecognizer`. If
     /// SpeechAnalyzer's model for the language is missing it downloads in the background for next time;
     /// only when no `SFSpeechRecognizer` is available either does listening wait for that download.
+    ///
+    /// Called only for a session the user let Apple Speech hear (R6), before its first buffer. Choosing the other
+    /// engine is for a language or model SpeechAnalyzer doesn't have (`make` returns nil). When SpeechAnalyzer fails
+    /// to start, that error ends the attempt: `SFSpeechRecognizer` may use Apple's servers, and a failure is no reason
+    /// to send the voice somewhere else.
     private static func makeAppleRecognizer(locale: Locale) async throws -> LiveSpeechEngine {
         #if compiler(>=6.2)
         if #available(macOS 26, *) {
@@ -44,7 +49,8 @@ struct SpeechEnvironment {
                 }
             } catch {
                 Logger(subsystem: "app.hyperglide", category: "speech")
-                    .error("SpeechAnalyzer unavailable, using SFSpeechRecognizer: \(error.localizedDescription, privacy: .public)")
+                    .error("SpeechAnalyzer failed to start: \(error.localizedDescription, privacy: .private)")
+                throw error
             }
         }
         #endif

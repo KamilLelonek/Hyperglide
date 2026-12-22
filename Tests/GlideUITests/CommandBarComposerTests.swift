@@ -434,7 +434,7 @@ final class CommandBarComposerTests: XCTestCase {
         L10n.setSelection(.english)
         defer { L10n.setSelection(.system) }
         let (panel, _) = makePanel(model: "sonnet")
-        XCTAssertEqual(CommandBarComposer.modelLabel(for: panel.model.modelID), "Sonnet 5.5")
+        XCTAssertEqual(CommandBarComposer.modelLabel(for: panel.model.modelID), "Sonnet 5.6")
         XCTAssertEqual(panel.model.effortOptions, ["low", "medium", "high"])
         XCTAssertEqual(panel.model.effort, "medium", "Claude Code's existing level")
 

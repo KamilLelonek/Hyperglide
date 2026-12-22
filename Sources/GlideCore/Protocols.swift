@@ -179,12 +179,16 @@ public protocol ActionExecuting: AnyObject {
     /// Queue an action behind those already queued. Returns immediately. Control actions
     /// (`look`, `done`) are ignored by the executor; the agent loop handles them.
     func enqueue(_ action: Action)
+    /// Bind instant shortcuts to the current recipient before the queue can yield.
+    func enqueueInstant(_ action: Action)
     /// Suspends until every queued action has finished (or the queue was cancelled).
     func drain() async
     /// Drops queued actions and abandons the one in flight as soon as possible.
     func cancelAll()
     /// Results and errors since the last call, for the next `<screen>`'s feedback section.
     func takeFeedback() -> [String]
+    /// The task is over: nothing it noted about the focus applies to the next one.
+    func taskEnded()
     /// The pid of the app the batch's last `open` brought (or was bringing) to the front, until
     /// `takeFeedback` or `cancelAll`; nil when no `open` ran or it opened nothing with a pid.
     var openedAppPID: Int32? { get }
@@ -194,6 +198,8 @@ public protocol ActionExecuting: AnyObject {
 }
 
 extension ActionExecuting {
+    public func enqueueInstant(_ action: Action) { enqueue(action) }
+    public func taskEnded() {}
     public var openedAppPID: Int32? { nil }
     /// Unknown: replies wait for their turn in the queue.
     public var isIdle: Bool { false }
@@ -229,12 +235,17 @@ public protocol AgentUI: AnyObject {
     func agentNeedsAISetup(for instruction: String)
     /// The task ended with an error before this instruction was sent: keep the text, so the user can send it again.
     func agentInstructionNotSent(_ instruction: String)
+    /// What was said so far belongs to a connection that is no longer used, or may not be: take it off the screen,
+    /// together with any offer to send it again. Nothing the user saved or is writing is meant. `unsent`: the running
+    /// task's words that never went out, if any; only those may be offered again.
+    func agentConnectionChanged(unsent: String?)
 }
 
 extension AgentUI {
     public func agentSaying(_ text: String?) {}
     public func agentNeedsAISetup(for instruction: String) {}
     public func agentInstructionNotSent(_ instruction: String) {}
+    public func agentConnectionChanged(unsent: String?) {}
 }
 
 /// The model backend: a long-lived `claude -p --input-format stream-json` process.
@@ -257,12 +268,16 @@ public protocol ClaudeSessioning: AnyObject {
     /// reads on its next turn. A session that drops or compacts older turns to fit a budget says false while
     /// it is close to doing so; then screens go out in full instead of as change lists (`ScreenListMemory`).
     var keepsEarlierScreens: Bool { get }
-    /// Whether the account behind the running conversation may be another one than it started with, as far as the
-    /// session can tell: a hint, not proof either way. Asked when a new task starts, never during one.
+    /// Whether the account behind the running conversation is, or may be, another one than it started with: there are
+    /// signs of a change, or something was already sent and nothing tells whose account it is now. Asked before
+    /// every message; true means that nothing may be added to the conversation.
     var accountMayHaveChanged: Bool { get }
+    /// Only the signs of a change: a reply to a message already sent must not run any more.
+    var accountHasChanged: Bool { get }
 }
 
 extension ClaudeSessioning {
     public var keepsEarlierScreens: Bool { true }
-    public var accountMayHaveChanged: Bool { false }
+    public var accountMayHaveChanged: Bool { accountHasChanged }
+    public var accountHasChanged: Bool { false }
 }

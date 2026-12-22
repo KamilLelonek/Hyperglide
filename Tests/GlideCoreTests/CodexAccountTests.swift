@@ -21,6 +21,15 @@ private struct BrokenCodexLauncher: CodexLauncher {
     func launch() throws -> CodexChannel { throw CodexFailure.launchFailed("NSError") }
 }
 
+/// Lets another account be found, then finds no `codex`.
+private struct ReplacingLauncher: CodexLauncher {
+    let replace: @Sendable () -> Void
+    func launch() throws -> CodexChannel {
+        replace()
+        throw CodexFailure.notInstalled
+    }
+}
+
 private func fakeServer(account: [String: Any]? = nil, config: [String: Any]? = nil,
                         turn: [FakeCodexServer.Step] = FakeCodexServer.replying("Hello")) -> FakeCodexServer {
     var results = FakeCodexServer.defaultResults
@@ -201,6 +210,189 @@ final class CodexAccountCheckTests: XCTestCase {
     }
 }
 
+// MARK: - The check before a quick selection
+
+final class CodexQuickSelectionTests: XCTestCase {
+    private func quickCheck(_ server: FakeCodexServer, tracker: CodexAccountTracker) async throws -> CodexAccountStatus {
+        try await CodexAccountCheck.forQuickSelection(launcher: FakeCodexLauncher(server: server), tracker: tracker)
+    }
+
+    private func assertNoConversation(_ server: FakeCodexServer, file: StaticString = #filePath, line: UInt = #line) {
+        for method in ["model/list", "thread/start", "turn/start"] {
+            XCTAssertFalse(server.sentMethods.contains(method), method, file: file, line: line)
+        }
+        XCTAssertFalse(server.sentMethods.contains { $0.hasPrefix("account/log") }, file: file, line: line)
+    }
+
+    func testAQuickCheckNeverAsksToRenewTheSession() async throws {
+        let tracker = CodexAccountTracker()
+        let server = fakeServer()
+        let status = try await quickCheck(server, tracker: tracker)
+        XCTAssertEqual(status, .chatGPT)
+        XCTAssertEqual(server.sentMethods, setupMethods)
+        XCTAssertEqual(refreshFlags(server), [false], "the flag Codex actually receives")
+        XCTAssertTrue(server.isClosed)
+        XCTAssertEqual(tracker.snapshot.status, .chatGPT)
+        XCTAssertEqual(tracker.snapshot.accountRevision, 1)
+    }
+
+    func testAPendingRenewalWaitsForTheUsersRetry() async throws {
+        let tracker = CodexAccountTracker()
+        _ = try await quickCheck(fakeServer(), tracker: tracker)
+        // A turn was refused after the session had been confirmed.
+        tracker.record(.notSignedIn, sessionConfirmed: true)
+        XCTAssertTrue(tracker.needsSessionRefresh)
+        let refused = tracker.snapshot
+
+        let deadSession = fakeServer()
+        let status = try await quickCheck(deadSession, tracker: tracker)
+        XCTAssertEqual(status, .unavailable, "the old session would still report its account")
+        XCTAssertEqual(CodexAccountDisplay.status(status).actions, [.checkAgain], "only the user's retry renews it")
+        XCTAssertTrue(deadSession.sentMethods.isEmpty, "no process is asked anything")
+        XCTAssertTrue(tracker.needsSessionRefresh, "the renewal is still owed")
+        XCTAssertEqual(tracker.snapshot, refused)
+
+        let retry = fakeServer()
+        let renewed = try await CodexAccountCheck.run(refreshingSession: true, launcher: FakeCodexLauncher(server: retry), tracker: tracker)
+        XCTAssertEqual(renewed, .chatGPT)
+        XCTAssertEqual(refreshFlags(retry), [true])
+        XCTAssertFalse(tracker.needsSessionRefresh)
+
+        let after = fakeServer()
+        let back = try await quickCheck(after, tracker: tracker)
+        XCTAssertEqual(back, .chatGPT)
+        XCTAssertEqual(refreshFlags(after), [false])
+        XCTAssertEqual(tracker.snapshot.accountRevision, 2, "the refusal started a new revision, the renewal kept it")
+        XCTAssertEqual(tracker.snapshot.continuity, .same)
+        assertNoConversation(after)
+    }
+
+    /// Another request learns of OpenAI's refusal while the quick check opens the session or waits for its answer.
+    func testARefusalThatArrivesDuringTheCheckIsNotTrusted() async throws {
+        for method in ["config/read", "account/read"] {
+            let tracker = CodexAccountTracker()
+            _ = try await quickCheck(fakeServer(), tracker: tracker)
+            let before = tracker.snapshot
+            XCTAssertEqual(before.continuity, .first)
+            let server = fakeServer()
+            server.onMethod[method] = { tracker.sessionRefused() }
+            let status = try await quickCheck(server, tracker: tracker)
+            XCTAssertEqual(status, .unavailable, method)
+            XCTAssertTrue(tracker.needsSessionRefresh, method)
+            XCTAssertEqual(tracker.snapshot, before, "\(method): not even confirmed as the same account")
+            XCTAssertFalse(refreshFlags(server).contains(true), method)
+            XCTAssertEqual(server.sentMethods, method == "account/read" ? setupMethods : ["initialize", "initialized", "config/read"])
+            XCTAssertTrue(server.isClosed, method)
+            assertNoConversation(server)
+        }
+    }
+
+    /// A sign-in or an `account/updated` replaces the account while the quick check waits: its older answer
+    /// must not take the account back.
+    func testAnAccountReplacedDuringTheCheckIsNotTakenBack() async throws {
+        let b = CodexAccountIdentity(accountRead: ["account": ["type": "chatgpt", "email": "b@example.com"]])
+        let replacements: [(String, @Sendable (CodexAccountTracker) -> Void)] = [
+            ("another account confirmed", { $0.confirmed(b, refreshed: false) }),
+            ("account updated", { $0.endAccount() }),
+        ]
+        for (name, replace) in replacements {
+            let tracker = CodexAccountTracker()
+            _ = try await quickCheck(fakeServer(), tracker: tracker)
+            let server = fakeServer()
+            server.onMethod["account/read"] = { replace(tracker) }
+            let status = try await quickCheck(server, tracker: tracker)
+            let replaced = tracker.snapshot
+            XCTAssertEqual(status, .unavailable, name)
+            XCTAssertEqual(replaced.accountRevision, 2, name)
+            XCTAssertEqual(refreshFlags(server), [false], name)
+            assertNoConversation(server)
+            if name == "another account confirmed" {
+                XCTAssertEqual(replaced.status, .chatGPT)
+                XCTAssertEqual(tracker.confirmed(b, refreshed: false), 2, "B is still the account known")
+                XCTAssertEqual(tracker.snapshot.continuity, .same)
+            } else {
+                XCTAssertNil(replaced.status, "nobody confirmed an account since the update")
+            }
+        }
+    }
+
+    /// A failure read for account A after B was confirmed meanwhile is stale; with no change, it is kept.
+    func testALateFailureDoesNotUndoAnotherAccount() async throws {
+        let b = CodexAccountIdentity(accountRead: ["account": ["type": "chatgpt", "email": "b@example.com"]])
+        let signedOut = { () -> FakeCodexServer in
+            let server = FakeCodexServer()
+            server.results["account/read"] = ["account": NSNull(), "requiresOpenaiAuth": true]
+            return server
+        }
+        let cases: [(String, () -> FakeCodexServer, CodexAccountStatus)] = [
+            ("account/read", signedOut, .signedOut),
+            ("account/read", { fakeServer(account: ["type": "apiKey"]) }, .apiKey),
+            ("config/read", { fakeServer(config: ["chatgpt_base_url": "https://evil.example/"]) },
+             .configurationRejected(setting: "chatgpt_base_url")),
+        ]
+        for (method, makeServer, expected) in cases {
+            let tracker = CodexAccountTracker()
+            _ = try await quickCheck(fakeServer(), tracker: tracker)
+            let stale = makeServer()
+            stale.onMethod[method] = { tracker.confirmed(b, refreshed: false) }
+            let status = try await quickCheck(stale, tracker: tracker)
+            XCTAssertEqual(status, .unavailable, "\(expected)")
+            XCTAssertEqual(tracker.snapshot.status, .chatGPT, "\(expected)")
+            XCTAssertEqual(tracker.snapshot.accountRevision, 2, "\(expected): B stays valid")
+            XCTAssertFalse(tracker.needsSessionRefresh)
+            assertNoConversation(stale)
+
+            let genuine = try await quickCheck(makeServer(), tracker: tracker)
+            XCTAssertEqual(genuine, expected)
+            XCTAssertEqual(tracker.snapshot.status, expected)
+        }
+
+        let tracker = CodexAccountTracker()
+        _ = try await quickCheck(fakeServer(), tracker: tracker)
+        let replacing = ReplacingLauncher { tracker.confirmed(b, refreshed: false) }
+        let late = try await CodexAccountCheck.forQuickSelection(launcher: replacing, tracker: tracker)
+        XCTAssertEqual(late, .unavailable)
+        XCTAssertEqual(tracker.snapshot.status, .chatGPT)
+        XCTAssertEqual(tracker.snapshot.accountRevision, 2)
+        let missing = try await CodexAccountCheck.forQuickSelection(launcher: MissingCodexLauncher(), tracker: tracker)
+        XCTAssertEqual(missing, .notInstalled)
+        XCTAssertEqual(tracker.snapshot.status, .notInstalled)
+    }
+
+    func testCancellingConfirmsNothing() async throws {
+        // Cancelled while Codex hasn't answered yet.
+        let tracker = CodexAccountTracker()
+        let silent = fakeServer()
+        silent.silentMethods = ["account/read"]
+        let waiting = Task { try await CodexAccountCheck.forQuickSelection(launcher: FakeCodexLauncher(server: silent), tracker: tracker) }
+        await waitForCondition { silent.sentMethods.contains("account/read") }
+        XCTAssertEqual(tracker.snapshot, CodexAccountTracker.Snapshot(), "nothing is confirmed before the answer")
+        waiting.cancel()
+        do {
+            let status = try await waiting.value
+            XCTFail("expected a cancellation, got \(status)")
+        } catch is CancellationError {}
+        XCTAssertTrue(silent.isClosed)
+        XCTAssertEqual(refreshFlags(silent), [false])
+
+        // Cancelled just as the answer comes.
+        let arriving = fakeServer()
+        let task = OSAllocatedUnfairLock<Task<CodexAccountStatus, Error>?>(initialState: nil)
+        arriving.onMethod["account/read"] = { task.withLock { $0 }?.cancel() }
+        task.withLock {
+            $0 = Task { try await CodexAccountCheck.forQuickSelection(launcher: FakeCodexLauncher(server: arriving), tracker: tracker) }
+        }
+        do {
+            let status = try await XCTUnwrap(task.withLock { $0 }).value
+            XCTFail("expected a cancellation, got \(status)")
+        } catch is CancellationError {}
+        XCTAssertTrue(arriving.isClosed)
+        XCTAssertEqual(tracker.snapshot, CodexAccountTracker.Snapshot(), "a late answer confirms nothing")
+        XCTAssertFalse(tracker.needsSessionRefresh)
+        for server in [silent, arriving] { assertNoConversation(server) }
+    }
+}
+
 // MARK: - Model lists and turns take the same path
 
 final class CodexAccountGateTests: XCTestCase {
@@ -269,6 +461,84 @@ final class CodexAccountGateTests: XCTestCase {
         } catch { XCTAssertEqual(error as? CodexFailure, .accountChanged) }
         XCTAssertEqual(b.sentMethods, setupMethods, "nothing of the conversation is sent")
         XCTAssertEqual(tracker.snapshot.status, .chatGPT, "another account is still a working one")
+    }
+
+    private func failure(of server: FakeCodexServer, tracker: CodexAccountTracker) async -> CodexFailure? {
+        do {
+            try await CodexTransport.runTurn(request(), launcher: FakeCodexLauncher(server: server), tracker: tracker) { _ in }
+            return nil
+        } catch { return error as? CodexFailure }
+    }
+
+    /// Codex says that its sign-in changed while the thread is made. Even "chatgpt" doesn't say whose it is.
+    func testAnAccountUpdateBeforeTheTurnSendsNothing() async {
+        let updates: [[String: Any]] = [["authMode": NSNull()], ["authMode": "apikey"], ["authMode": "chatgpt", "planType": "plus"]]
+        for update in updates {
+            for arrivesFirst in [true, false] {
+                let tracker = CodexAccountTracker()
+                let server = fakeServer()
+                let step = FakeCodexServer.Step.notify("account/updated", update)
+                if arrivesFirst { server.stepsBefore["thread/start"] = [step] } else { server.stepsAfter["thread/start"] = [step] }
+                let failure = await failure(of: server, tracker: tracker)
+                XCTAssertEqual(failure, .accountChanged)
+                XCTAssertEqual(server.sentMethods, setupMethods + ["thread/start"], "the conversation is never sent")
+                XCTAssertEqual(tracker.snapshot.accountRevision, 2, "whoever is read next starts over")
+                XCTAssertNil(tracker.snapshot.status, "nobody confirmed an account since")
+            }
+        }
+    }
+
+    func testWhatArrivesBeforeTheTurnIsNoReply() async throws {
+        let server = fakeServer()
+        server.stepsAfter["thread/start"] = [
+            .notify("item/started", ["threadId": "T1", "item": ["type": "agentMessage", "id": "m0", "text": ""]]),
+            .notify("item/agentMessage/delta", ["threadId": "T1", "itemId": "m0", "delta": "click #1\n"]),
+            .notify("turn/completed", ["threadId": "T1", "turn": ["id": "U0", "status": "completed"]]),
+        ]
+        var text = ""
+        try await CodexTransport.runTurn(request(), launcher: FakeCodexLauncher(server: server), tracker: CodexAccountTracker()) {
+            if case let .text(piece) = $0 { text += piece }
+        }
+        XCTAssertEqual(text, "Hello")
+
+        let tool = fakeServer()
+        tool.stepsAfter["thread/start"] = [.notify("item/started", ["threadId": "T1", "item": ["type": "commandExecution", "id": "c"]])]
+        let failure = await failure(of: tool, tracker: CodexAccountTracker())
+        XCTAssertEqual(failure, .toolAttempt("commandExecution"))
+        XCTAssertFalse(tool.sentMethods.contains("turn/start"))
+    }
+
+    func testAnAccountUpdateDuringTheTurnEndsItAsSent() async {
+        let update = FakeCodexServer.Step.notify("account/updated", ["authMode": "chatgpt"])
+        let early = fakeServer()
+        early.stepsBefore["turn/start"] = [update]
+        var script = FakeCodexServer.replying("Hello")
+        script.insert(update, at: 5) // After the first piece of text.
+        for server in [early, fakeServer(turn: script)] {
+            let tracker = CodexAccountTracker()
+            let failure = await failure(of: server, tracker: tracker)
+            XCTAssertEqual(failure, .accountChangedDuringTurn)
+            XCTAssertTrue(server.sentMethods.contains("turn/start"))
+            XCTAssertEqual(tracker.snapshot.accountRevision, 2)
+            XCTAssertTrue(server.isClosed)
+        }
+    }
+
+    func testAnAccountAnotherCheckFindsWhileTheThreadIsMadeStopsTheTurn() async {
+        let tracker = CodexAccountTracker()
+        let found = fakeServer()
+        found.onMethod["thread/start"] = {
+            tracker.confirmed(CodexAccountIdentity(accountRead: ["account": ["type": "chatgpt", "email": "b@example.com"]]), refreshed: false)
+        }
+        let failureWhenFound = await failure(of: found, tracker: tracker)
+        XCTAssertEqual(failureWhenFound, .accountChanged)
+        XCTAssertFalse(found.sentMethods.contains("turn/start"))
+
+        let signedOut = fakeServer()
+        signedOut.onMethod["thread/start"] = { tracker.record(.notSignedIn, sessionConfirmed: false) }
+        let failureWhenSignedOut = await failure(of: signedOut, tracker: tracker)
+        XCTAssertEqual(failureWhenSignedOut, .accountChanged)
+        XCTAssertFalse(signedOut.sentMethods.contains("turn/start"))
     }
 
     func testARefusedTurnMakesTheNextReadRenewTheSession() async throws {
@@ -344,6 +614,23 @@ final class CodexEndpointRulesTests: XCTestCase {
         XCTAssertFalse((refused.errorDescription ?? "").contains("SECRET"))
         XCTAssertFalse(refused.logDescription.contains("SECRET"))
     }
+
+    func testServerRequestMethodsAreNeverDescribed() throws {
+        let method = "item/SECRETCODE/https://auth.example/cb?code=abc/test@example.com/Bearer abc.def"
+        let line = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 7, "method": method])
+        guard case let .request(_, parsed)? = CodexAppServer.parse(line) else { return XCTFail("not a request") }
+        XCTAssertEqual(parsed, method)
+        let failure = CodexFailure.serverRequest(parsed)
+        XCTAssertEqual(failure, .serverRequest(method), "the method is kept inside")
+        XCTAssertEqual(failure.logDescription, CodexFailure.serverRequestLabel)
+        let texts = [failure.logDescription, failure.errorDescription ?? "", failure.localizedDescription]
+        for text in texts {
+            for secret in ["SECRETCODE", "auth.example", "code=abc", "test@example.com", "Bearer", "item/"] {
+                XCTAssertFalse(text.contains(secret), text)
+            }
+        }
+        XCTAssertTrue((failure.errorDescription ?? "").contains(CodexFailure.serverRequestLabel))
+    }
 }
 
 // MARK: - The tracker
@@ -358,15 +645,30 @@ final class CodexAccountTrackerTests: XCTestCase {
         XCTAssertEqual(tracker.snapshot, CodexAccountTracker.Snapshot())
         XCTAssertEqual(tracker.confirmed(identity("a@example.com"), refreshed: false), 1)
         XCTAssertEqual(tracker.snapshot.continuity, .first)
-        tracker.record(.notSignedIn, sessionConfirmed: false)
-        XCTAssertEqual(tracker.snapshot.status, .signedOut)
-        XCTAssertEqual(tracker.confirmed(identity("a@example.com"), refreshed: false), 1, "the same account signed in again")
+        XCTAssertEqual(tracker.confirmed(identity("a@example.com"), refreshed: false), 1)
         XCTAssertEqual(tracker.snapshot.continuity, .same)
         XCTAssertEqual(tracker.confirmed(identity("b@example.com"), refreshed: false), 2)
         XCTAssertEqual(tracker.snapshot.continuity, .changed)
         XCTAssertEqual(tracker.confirmed(nil, refreshed: false), 3)
         XCTAssertEqual(tracker.confirmed(nil, refreshed: false), 4, "two unknown accounts may differ")
         XCTAssertEqual(tracker.snapshot.continuity, .uncertain)
+    }
+
+    func testAnEndedSessionIsNeverTheSameAccountAgain() {
+        for failure in [CodexFailure.notSignedIn, .notChatGPTAccount("apiKey"), .notChatGPTAccount("gcp")] {
+            let tracker = CodexAccountTracker()
+            tracker.record(failure, sessionConfirmed: false)
+            XCTAssertEqual(tracker.snapshot.accountRevision, 0, "there was no account yet")
+            XCTAssertEqual(tracker.confirmed(identity("a@example.com"), refreshed: false), 1)
+            tracker.record(failure, sessionConfirmed: false)
+            XCTAssertEqual(tracker.snapshot.accountRevision, 2)
+            tracker.record(failure, sessionConfirmed: false)
+            XCTAssertEqual(tracker.confirmed(identity("a@example.com"), refreshed: false), 2, "one change, however often it is seen")
+            XCTAssertEqual(tracker.snapshot.continuity, .changed)
+            XCTAssertEqual(tracker.confirmed(identity("a@example.com"), refreshed: false), 2)
+            tracker.endAccount()
+            XCTAssertEqual(tracker.confirmed(nil, refreshed: false), 4, "still nobody in particular")
+        }
     }
 
     func testIdentityUsesIdsWhenBothAreThere() {

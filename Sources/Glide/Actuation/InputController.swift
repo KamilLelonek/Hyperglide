@@ -50,9 +50,19 @@ final class InputController {
     private var lastPostedLocation: CGPoint?
     private var pendingPasteboardRestore: PendingPasteboardRestore?
 
+    /// Tests take the events instead of the system, and give a private pasteboard and text probe.
+    var postForTesting: ((CGEvent) -> Void)?
+    var pasteboardForTesting: NSPasteboard?
+    var textProbeForTesting: (@MainActor () async -> ActuationAX.TextProbe?)?
+    /// The task that gives the user's clipboard back after the last paste.
+    var pasteRestoreForTesting: Task<Void, Never>? { pendingPasteboardRestore?.task }
+    /// Stands in for the wait until the pasted text shows up.
+    var pasteLandingForTesting: (@MainActor () async -> Void)?
+
     private struct PendingPasteboardRestore {
         /// The user's clipboard from before the first of possibly several consecutive pastes.
         var items: [NSPasteboardItem]
+        var changeCount: Int
         var task: Task<Void, Never>
     }
 
@@ -159,10 +169,16 @@ final class InputController {
 
     /// Types text into the focused element. `\n` presses Return and `\t` presses Tab; other
     /// text goes in Unicode chunks of ≤ 16 UTF-16 units. Text over 400 characters is pasted.
-    func type(_ text: String) async {
-        guard !text.isEmpty, !Task.isCancelled else { return }
+    /// `validate` runs right before each chunk and before ⌘V, and stops the rest by throwing: an app can
+    /// move the focus, or turn the field into a password field, in the middle of the text. `entered` runs
+    /// after each chunk or paste that was sent. A cancelled call throws, however far it got.
+    func type(_ text: String, validate: @MainActor () async throws -> Void,
+              entered: @MainActor () -> Void = {}) async throws {
+        try Task.checkCancellation()
+        guard !text.isEmpty else { return }
         if willPaste(text) {
-            await paste(text)
+            try await paste(text, validate: validate)
+            entered()
             return
         }
         var previousWasKey = false
@@ -170,11 +186,14 @@ final class InputController {
             let isKey: Bool
             if case .key = segment { isKey = true } else { isKey = false }
             if index > 0 {
-                guard await pause(isKey || previousWasKey ? Self.keyPressGap : Self.typingChunkGap) else { return }
+                guard await pause(isKey || previousWasKey ? Self.keyPressGap : Self.typingChunkGap) else { throw CancellationError() }
             }
             switch segment {
             case .unicode(let units):
+                try await validate()
+                try Task.checkCancellation()
                 postUnicode(units)
+                entered()
             case .key(let name):
                 pressOnce(KeyCombo(key: name)) // named keys never use the layout map
             }
@@ -360,37 +379,53 @@ final class InputController {
     /// that can't be seen. A fixed short delay could restore before a busy app reads the
     /// pasteboard, and the app would then paste the user's own clipboard (often a password just
     /// copied). Nothing is restored if something else writes to the pasteboard in the meantime.
-    private func paste(_ text: String) async {
+    private func paste(_ text: String, validate: @MainActor () async throws -> Void) async throws {
         // Read the focused field before ⌘V, to notice when the app has handled it.
-        let probe = await ActuationAX.focusedTextProbe()
-        guard !Task.isCancelled else { return }
-        let pasteboard = NSPasteboard.general
+        let probe: ActuationAX.TextProbe?
+        if let textProbeForTesting { probe = await textProbeForTesting() } else { probe = await ActuationAX.focusedTextProbe() }
+        try Task.checkCancellation()
+        try await validate()
+        let pasteboard = pasteboardForTesting ?? .general
+        let version = pasteboard.changeCount
         let original: [NSPasteboardItem]
-        if let pending = pendingPasteboardRestore {
-            // A paste is still waiting to restore: keep the user's original clipboard, not our text.
-            pending.task.cancel()
+        if let pending = pendingPasteboardRestore, pending.changeCount == version {
             original = pending.items
         } else {
-            original = Self.snapshot(of: pasteboard)
+            guard T3DraftClipboard.canReplace(pasteboard) else { throw NoteError.restricted }
+            original = T3DraftClipboard.snapshot(of: pasteboard)
         }
-        pendingPasteboardRestore = nil
 
         let item = NSPasteboardItem()
         item.setString(text, forType: .string)
         item.setData(Data(), forType: Self.transientPasteboardType)
+        try await validate()
+        guard pasteboard.changeCount == version else { throw NoteError.copy }
+        pendingPasteboardRestore?.task.cancel()
+        pendingPasteboardRestore = nil
         pasteboard.clearContents()
         guard pasteboard.writeObjects([item]) else {
-            Self.restore(original, to: pasteboard, ifChangeCount: pasteboard.changeCount)
-            return
+            T3DraftClipboard.restore(original, to: pasteboard, ifChangeCount: pasteboard.changeCount)
+            throw NoteError.copy
         }
         let changeCount = pasteboard.changeCount
         layout.refreshIfNeeded()
+        do {
+            try await validate()
+            try Task.checkCancellation()
+            guard pasteboard.changeCount == changeCount else { throw NoteError.copy }
+        } catch {
+            T3DraftClipboard.restore(original, to: pasteboard, ifChangeCount: changeCount)
+            throw error
+        }
         pressOnce(KeyCombo(modifiers: [.command], key: "v"))
 
         // Not tied to the caller's task: the clipboard is restored even if the action is cancelled.
         let insertedCount = text.utf16.count
+        let landing = pasteLandingForTesting
         let task = Task { [weak self] in
-            if let probe {
+            if let landing {
+                await landing()
+            } else if let probe {
                 if await ActuationAX.waitForInsertion(of: insertedCount, into: probe, timeout: Self.pasteLandTimeout) {
                     try? await Task.sleep(for: Self.pasteRestoreGrace)
                 }
@@ -398,37 +433,17 @@ final class InputController {
                 try? await Task.sleep(for: .seconds(Self.pasteLandTimeout))
             }
             guard !Task.isCancelled else { return }
-            Self.restore(original, to: pasteboard, ifChangeCount: changeCount)
+            T3DraftClipboard.restore(original, to: pasteboard, ifChangeCount: changeCount)
             self?.pendingPasteboardRestore = nil
         }
-        pendingPasteboardRestore = PendingPasteboardRestore(items: original, task: task)
-    }
-
-    /// Deep copies of every pasteboard item (all types with readable data).
-    private static func snapshot(of pasteboard: NSPasteboard) -> [NSPasteboardItem] {
-        (pasteboard.pasteboardItems ?? []).compactMap { item in
-            let copy = NSPasteboardItem()
-            var hasData = false
-            for type in item.types {
-                if let data = item.data(forType: type) {
-                    copy.setData(data, forType: type)
-                    hasData = true
-                }
-            }
-            return hasData ? copy : nil
-        }
-    }
-
-    private static func restore(_ items: [NSPasteboardItem], to pasteboard: NSPasteboard, ifChangeCount expected: Int) {
-        guard pasteboard.changeCount == expected else { return }
-        pasteboard.clearContents()
-        if !items.isEmpty { pasteboard.writeObjects(items) }
+        pendingPasteboardRestore = PendingPasteboardRestore(items: original, changeCount: changeCount, task: task)
     }
 
     // MARK: - Private: posting
 
     private func post(_ event: CGEvent) {
         event.setIntegerValueField(.eventSourceUserData, value: SyntheticInput.eventTag)
+        if let postForTesting { return postForTesting(event) }
         event.post(tap: .cghidEventTap)
         SyntheticInput.lastPostUptime = ProcessInfo.processInfo.systemUptime
     }

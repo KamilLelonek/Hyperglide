@@ -199,9 +199,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         launchAtLoginItem.state = enabled ? .on : .off
     }
 
+    /// Something besides the task can be stopped (a local command or its question), read when the menu opens: Stop Task
+    /// is offered for it too.
+    var hasOtherStoppableWork: () -> Bool = { false }
+
     func menuWillOpen(_ menu: NSMenu) {
         loginItem.refresh()
         refreshLocalizedStrings()
+        stopItem.isEnabled = isBusy || hasOtherStoppableWork()
     }
 
     private func applySymbol() {

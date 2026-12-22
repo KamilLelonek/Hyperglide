@@ -5,13 +5,17 @@ import GlideCore
 struct SettingsAstraClipsSectionView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var shortcuts: ShortcutCenter
+    @ObservedObject var aiCenter: AIProviderCenterState
     var onOpenShortcuts: () -> Void
+    var onOpenCodex: () -> Void
     @ObservedObject private var l10n = AppLocalization.shared
+    @State private var selectionError: String?
 
     var body: some View {
         let summary = SettingsAstraClipSummary.evaluate(settings: settings, shortcuts: shortcuts)
         let checks = SettingsAstraClipCheck.evaluate(settings: settings, shortcuts: shortcuts)
         let key = settings.astraClipHotKey?.displayName ?? l10n.tr("settings.astra.key_fallback")
+        let isCheckingSelection = settings.checkingModelID != nil
         Form {
             Section {
                 SettingsStatusBanner(
@@ -19,10 +23,25 @@ struct SettingsAstraClipsSectionView: View {
                     tone: bannerTone(for: summary.tone),
                     headline: summary.headline,
                     detail: summary.detail,
-                    actionTitle: actionTitle(for: summary.quickAction),
+                    actionTitle: (isCheckingSelection && summary.quickAction == .switchToAstra)
+                        ? nil
+                        : actionTitle(for: summary.quickAction),
                     actionProminent: summary.quickAction == .switchToAstra,
-                    onAction: summary.quickAction.map { action in
-                        { perform(action) }
+                    onAction: (isCheckingSelection && summary.quickAction == .switchToAstra)
+                        ? nil
+                        : summary.quickAction.map { action in
+                            { perform(action) }
+                        }
+                )
+                SettingsModelSelectionStatusRows(
+                    isChecking: isCheckingSelection,
+                    error: selectionError,
+                    openProviderTitle: l10n.tr("settings.astra.action.open_codex"),
+                    openProviderHint: l10n.tr("settings.astra.action.open_codex.hint"),
+                    onCancel: { aiCenter.cancelCurrentModelSelection() },
+                    onOpenProvider: {
+                        selectionError = nil
+                        onOpenCodex()
                     }
                 )
                 Toggle(l10n.tr("settings.astra.toggle"), isOn: $settings.astraClipConsent)
@@ -58,6 +77,15 @@ struct SettingsAstraClipsSectionView: View {
             }
         }
         .settingsForm()
+        .onAppear {
+            selectionError = nil
+        }
+        .onChange(of: settings.model) { _, _ in
+            selectionError = nil
+        }
+        .onChange(of: settings.isAIActivated) { _, _ in
+            selectionError = nil
+        }
     }
 
     private func checkRow(_ check: SettingsAstraClipCheck) -> some View {
@@ -115,7 +143,13 @@ struct SettingsAstraClipsSectionView: View {
     private func perform(_ action: SettingsAstraClipSummary.QuickAction) {
         switch action {
         case .switchToAstra:
-            settings.activateAI(model: AppSettings.astraClipModelID)
+            selectionError = nil
+            aiCenter.requestModelSelection(AppSettings.astraClipModelID) { problem in
+                selectionError = problem
+                if let problem {
+                    AccessibilityNotification.Announcement(problem).post()
+                }
+            }
         case .enableScreenshots:
             settings.screenshotPolicy = .auto
         case .enableCodexImages:
@@ -153,6 +187,12 @@ struct SettingsBehaviorSectionView: View {
             : "settings.behavior.recording_notes_footer_off"
     }
 
+    static func confirmEveryChangeFooterKey(enabled: Bool) -> String {
+        enabled
+            ? "settings.behavior.confirm_every_change.footer_on"
+            : "settings.behavior.confirm_every_change.footer_off"
+    }
+
     var body: some View {
         Form {
             Section {
@@ -165,6 +205,15 @@ struct SettingsBehaviorSectionView: View {
                 Text(l10n.tr("settings.language.section_title"))
             } footer: {
                 SettingsFooterText(l10n.format("settings.language.footer", settings.resolvedInterfaceLanguage.nativeDisplayName))
+            }
+            Section {
+                Toggle(l10n.tr("settings.behavior.confirm_every_change.toggle"), isOn: $settings.confirmEveryChange)
+                    .accessibilityLabel(l10n.tr("settings.behavior.confirm_every_change.toggle"))
+                    .accessibilityHint(l10n.tr(Self.confirmEveryChangeFooterKey(enabled: settings.confirmEveryChange)))
+            } header: {
+                Text(l10n.tr("settings.behavior.confirm_every_change.header"))
+            } footer: {
+                SettingsFooterText(l10n.tr(Self.confirmEveryChangeFooterKey(enabled: settings.confirmEveryChange)))
             }
             Section {
                 Picker(l10n.tr("settings.behavior.bar_appearance"), selection: $settings.hybridBar) {

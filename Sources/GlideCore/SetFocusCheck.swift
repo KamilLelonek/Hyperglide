@@ -46,6 +46,18 @@ public enum SetFocusCheck {
         "AXWebArea", "AXList", "AXOutline", "AXTable", "AXBrowser", "AXScrollArea",
     ]
 
+    /// Windows, menus and the like: they may hold the focus, but typed text never ends up in them.
+    private static let frameRoles: Set<String> = [
+        "AXWindow", "AXSheet", "AXDialog", "AXApplication", "AXMenu", "AXMenuBar", "AXToolbar", "AXTabGroup",
+        "AXRadioGroup", "AXSplitGroup", "AXHeading",
+    ]
+
+    /// Whether an element with this role clearly takes no text. False for everything that might: text
+    /// fields, table cells, custom editors (`AXGroup`) and unknown roles.
+    public static func neverTakesText(role: String) -> Bool {
+        nonTextRoles.contains(role) || containerRoles.contains(role) || frameRoles.contains(role)
+    }
+
     /// A refusal when element `#id` has a role that never takes text, checked before anything
     /// moves; nil when `set` may go ahead.
     public static func preflight(targetRole: String?, id: Int) -> String? {

@@ -3,27 +3,27 @@ import Foundation
 
 /// A safety net that doesn't depend on the model: the prompt asks for `confirm` right before
 /// anything outward-facing or destructive, and when that line is missing the agent loop asks the
-/// user itself. Covers clicking a Send / Delete / Buy-style button or a button that accepts a warning
-/// dialog, ⌘Return (send or submit in most apps), ⇧⌘D in Mail, and Return or a `\n` in a messaging
-/// app, where Return sends. Right before a Return or Space, the executor checks again what it would
-/// press live (`LiveKeyCheck`).
+/// user itself. Covers clicking a Send / Delete / Publish / Buy-style button (English and Polish)
+/// or a button that accepts a warning dialog, ⌘Return / ⌃Return (send or submit in most apps),
+/// ⇧⌘D in Mail, and Return or a `\n` in a messaging app, where Return sends. Right before a Return,
+/// Space, shortcut, click, drag, type, set or open, the executor checks the live target and
+/// significant fields (`LiveKeyCheck`, `ConsentGuard`).
 ///
-/// Labels are matched in English only; this backs up the model's own `confirm`, it doesn't replace it.
-///
-/// A model-written `confirm` right before the risky command waives the gate's own question only when
-/// it names the same step (see `covers`): otherwise an injected `confirm "Open settings?"` followed by
-/// a click on "Delete account" would get the harmless text approved and the deletion run unasked.
-enum RiskGate {
+/// A model-written `confirm` right before a risky command may waive the pre-execution static hint
+/// only when the screen carries no significant form context (recipient, amount, subject, content,
+/// warning dialog) and every word of the label matches (`covers`). The executor itself never lets a
+/// plain model question, a single-word match, or an identical card label waive live consent.
+public enum RiskGate {
 
     /// A question for the user, and the words a model-written `confirm` must contain to stand in for it.
-    struct RiskQuestion: Equatable {
-        var text: String
+    public struct RiskQuestion: Equatable {
+        public var text: String
         /// Every one of these words must appear in the confirm. Empty: no confirm can stand in for it.
-        var waiverWords: Set<String>
+        public var waiverWords: Set<String>
     }
 
     /// The question to ask before `action`, or nil when it needs no approval.
-    static func question(for action: Action, screen: ScreenObservation?, openedApp: String?) -> String? {
+    public static func question(for action: Action, screen: ScreenObservation?, openedApp: String?) -> String? {
         riskQuestion(for: action, screen: screen, openedApp: openedApp)?.text
     }
 
@@ -32,13 +32,15 @@ enum RiskGate {
     ///   - screen: The observation the model is acting on (element ids refer to it).
     ///   - openedApp: The target of an `open` earlier in the same batch: later keys and typing
     ///     probably go to that app rather than the one on `screen`.
-    static func riskQuestion(for action: Action, screen: ScreenObservation?, openedApp: String?) -> RiskQuestion? {
+    public static func riskQuestion(for action: Action, screen: ScreenObservation?, openedApp: String?) -> RiskQuestion? {
         let appName = openedApp ?? screen?.appName ?? L10n.tr("risk.app_fallback")
+        let hasContext = screen.map(ConsentGuard.hasSignificantContext(in:)) ?? false
         switch action {
         case let .click(target, button, _, _):
             guard button == .left, let screen, let element = element(at: target, in: screen) else { return nil }
             if let label = riskyLabel(element) {
-                return RiskQuestion(text: L10n.format("risk.click_label", label, screen.appName), waiverWords: waiverWords(label))
+                return RiskQuestion(text: L10n.format("risk.click_label", label, screen.appName),
+                                    waiverWords: hasContext ? [] : waiverWords(label))
             }
             if let warning = confirmsWarning(element, in: screen) {
                 let source = element.dialog == nil ? L10n.tr("risk.source.screen") : L10n.tr("risk.source.dialog")
@@ -60,7 +62,7 @@ enum RiskGate {
             }
             guard text.contains(where: \.isNewline), isMessagingApp(screen: screen, openedApp: openedApp) else { return nil }
             return RiskQuestion(text: L10n.format("risk.type_sends", text.truncatedForDisplay(40), appName),
-                                waiverWords: ["send"])
+                                waiverWords: hasContext ? [] : ["send"])
 
         case let .key(combos):
             // Return or Space on a focused Send / Delete button presses it. This judges the screen the model
@@ -69,7 +71,7 @@ enum RiskGate {
                let focused = screen.elements.first(where: \.focused) {
                 if let label = riskyLabel(focused) {
                     return RiskQuestion(text: L10n.format("risk.key_focused", label, screen.appName),
-                                        waiverWords: waiverWords(label))
+                                        waiverWords: hasContext ? [] : waiverWords(label))
                 }
                 if focused.dialog != nil, let warning = confirmsWarning(focused, in: nil) {
                     return RiskQuestion(text: L10n.format("risk.key_focused_warning", ObservationFormatter.clean(focused.label, max: 40), screen.appName, warning),
@@ -80,15 +82,18 @@ enum RiskGate {
                 let modifiers = Set(combo.modifiers)
                 if modifiers.contains(.command) || modifiers.contains(.control) {
                     let shortcut = KeyCombo(modifiers: combo.modifiers, key: "Return").displayName
-                    return RiskQuestion(text: L10n.format("risk.key_cmd_return", shortcut, appName), waiverWords: ["send"])
+                    return RiskQuestion(text: L10n.format("risk.key_cmd_return", shortcut, appName),
+                                        waiverWords: hasContext ? [] : ["send"])
                 }
                 if modifiers.isDisjoint(with: [.shift, .option]), isMessagingApp(screen: screen, openedApp: openedApp) {
-                    return RiskQuestion(text: L10n.format("risk.key_return_sends", appName), waiverWords: ["send"])
+                    return RiskQuestion(text: L10n.format("risk.key_return_sends", appName),
+                                        waiverWords: hasContext ? [] : ["send"])
                 }
             }
-            let inMail = openedApp.map { normalizedAppName($0) == "mail" } ?? (screen?.bundleID == "com.apple.mail")
+            let inMail = isMailApp(bundleID: openedApp == nil ? screen?.bundleID : nil, appName: openedApp ?? screen?.appName)
             if inMail, combos.contains(where: { $0.key == "d" && Set($0.modifiers) == [.command, .shift] }) {
-                return RiskQuestion(text: L10n.tr("risk.key_mail_send"), waiverWords: ["send"])
+                return RiskQuestion(text: L10n.tr("risk.key_mail_send"),
+                                    waiverWords: hasContext ? [] : ["send"])
             }
             return nil
 
@@ -97,10 +102,49 @@ enum RiskGate {
         }
     }
 
+    /// Classifies the semantic operation behind a risky button/link/menu label (PL/EN).
+    public static func classifyOperation(label: String) -> ConsentOperation {
+        let w = words(label)
+        if paymentPhrases.contains(where: { w.starts(with: $0) }) { return .pay }
+        if publishPhrases.contains(where: { w.starts(with: $0) }) { return .publish }
+        if deletePhrases.contains(where: { w.starts(with: $0) }) { return .delete }
+        if sendPhrases.contains(where: { w.starts(with: $0) }) { return .send }
+        return .submit
+    }
+
+    /// Classifies a shortcut that sends, submits, deletes, quits, locks or logs out regardless of focus.
+    public static func riskyShortcutOperation(_ combo: KeyCombo, bundleID: String?, appName: String?) -> ConsentOperation? {
+        let modifiers = Set(combo.modifiers)
+        if combo.key == "return" || combo.key == "keypadenter" {
+            if modifiers.contains(.command) || modifiers.contains(.control) {
+                return .send
+            }
+            if modifiers.isDisjoint(with: [.shift, .option]), isMessagingApp(bundleID: bundleID, appName: appName) {
+                return .send
+            }
+        }
+        if isMailApp(bundleID: bundleID, appName: appName),
+           combo.key == "d", modifiers == [.command, .shift] {
+            return .send
+        }
+        if modifiers == [.command], combo.key == "q" { return .shortcut }
+        if modifiers == [.command, .shift], combo.key == "q" { return .shortcut }
+        if modifiers == [.command, .option, .shift], combo.key == "q" { return .shortcut }
+        if modifiers == [.control, .command], combo.key == "q" { return .shortcut }
+        if modifiers == [.command, .option], combo.key == "escape" { return .shortcut }
+        if bundleID?.lowercased() == "com.apple.finder" {
+            if (modifiers == [.command] || modifiers == [.command, .option]), combo.key == "delete" { return .delete }
+            if modifiers == [.command, .shift], combo.key == "delete" { return .delete }
+            if modifiers == [.command, .option, .shift], combo.key == "delete" { return .delete }
+        }
+        return nil
+    }
+
     // MARK: Model-written confirms
 
     /// Small words a confirm may leave out ("Delete account" is covered by "Delete my account?").
-    private static let waiverStopwords: Set<String> = ["to", "the", "a", "an", "your", "my", "now", "this", "it"]
+    private static let waiverStopwords: Set<String> = ["to", "the", "a", "an", "your", "my", "now", "this", "it",
+                                                       "do", "na", "w", "z", "ten", "ta", "te", "to", "moj", "twoj", "teraz"]
 
     /// The words of a risky label a confirm must repeat: all of them but the stopwords. Hints that web
     /// apps put in a button's accessible name are left out: a parenthesized or bracketed part and anything
@@ -125,20 +169,69 @@ enum RiskGate {
 
     /// Roles that commit something when clicked. Text fields are left out on purpose: a chat
     /// field's placeholder ("Send a message") is not a send button.
-    static let committingRoles: Set<String> = ["AXButton", "AXMenuItem", "AXMenuButton", "AXLink"]
+    public static let committingRoles: Set<String> = ["AXButton", "AXMenuItem", "AXMenuButton", "AXLink"]
 
-    /// Label beginnings (whole words) of buttons that send, publish, pay or delete.
-    private static let riskyPhrases: [[String]] = [
-        ["send"], ["post"], ["publish"], ["submit"], ["reply"], ["tweet"],
-        ["buy"], ["purchase"], ["pay"], ["place", "order"], ["place", "your", "order"], ["order", "now"],
-        ["checkout"], ["check", "out"], ["proceed", "to", "checkout"], ["transfer"],
-        ["delete"], ["remove"], ["erase"], ["discard"], ["empty", "trash"], ["empty", "bin"],
-        ["move", "to", "trash"], ["move", "to", "bin"], ["uninstall"], ["sign", "out"], ["log", "out"],
+    private static let sendPhrases: [[String]] = [
+        // EN
+        ["send"], ["submit"], ["reply"], ["forward"],
+        // PL
+        ["wyslij"], ["wyslac"], ["przeslij"], ["przeslac"], ["nadaj"],
+        ["odpowiedz"], ["odpisz"], ["przeslij", "dalej"], ["przekaz", "dalej"],
     ]
 
+    private static let publishPhrases: [[String]] = [
+        // EN
+        ["post"], ["publish"], ["tweet"], ["repost"], ["retweet"],
+        ["share", "now"], ["share", "post"], ["share", "publicly"],
+        // PL
+        ["opublikuj"], ["opublikowac"], ["publikuj"], ["publikowac"],
+        ["zamiesc"], ["zamiescic"], ["dodaj", "post"], ["wstaw", "post"],
+        ["dodaj", "komentarz"], ["opublikuj", "post"],
+        ["udostepnij", "teraz"], ["udostepnij", "post"], ["udostepnij", "publicznie"],
+    ]
+
+    private static let paymentPhrases: [[String]] = [
+        // EN
+        ["buy"], ["purchase"], ["pay"], ["place", "order"], ["place", "your", "order"], ["order", "now"],
+        ["checkout"], ["check", "out"], ["proceed", "to", "checkout"], ["transfer"],
+        ["complete", "purchase"], ["complete", "order"], ["confirm", "order"], ["confirm", "payment"],
+        ["confirm", "purchase"], ["submit", "order"], ["submit", "payment"], ["authorize", "payment"],
+        ["authorise", "payment"], ["send", "payment"], ["send", "money"], ["subscribe"], ["donate"],
+        // PL
+        ["kup"], ["kupic"], ["kupuje"], ["kupuj"], ["zaplac"], ["zaplacic"], ["place"], ["plac"],
+        ["oplac"], ["oplacic"], ["zamow"], ["zamowic"], ["zamawiam"], ["zloz", "zamowienie"],
+        ["zakoncz", "zakup"], ["dokoncz", "zakup"], ["sfinalizuj"], ["zrealizuj", "zamowienie"],
+        ["przejdz", "do", "kasy"], ["do", "kasy"], ["przejdz", "do", "platnosci"],
+        ["przelej"], ["przelac"], ["wykonaj", "przelew"], ["zrob", "przelew"],
+        ["wyslij", "przelew"], ["wyslij", "pieniadze"], ["autoryzuj", "platnosc"],
+        ["potwierdz", "platnosc"], ["potwierdz", "zamowienie"], ["potwierdz", "zakup"],
+        ["potwierdz", "przelew"], ["potwierdz", "i", "zaplac"], ["potwierdz", "i", "zloz"],
+        ["zatwierdz", "platnosc"], ["zatwierdz", "zamowienie"], ["zatwierdz", "zakup"],
+        ["zatwierdz", "przelew"], ["zatwierdz", "i", "zaplac"],
+        ["subskrybuj"], ["wykup"], ["wykupic"], ["wesprzyj"], ["wplac"], ["wplacic"],
+    ]
+
+    private static let deletePhrases: [[String]] = [
+        // EN
+        ["delete"], ["remove"], ["erase"], ["discard"], ["empty", "trash"], ["empty", "bin"],
+        ["move", "to", "trash"], ["move", "to", "bin"], ["uninstall"], ["sign", "out"], ["log", "out"],
+        ["wipe"], ["destroy"], ["purge"], ["permanently", "delete"], ["factory", "reset"],
+        ["clear", "all"], ["cancel", "subscription"], ["revoke"], ["terminate"],
+        // PL
+        ["usun"], ["usunac"], ["skasuj"], ["skasowac"], ["wykasuj"], ["wymaz"], ["wyczysc"],
+        ["odrzuc"], ["odrzucic"], ["porzuc"], ["oproznij", "kosz"], ["wyczysc", "kosz"],
+        ["przenies", "do", "kosza"], ["wrzuc", "do", "kosza"], ["do", "kosza"],
+        ["odinstaluj"], ["odinstalowac"], ["wyloguj"], ["wylogowac"],
+        ["zresetuj"], ["przywroc", "ustawienia", "fabryczne"], ["dezaktywuj", "konto"],
+        ["anuluj", "subskrypcje"], ["uniewaznij"], ["usun", "na", "stale"], ["nadpisz"],
+    ]
+
+    /// Label beginnings (whole words, diacritic-folded) of buttons that send, publish, pay or delete.
+    private static let riskyPhrases: [[String]] = sendPhrases + publishPhrases + paymentPhrases + deletePhrases
+
     /// The element a click lands on: by id, or the smallest element of `roles` (any role for nil) under a point.
-    static func element(at target: Target, in screen: ScreenObservation,
-                        roles: Set<String>? = committingRoles) -> UIElementInfo? {
+    public static func element(at target: Target, in screen: ScreenObservation,
+                               roles: Set<String>? = committingRoles) -> UIElementInfo? {
         switch target {
         case let .element(id):
             return screen.elements.first { $0.id == id }
@@ -150,53 +243,82 @@ enum RiskGate {
         }
     }
 
-    /// The words of a label, lowercased, with invisible characters removed ("Se\u{200B}nd" is "send").
-    static func words(_ label: String) -> [String] {
-        let visible = String(String.UnicodeScalarView(label.unicodeScalars.filter { $0.properties.generalCategory != .format }))
-        return visible.lowercased().split { !$0.isLetter }.map(String.init)
+    /// The words of a label, diacritic-folded and lowercased, with invisible characters removed
+    /// ("Se\u{200B}nd" is "send", "Wyślij" is "wyslij").
+    public static func words(_ label: String) -> [String] {
+        let folded = ConsentGuard.foldPolishAndLower(label)
+        return folded.split { !$0.isLetter }.map(String.init)
     }
 
     /// The element's label (cleaned for display) when clicking it looks outward-facing or destructive.
-    static func riskyLabel(_ element: UIElementInfo) -> String? {
+    public static func riskyLabel(_ element: UIElementInfo) -> String? {
         guard committingRoles.contains(element.role), !element.isTextInput else { return nil }
         let words = words(element.label)
         // Short labels only: a long link text that merely mentions "delete" is not a Delete button.
-        guard !words.isEmpty, words.count <= 4, riskyPhrases.contains(where: { words.starts(with: $0) }) else { return nil }
+        guard !words.isEmpty, words.count <= 5, riskyPhrases.contains(where: { words.starts(with: $0) }) else { return nil }
         return ObservationFormatter.clean(element.label, max: 40)
     }
 
     // MARK: Confirmation dialogs
 
     /// Generic confirm buttons: harmless alone, risky when they answer a warning.
-    private static let confirmLabels: Set<String> = ["ok", "yes", "continue", "confirm", "proceed", "agree", "allow", "i understand"]
-
-    /// Phrases of a warning that a confirm button would accept.
-    private static let warningPhrases = [
-        "delete", "erase", "permanently", "cannot be undone", "can't be undone", "can not be undone",
-        "remove", "discard", "overwrite", "replace the existing", "replace it", "will be lost", "send", "purchase", "pay",
-        "empty the trash", "uninstall", "factory reset", "sign out", "log out",
+    private static let confirmLabels: Set<String> = [
+        // EN
+        "ok", "yes", "continue", "confirm", "proceed", "agree", "allow", "i understand",
+        // PL
+        "tak", "kontynuuj", "potwierdz", "potwierdzam", "zatwierdz", "przejdz dalej",
+        "zgadzam sie", "akceptuje", "zezwol", "zrozumialem", "rozumiem", "dalej",
     ]
 
-    /// Words that start a confirm button in a dialog ("Yes, delete it", "OK, got it").
-    private static let confirmWords: Set<String> = ["yes", "ok", "continue", "confirm", "proceed"]
+    /// Phrases of a warning that a confirm button would accept (matched against diacritic-folded text).
+    private static let warningPhrases = [
+        // EN
+        "delete", "erase", "permanently", "cannot be undone", "can't be undone", "can not be undone",
+        "remove", "discard", "overwrite", "replace the existing", "replace it", "will be lost",
+        "send", "purchase", "pay", "publish", "submit", "charge", "transfer", "order",
+        "empty the trash", "uninstall", "factory reset", "sign out", "log out", "irreversible",
+        // PL (diacritic-folded)
+        "usun", "usunac", "usuniete", "usunieta", "usuniecie", "wymaz", "wymazane", "skasuj", "skasowane",
+        "na stale", "nieodwracalnie", "nieodwracalne", "nie mozna cofnac", "nie bedzie mozna cofnac",
+        "nie da sie cofnac", "zostana utracone", "zostanie utracone", "nadpisz", "nadpisac",
+        "zastap", "zastapic", "juz istnieje", "wyslac", "wyslij", "zostanie wyslana", "zostanie wyslany",
+        "zostanie wyslane", "opublikowac", "opublikuj", "zostanie opublikowany", "zostanie opublikowana",
+        "zostanie opublikowane", "kup", "kupic", "zaplac", "zaplacic", "oplac", "oplacic",
+        "obciazy", "obciazenie", "kwota", "platnosc", "przelew", "oproznic kosz", "oproznij kosz",
+        "odinstalowac", "odinstaluj", "ustawienia fabryczne", "wylogowac", "wyloguj",
+    ]
+
+    /// Words that start a confirm button in a dialog ("Yes, delete it", "Tak, usuń").
+    private static let confirmWords: Set<String> = [
+        "yes", "ok", "continue", "confirm", "proceed",
+        "tak", "kontynuuj", "potwierdz", "zatwierdz", "zezwol", "dalej",
+    ]
 
     /// Verbs that make a short dialog button destructive or outward-facing wherever they are in its
-    /// label ("Delete anyway", "Replace", "Yes, empty it").
+    /// label ("Delete anyway", "Replace", "Yes, empty it", "Tak, usuń").
     private static let committingVerbs: Set<String> = [
-        "delete", "erase", "remove", "discard", "replace", "overwrite", "empty", "uninstall", "send", "pay", "purchase",
+        // EN
+        "delete", "erase", "remove", "discard", "replace", "overwrite", "empty", "uninstall",
+        "send", "pay", "purchase", "publish", "transfer", "submit", "order",
+        // PL
+        "usun", "usunac", "skasuj", "wymaz", "odrzuc", "zastap", "nadpisz", "oproznij",
+        "wyczysc", "odinstaluj", "wyslij", "zaplac", "kup", "opublikuj", "przelej", "wyloguj",
+        "zresetuj", "zamow",
     ]
 
-    /// Label beginnings of buttons that back out of a dialog. "Don't Save" is in here because it doesn't
-    /// match the verbs above anyway; it is not judged safe, only not asked about (as before).
+    /// Label beginnings of buttons that back out of a dialog.
     private static let backOutPhrases: [[String]] = [
+        // EN
         ["cancel"], ["no"], ["not", "now"], ["close"], ["back"], ["go", "back"], ["dismiss"], ["keep"],
         ["don", "t"], ["do", "not"],
+        // PL
+        ["anuluj"], ["nie"], ["nie", "teraz"], ["zamknij"], ["wstecz"], ["wroc"], ["pomin"],
+        ["zachowaj"], ["zostaw"], ["przestan"], ["rezygnuj"],
     ]
 
     /// Whether a button with this label in a warning dialog accepts the warning: a generic confirm label,
-    /// a label starting with a confirm word, or a short label with a destructive or outward verb. "Save",
-    /// "Stop", "Skip" or "Show Details" don't; "Cancel", "Keep Both" or "Don't Delete" back out.
-    static func acceptsDialogWarning(_ label: String) -> Bool {
+    /// a label starting with a confirm word, or a short label with a destructive or outward verb.
+    public static func acceptsDialogWarning(_ label: String) -> Bool {
         let words = words(label)
         guard !words.isEmpty, !backOutPhrases.contains(where: { words.starts(with: $0) }) else { return false }
         if confirmLabels.contains(words.joined(separator: " ")) { return true }
@@ -204,25 +326,18 @@ enum RiskGate {
         return words.count <= 5 && words.contains(where: committingVerbs.contains)
     }
 
-    /// `text` (cleaned and shortened for a question) when it warns of deleting, sending or paying.
-    static func warning(in text: String) -> String? {
+    /// `text` (cleaned and shortened for a question) when it warns of deleting, sending, publishing or paying.
+    public static func warning(in text: String) -> String? {
         let cleaned = ObservationFormatter.clean(text, max: 200)
-        let lowered = cleaned.lowercased()
+        let folded = ConsentGuard.foldPolishAndLower(cleaned)
         let warns = warningPhrases.contains { phrase in
-            lowered.range(of: "\\b" + NSRegularExpression.escapedPattern(for: phrase) + "\\b", options: .regularExpression) != nil
+            folded.range(of: "\\b" + NSRegularExpression.escapedPattern(for: phrase) + "\\b", options: .regularExpression) != nil
         }
         return warns ? cleaned.truncatedForDisplay(60) : nil
     }
 
     /// The warning a click on `element` would accept, or nil.
-    ///
-    /// When perception gave the element its dialog's text, only that text counts, and any button that
-    /// accepts it (`acceptsDialogWarning`) asks: "Yes, delete it" in "Delete 3 items? This cannot be
-    /// undone." asks, while OK in "Software Update is available" doesn't, whatever else is on screen.
-    /// Without dialog text, only a generic confirm button ("OK", "Yes") asks, and when any visible text or
-    /// the window title warns (it may be elsewhere on the screen: asking once too often is cheaper than
-    /// confirming a deletion unasked).
-    static func confirmsWarning(_ element: UIElementInfo, in screen: ScreenObservation?) -> String? {
+    public static func confirmsWarning(_ element: UIElementInfo, in screen: ScreenObservation?) -> String? {
         guard committingRoles.contains(element.role), !element.isTextInput else { return nil }
         if let dialog = element.dialog {
             return acceptsDialogWarning(element.label) ? warning(in: dialog) : nil
@@ -239,16 +354,18 @@ enum RiskGate {
 
     // MARK: Trash
 
-    static func isTrash(_ label: String) -> Bool {
+    public static func isTrash(_ label: String) -> Bool {
         let w = words(label)
         return w.contains("trash") || w.contains("bin") || w.contains("delete")
+            || w.contains("kosz") || w.contains("kosza") || w.contains("koszu") || w.contains("koszem")
+            || w.contains("usun")
     }
 
     // MARK: Shell commands
 
     /// Typed text that runs a command able to change or delete files: `sudo`, `rm -r`/`-f`, piping a download
     /// into a shell, disk erasing, `chmod -R`, … Returns the matching command.
-    static func dangerousShellText(_ text: String) -> String? {
+    public static func dangerousShellText(_ text: String) -> String? {
         let patterns = [
             #"(^|[\s;&|(])sudo\s"#, #"(^|[\s;&|(])rm\s+-[a-zA-Z]*[rf]"#, #"(curl|wget)[^\n|]*\|\s*(sudo\s+)?(ba|z)?sh\b"#,
             #"(^|[\s;&|(])mkfs"#, #"diskutil\s+(erase|partition|zero)"#, #"(^|[\s;&|(])dd\s+if="#,
@@ -277,19 +394,31 @@ enum RiskGate {
     ]
 
     private static let messagingAppNames: Set<String> = [
-        "messages", "slack", "discord", "whatsapp", "telegram", "microsoft teams", "teams", "signal",
+        "messages", "wiadomosci", "slack", "discord", "whatsapp", "telegram", "microsoft teams", "teams", "signal",
         "messenger", "line", "wechat", "skype",
     ]
 
-    static func isMessagingApp(screen: ScreenObservation?, openedApp: String?) -> Bool {
+    public static func isMessagingApp(bundleID: String?, appName: String?) -> Bool {
+        if let bundleID, messagingBundleIDs.contains(bundleID) { return true }
+        guard let appName else { return false }
+        return messagingAppNames.contains(normalizedAppName(appName))
+    }
+
+    public static func isMessagingApp(screen: ScreenObservation?, openedApp: String?) -> Bool {
         if let openedApp { return messagingAppNames.contains(normalizedAppName(openedApp)) }
         guard let screen else { return false }
-        return screen.bundleID.map { messagingBundleIDs.contains($0) } ?? false
-            || messagingAppNames.contains(normalizedAppName(screen.appName))
+        return isMessagingApp(bundleID: screen.bundleID, appName: screen.appName)
+    }
+
+    public static func isMailApp(bundleID: String?, appName: String?) -> Bool {
+        if bundleID?.lowercased() == "com.apple.mail" { return true }
+        guard let appName else { return false }
+        let name = normalizedAppName(appName)
+        return name == "mail" || name == "poczta"
     }
 
     private static func normalizedAppName(_ name: String) -> String {
-        var n = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var n = ConsentGuard.foldPolishAndLower(name).trimmingCharacters(in: .whitespacesAndNewlines)
         if n.hasSuffix(".app") { n.removeLast(4) }
         return n
     }
@@ -378,6 +507,7 @@ public enum LiveKeyCheck {
     /// A question for the user before the key, and which approvals already cover it.
     public struct Question: Equatable, Sendable {
         public let text: String
+        public let operation: ConsentOperation
         let waiverWords: Set<String>
 
         /// Whether an approved `confirm` right before this key covers it: the same text (the risk gate
@@ -396,7 +526,7 @@ public enum LiveKeyCheck {
     /// unless focus is in a text area (they type a newline there); Space never does. When false (and
     /// `needsContainerText` is false too) the executor skips reading the default button and the sheet.
     public static func defaultButtonCounts(key: String, focused: UIElementInfo?) -> Bool {
-        key != "space" && focused?.role != "AXTextArea"
+        (key == "return" || key == "keypadenter") && focused?.role != "AXTextArea"
     }
 
     /// The buttons `key` would press: the focused one, and for Return the default button too.
@@ -429,7 +559,7 @@ public enum LiveKeyCheck {
                 let text = isDefault
                     ? L10n.format("risk.live_default", appName, risky)
                     : L10n.format("risk.key_focused", risky, appName)
-                return Question(text: text, waiverWords: RiskGate.waiverWords(risky))
+                return Question(text: text, operation: RiskGate.classifyOperation(label: risky), waiverWords: RiskGate.waiverWords(risky))
             }
             guard let containerText = target.containerText else { continue }
             var inDialog = element
@@ -438,7 +568,7 @@ public enum LiveKeyCheck {
                 let text = isDefault
                     ? L10n.format("risk.live_default_warning", appName, label, warning)
                     : L10n.format("risk.key_focused_warning", label, appName, warning)
-                return Question(text: text, waiverWords: [])
+                return Question(text: text, operation: .submit, waiverWords: [])
             }
         }
         return nil

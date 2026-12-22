@@ -46,6 +46,11 @@ final class CodexLoginUITests: XCTestCase {
         }
     }
 
+    /// The pages a fake browser was asked to open.
+    @MainActor private final class OpenedPages {
+        var urls: [URL] = []
+    }
+
     override func tearDown() {
         L10n.setSelection(.system)
         super.tearDown()
@@ -164,6 +169,32 @@ final class CodexLoginUITests: XCTestCase {
         model.perform(.signIn)
         XCTAssertEqual(model.display, .signInFailed(.sessionInUse))
         XCTAssertEqual(signIn.replaced, [])
+    }
+
+    /// The browser opens on the main actor only for a sign-in that is still running when it gets there.
+    func testTheBrowserOpensOnlyForASignInThatWasNotCancelled() async {
+        let url = URL(string: "https://auth.openai.com/oauth/authorize")!
+        let pages = OpenedPages()
+        let open: @MainActor @Sendable (URL) -> Bool = { pages.urls.append($0); return true }
+
+        // Cancelled while this test still holds the main actor, so before the task can start.
+        let waiting = Task { @MainActor in await CodexAccountStatusModel.openBrowser(url, open: open) }
+        waiting.cancel()
+        let openedAfterWaiting = await waiting.value
+        XCTAssertFalse(openedAfterWaiting)
+        // Cancelled by the sign-in's own task on its way to the main actor.
+        let openedOnTheWay = await Task.detached {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await CodexAccountStatusModel.openBrowser(url, open: open)
+        }.value
+        XCTAssertFalse(openedOnTheWay)
+        XCTAssertEqual(pages.urls, [], "a cancelled sign-in opens nothing")
+
+        for answer in [true, false] {
+            let opened = await CodexAccountStatusModel.openBrowser(url) { pages.urls.append($0); return answer }
+            XCTAssertEqual(opened, answer, "the browser's own answer")
+        }
+        XCTAssertEqual(pages.urls, [url, url])
     }
 
     func testAFailureStaysUntilSomethingNewIsLearned() async {

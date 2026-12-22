@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import XCTest
 import GlideCore
 @testable import Glide
@@ -261,6 +262,98 @@ final class LocalSpeechModelTests: XCTestCase {
 
         store = nil
         XCTAssertTrue(cancelledPressureObserver)
+    }
+
+    // MARK: Apple Speech consent (R6)
+
+    private let appleSpeechConsentKey = "appleSpeechConsent"
+
+    private func savedPreferences() -> [String: Any] { defaults.persistentDomain(forName: suite) ?? [:] }
+
+    func testAFreshProfileHasNoAppleSpeechConsentAndReadingSavesNothing() {
+        let settings = AppSettings(defaults: defaults)
+        XCTAssertEqual(settings.appleSpeechConsent, .undecided)
+        XCTAssertNil(defaults.object(forKey: appleSpeechConsentKey), "reading the default saves nothing")
+        XCTAssertTrue(savedPreferences().isEmpty)
+    }
+
+    func testAnOlderProfileWithAppleChosenAndSetUpIsNoConsent() {
+        // An older profile: set up, AI active, Apple chosen as the engine and for holds, a language picked. macOS
+        // microphone and Speech Recognition permissions are not preferences: settings never read them.
+        defaults.set(true, forKey: "hasCompletedOnboarding")
+        defaults.set("activated", forKey: "aiActivationState")
+        defaults.set("appleOnly", forKey: "voiceAccuracy")
+        defaults.set(false, forKey: "localPushToTalk")
+        defaults.set(true, forKey: "pushToTalk")
+        defaults.set("pl-PL", forKey: "voiceLocale")
+        let before = savedPreferences().keys.sorted()
+        let settings = AppSettings(defaults: defaults)
+        XCTAssertEqual(settings.voiceAccuracy, .appleOnly)
+        XCTAssertFalse(settings.localPushToTalk)
+        XCTAssertEqual(settings.appleSpeechConsent, .undecided, "no answer is derived from older choices")
+        XCTAssertEqual(savedPreferences().keys.sorted(), before, "nothing is written on launch")
+    }
+
+    func testOnlyAnExactSavedGrantGrants() {
+        let unreadable: [Any] = ["Granted", "granted ", "yes", "1", "", true, 1, Data("granted".utf8), ["granted"]]
+        for value in unreadable {
+            defaults.set(value, forKey: appleSpeechConsentKey)
+            XCTAssertEqual(AppSettings(defaults: defaults).appleSpeechConsent, .undecided, "\(value)")
+        }
+        defaults.set("denied", forKey: appleSpeechConsentKey)
+        XCTAssertEqual(AppSettings(defaults: defaults).appleSpeechConsent, .denied)
+        defaults.set("granted", forKey: appleSpeechConsentKey)
+        XCTAssertEqual(AppSettings(defaults: defaults).appleSpeechConsent, .granted)
+    }
+
+    func testRefusalAndRevocationTakeEffectAtOnceAndPublishOnlyChanges() {
+        let settings = AppSettings(defaults: defaults)
+        var published: [AppleSpeechConsent] = []
+        let subscription = settings.$appleSpeechConsent.dropFirst().sink { published.append($0) }
+        defer { subscription.cancel() }
+
+        settings.setAppleSpeechConsent(.denied)
+        XCTAssertEqual(settings.appleSpeechConsent, .denied)
+        XCTAssertEqual(published, [.denied], "a refusal is delivered synchronously")
+        settings.setAppleSpeechConsent(.granted)
+        settings.setAppleSpeechConsent(.granted)
+        XCTAssertEqual(published, [.denied, .granted], "the same answer again publishes nothing")
+        settings.setAppleSpeechConsent(.denied)
+        XCTAssertEqual(settings.appleSpeechConsent, .denied)
+        XCTAssertEqual(published, [.denied, .granted, .denied], "a revocation is delivered before the call returns")
+        XCTAssertEqual(AppSettings(defaults: defaults).appleSpeechConsent, .denied, "a revocation survives a restart")
+    }
+
+    func testAGrantSurvivesARestartAndChangesNoOtherSetting() {
+        let settings = AppSettings(defaults: defaults)
+        settings.setAppleSpeechConsent(.granted)
+        XCTAssertEqual(Set(savedPreferences().keys), [appleSpeechConsentKey], "only the consent is saved")
+        let restored = AppSettings(defaults: defaults)
+        XCTAssertEqual(restored.appleSpeechConsent, .granted)
+        XCTAssertTrue(restored.localPushToTalk)
+        XCTAssertFalse(restored.localPushToTalkWasChosen)
+        XCTAssertEqual(restored.voiceAccuracy, .parakeetV3)
+        XCTAssertFalse(restored.isAIActivated)
+        XCTAssertEqual(restored.hotKey, .controlOptionSpace)
+        XCTAssertEqual(restored.conversationHotKey, .controlOptionD)
+    }
+
+    func testADraftCanNeitherGrantNorRevoke() {
+        let live = AppSettings(defaults: defaults)
+        live.setAppleSpeechConsent(.granted)
+        let draft = AppSettings.makeInMemoryDraft(copying: live)
+        XCTAssertEqual(draft.appleSpeechConsent, .undecided, "a draft holds no consent")
+        draft.setAppleSpeechConsent(.denied)
+        XCTAssertEqual(draft.appleSpeechConsent, .undecided)
+        XCTAssertTrue(draft.restoreInMemoryDraft(from: live))
+        XCTAssertEqual(draft.appleSpeechConsent, .undecided, "restoring a draft copies no consent")
+        XCTAssertEqual(live.appleSpeechConsent, .granted, "the draft's refusal reaches no one")
+        XCTAssertEqual(AppSettings(defaults: defaults).appleSpeechConsent, .granted)
+
+        live.setAppleSpeechConsent(.undecided)
+        AppSettings.makeInMemoryDraft(copying: live).setAppleSpeechConsent(.granted)
+        XCTAssertEqual(live.appleSpeechConsent, .undecided)
+        XCTAssertEqual(AppSettings(defaults: defaults).appleSpeechConsent, .undecided, "a draft's grant is never saved")
     }
 }
 

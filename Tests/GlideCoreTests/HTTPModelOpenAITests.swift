@@ -465,13 +465,29 @@ final class HTTPModelOpenAIConfigTests: XCTestCase {
     }
 
     func testModelNamesInListBodies() {
-        func names(_ json: String) -> [String]? { HTTPModelWire.modelNames(inListBody: Data(json.utf8)) }
+        let gemini = URL(string: "https://generativelanguage.googleapis.com/v1beta/openai/models")!
+        func names(_ json: String, from listURL: URL = URL(string: "https://api.openai.com/v1/models")!) -> [String]? {
+            HTTPModelWire.modelNames(inListBody: Data(json.utf8), listURL: listURL)
+        }
         XCTAssertEqual(names(#"{"object":"list","data":[{"id":"gpt-5.4-mini"},{"id":" gpt-5.4-nano "}]}"#), ["gpt-5.4-mini", "gpt-5.4-nano"])
-        XCTAssertEqual(names(#"{"data":[{"id":"models/gemini-3.8-flash"}]}"#), ["gemini-3.8-flash"])
+        XCTAssertEqual(names(#"{"data":[{"id":"models/gemini-3.8-flash"}]}"#, from: gemini), ["gemini-3.8-flash"])
+        XCTAssertEqual(names(#"{"models":[{"name":"models/gemini-3.8-flash"}]}"#,
+                             from: URL(string: "https://GenerativeLanguage.googleapis.com./v1beta/models")!),
+                       ["gemini-3.8-flash"], "Gemini's host in any spelling")
+        XCTAssertEqual(names(#"{"data":[{"id":"models/"}]}"#, from: gemini), [], "a bare prefix is no id")
         XCTAssertEqual(names(#"{"models":[{"name":"qwen3.6:27b"},{"model":"llama4:8b"}]}"#), ["qwen3.6:27b", "llama4:8b"])
         XCTAssertEqual(names(#"["a",{"id":"b"},{"id":""},3]"#), ["a", "b"])
         XCTAssertNil(names(#"{"error":{"message":"nope"}}"#))
         XCTAssertNil(names("<html>"))
+
+        // The prefix is Gemini's alone: every other server's id goes back to it exactly as listed.
+        XCTAssertEqual(names(#"{"models":[{"name":"models/coder:7b"}]}"#, from: URL(string: "http://192.168.1.50:11434/api/tags")!),
+                       ["models/coder:7b"])
+        XCTAssertEqual(names(#"{"data":[{"id":"models/qwen3-8b"}]}"#, from: URL(string: "http://localhost:1234/v1/models")!),
+                       ["models/qwen3-8b"])
+        XCTAssertEqual(names(#"{"data":[{"id":"models/gemini-3.8-flash"}]}"#,
+                             from: URL(string: "https://generativelanguage.googleapis.com.proxy.example/v1/models")!),
+                       ["models/gemini-3.8-flash"], "only Gemini's own host")
     }
 }
 
@@ -1015,6 +1031,142 @@ final class HTTPModelOpenAISessionTests: XCTestCase {
         XCTAssertTrue(down?.hasPrefix("Couldn't connect to LM Studio at localhost:1234.") ?? false, down ?? "")
         let ollamaDown = await listingError(ModelPreset.ollama.makeConfig(systemPrompt: "S"))
         XCTAssertEqual(ollamaDown, "Ollama isn't running. Open the Ollama app or run: ollama serve")
+    }
+
+    // MARK: Local servers (#9): the list is the server's own, asked for and nothing more
+
+    private static let remoteOllama = URL(string: "http://192.168.1.50:11434/")!
+    private static let remoteLMStudio = URL(string: "http://192.168.1.60:4321/v1")!
+
+    /// Every request the stub saw, as "METHOD url".
+    private var requestLines: [String] { server.requests.map { "\($0.method) \($0.url.absoluteString)" } }
+
+    func testListModelsReadsOllamaTagsAsTheServerNamesThem() async throws {
+        server.setTags(#"""
+            {"models":[
+              {"name":"models/coder:7b","model":"models/coder:7b","size":1},
+              {"model":"registry.example.com:5000/team/llama4:8b"},
+              {"name":"hf.co/unsloth/Qwen3-8B-GGUF:Q4_K_M","model":"hf.co/unsloth/Qwen3-8B-GGUF:Q4_K_M"},
+              {"name":"gemma4:latest","model":"gemma4:latest"},
+              {"name":"gemma4:latest","model":"gemma4:latest"}
+            ]}
+            """#)
+        // A key saved with the config never goes to Ollama's list.
+        let ollama = ModelPreset.ollama.makeConfig(apiKey: Self.key, systemPrompt: "S", baseURL: Self.remoteOllama)
+        let expected = ["gemma4:latest", "hf.co/unsloth/Qwen3-8B-GGUF:Q4_K_M", "models/coder:7b",
+                        "registry.example.com:5000/team/llama4:8b"]
+        let models = try await HTTPModelSession.listModels(ollama, urlSession: urlSession)
+        XCTAssertEqual(models, expected, "ids exactly as listed: tag, registry, port and path kept, models/ not cut")
+
+        // The OpenAI-compatible root people paste (`…/v1`) still reads the native tags.
+        let pasted = ModelPreset.ollama.makeConfig(apiKey: Self.key, systemPrompt: "S",
+                                                   baseURL: URL(string: "http://192.168.1.50:11434/v1")!)
+        let again = try await HTTPModelSession.listModels(pasted, urlSession: urlSession)
+        XCTAssertEqual(again, expected)
+
+        XCTAssertEqual(requestLines, ["GET http://192.168.1.50:11434/api/tags", "GET http://192.168.1.50:11434/api/tags"],
+                       "listing neither loads a model (/api/generate), warms up nor chats")
+        for request in server.requests {
+            XCTAssertNil(request.header("authorization"))
+            XCTAssertNil(request.header("x-api-key"))
+            XCTAssertFalse(request.bodyText.contains(Self.key))
+        }
+    }
+
+    func testListModelsReadsLMStudioIDsAtACustomAddress() async throws {
+        server.setGET("/v1/models", .json(status: 200, #"""
+            {"object":"list","data":[
+              {"id":"qwen/qwen3-coder-30b","object":"model","owned_by":"organization_owner"},
+              {"id":"models/qwen3-8b","object":"model","owned_by":"organization_owner"},
+              {"id":"text-embedding-nomic-embed-text-v1.5","object":"model","owned_by":"organization_owner"},
+              {"id":"qwen/qwen3-coder-30b","object":"model","owned_by":"organization_owner"}
+            ]}
+            """#))
+        let expected = ["models/qwen3-8b", "qwen/qwen3-coder-30b", "text-embedding-nomic-embed-text-v1.5"]
+        let lmstudio = ModelPreset.lmstudio.makeConfig(model: "", systemPrompt: "S", baseURL: Self.remoteLMStudio)
+        let models = try await HTTPModelSession.listModels(lmstudio, urlSession: urlSession)
+        XCTAssertEqual(models, expected, "data[].id as listed, deduplicated, no prefix cut")
+
+        // A bare host gets the /v1 root.
+        let bare = ModelPreset.lmstudio.makeConfig(model: "", systemPrompt: "S", baseURL: URL(string: "http://192.168.1.60:4321")!)
+        let again = try await HTTPModelSession.listModels(bare, urlSession: urlSession)
+        XCTAssertEqual(again, expected)
+
+        XCTAssertEqual(requestLines, ["GET http://192.168.1.60:4321/v1/models", "GET http://192.168.1.60:4321/v1/models"],
+                       "listing never chats, warms up or loads a model")
+        XCTAssertTrue(server.requests.allSatisfy { $0.header("authorization") == nil }, "no key, no authorization")
+    }
+
+    func testListModelsTellsAnEmptyServerFromAnUnreachableOne() async throws {
+        let ollama = ModelPreset.ollama.makeConfig(systemPrompt: "S", baseURL: Self.remoteOllama)
+        let lmstudio = ModelPreset.lmstudio.makeConfig(model: "", systemPrompt: "S", baseURL: Self.remoteLMStudio)
+
+        // Reachable, nothing installed or loaded: an empty list, not an error.
+        server.setTags(#"{"models":[]}"#)
+        let noTags = try await HTTPModelSession.listModels(ollama, urlSession: urlSession)
+        XCTAssertEqual(noTags, [])
+        server.setGET("/v1/models", .json(status: 200, #"{"object":"list","data":[]}"#))
+        let noModels = try await HTTPModelSession.listModels(lmstudio, urlSession: urlSession)
+        XCTAssertEqual(noModels, [])
+
+        // Nothing listening: an error naming the address, never an empty list.
+        server.answerEverything(with: .failure(.cannotConnectToHost))
+        do {
+            _ = try await HTTPModelSession.listModels(ollama, urlSession: urlSession)
+            XCTFail("an unreachable Ollama must not look like an empty one")
+        } catch let error as ModelListingError {
+            XCTAssertEqual(error.message, "Couldn't connect to Ollama at 192.168.1.50:11434. Check that it's running and the URL in Hyperglide Settings.")
+            XCTAssertEqual(error.reason, .other)
+        }
+        do {
+            _ = try await HTTPModelSession.listModels(lmstudio, urlSession: urlSession)
+            XCTFail("an unreachable LM Studio must not look like an empty one")
+        } catch let error as ModelListingError {
+            XCTAssertTrue(error.message.hasPrefix("Couldn't connect to 192.168.1.60:4321."), error.message)
+            XCTAssertEqual(error.reason, .other)
+        }
+        XCTAssertEqual(server.requests.map(\.method), ["GET", "GET", "GET", "GET"], "only the four list requests")
+        XCTAssertTrue(server.chatRequests.isEmpty)
+    }
+
+    func testConnectionProbeLeavesOutTheExampleExchange() async throws {
+        // `agentConfig` gives every API config Glide's example: a sample task with a screen and its reply.
+        func withExample(_ config: HTTPModelConfig) -> HTTPModelConfig {
+            var config = config
+            config.exampleUser = SystemPrompt.exampleUser
+            config.exampleReply = SystemPrompt.exampleReply
+            return config
+        }
+        let lmstudio = withExample(ModelPreset.lmstudio.makeConfig(model: "qwen3-8b", systemPrompt: "GLIDE SYSTEM PROMPT",
+                                                                   baseURL: Self.remoteLMStudio))
+        server.enqueueChat(.sse(OAI.reply(["ready"])))
+        let local = await HTTPModelSession.testConnection(lmstudio, urlSession: urlSession)
+        XCTAssertTrue(local.ok, local.message)
+
+        let ollama = withExample(ModelPreset.ollama.makeConfig(model: "gemma4:latest", systemPrompt: "GLIDE SYSTEM PROMPT",
+                                                               baseURL: Self.remoteOllama))
+        server.enqueueChat(.ndjson(NDJSON.reply(["ready"])))
+        let remote = await HTTPModelSession.testConnection(ollama, urlSession: urlSession)
+        XCTAssertTrue(remote.ok, remote.message)
+
+        let anthropic = withExample(ModelPreset.minimax.makeConfig(apiKey: Self.key, systemPrompt: "GLIDE SYSTEM PROMPT"))
+        server.enqueueChat(.sse(SSE.reply(["ready"])))
+        let api = await HTTPModelSession.testConnection(anthropic, urlSession: urlSession)
+        XCTAssertTrue(api.ok, api.message)
+
+        let chats = server.chatRequests
+        XCTAssertEqual(chats.map(\.url.absoluteString), ["http://192.168.1.60:4321/v1/chat/completions",
+                                                          "http://192.168.1.50:11434/api/chat",
+                                                          "https://api.minimax.io/anthropic/v1/messages"])
+        XCTAssertEqual(chats.map { $0.messages.map { $0["role"] as? String } },
+                       [["system", "user"], ["system", "user"], ["user"]], "one neutral question, nothing before it")
+        for chat in chats {
+            XCTAssertTrue(chat.bodyText.contains("Reply with the word: ready"), chat.bodyText)
+            XCTAssertFalse(chat.bodyText.contains("Downloads"), "the example task went out: \(chat.bodyText)")
+            XCTAssertFalse(chat.bodyText.contains("cmd+alt+l"), "the example reply went out: \(chat.bodyText)")
+            XCTAssertFalse(chat.bodyText.contains("GLIDE SYSTEM PROMPT"), "Glide's instructions went out")
+        }
+        XCTAssertFalse(server.requests.contains { $0.path.hasSuffix("/api/generate") || $0.method == "HEAD" })
     }
 
     // MARK: Driving the real AgentController

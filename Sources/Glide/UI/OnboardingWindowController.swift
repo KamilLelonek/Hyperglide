@@ -19,10 +19,14 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     private let flow: OnboardingFlowState
     private var localizationCancellable: AnyCancellable?
 
-    init(settings: AppSettings, claudeStatus: @escaping () async -> ClaudeStatus,
+    /// `claudeCheck` checks Claude Code at the saved path (`""` = found automatically) and wins over `claudeStatus`,
+    /// which doesn't look at the path (test doubles).
+    init(settings: AppSettings, claudeStatus: @escaping () async -> ClaudeStatus = { ClaudeStatus() },
+         claudeCheck: ((String) async -> ClaudeStatus)? = nil,
          permissions: PermissionsProviding, hotKeyName: String,
          keys: APIKeyStore? = nil,
          codexStatusProvider: @escaping () -> CodexAccountStatus? = { CodexAccountTracker.shared.snapshot.status },
+         codexAccount: @escaping @MainActor () -> CodexAccountMark = { CodexAccountMark.current() },
          makeProviderState: (@MainActor () -> UIProviderSetupState)? = nil) {
         self.settings = settings
         let draft = AppSettings.makeInMemoryDraft(copying: settings)
@@ -32,7 +36,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         self.codexStatusProvider = codexStatusProvider
         let monitor = UIPermissionMonitor(permissions: permissions)
         permissionMonitor = monitor
-        let claude = UIClaudeStatusModel(fetch: claudeStatus)
+        let claude = claudeCheck.map { UIClaudeStatusModel(check: $0) } ?? UIClaudeStatusModel(fetch: claudeStatus)
         self.claudeStatus = claude
         let providerState = (makeProviderState?()) ?? UIProviderSetupState()
         let flow = OnboardingFlowState(
@@ -42,7 +46,8 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             permissions: monitor,
             claude: claude,
             providerState: providerState,
-            codexStatusProvider: codexStatusProvider)
+            codexStatusProvider: codexStatusProvider,
+            codexAccount: codexAccount)
         self.flow = flow
         window = UIEditableWindow(
             contentRect: NSRect(x: 0, y: 0, width: 560, height: 640),
@@ -52,6 +57,8 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         super.init()
 
         flow.onFinish = { [weak self] in self?.finish() }
+        // A confirmed "discard and close" (or a close with nothing unsaved) closes the window; windowWillClose cleans up.
+        flow.onCloseWindow = { [weak self] in self?.window.close() }
         window.title = L10n.tr("onboarding.window_title")
         localizationCancellable = AppLocalization.shared.$revision.sink { [weak self] _ in
             self?.window.title = L10n.tr("onboarding.window_title")
@@ -117,18 +124,35 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     }
 
     private func finish() {
-        if settings.aiActivationState == .unconfigured {
-            settings.skipAI()
+        // Refused (a task, a pause or a clip): not completed, the window stays with the reason.
+        if settings.aiActivationState == .unconfigured, !settings.skipAI() {
+            flow.saveError = settings.activationBusyProblem() ?? L10n.tr("local_cmd.busy_task")
+            return
         }
         settings.hasCompletedOnboarding = true
         window.close()
         onFinish?()
     }
 
+    /// Closes the window from code (and from Esc, through `OnboardingFlowState.requestClose`). With unsaved AI
+    /// changes nothing closes yet: `flow.pendingDiscardAction` becomes `.closeWindow` and waits for the user.
+    @discardableResult
+    func requestClose() -> Bool {
+        flow.requestClose()
+    }
+
     // MARK: - NSWindowDelegate
 
+    /// The close button and ⌘W: asks first when the AI draft has unsaved changes (`flow.pendingDiscardAction`).
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        flow.shouldCloseWindow()
+    }
+
+    /// Every close, also one that keeps the controller (and the window) in memory: the draft, the typed key and the
+    /// results of tests and lists are dropped, nothing is saved, so showing the window again starts from Settings.
     func windowWillClose(_ notification: Notification) {
         permissionMonitor.setActive(false)
+        flow.cleanupOnWindowClose()
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
@@ -143,6 +167,22 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 
 // MARK: - Flow State
 
+/// What waits for the user's answer while the onboarding AI draft has unsaved changes.
+///
+/// Hooks for the view (not drawn here): show a confirmation while `OnboardingFlowState.pendingDiscardAction` is
+/// not nil; "Discard" calls `confirmDiscard()`, "Keep editing" (and dismissing it) calls `cancelDiscard()`, which
+/// keeps the draft as it is. Esc calls `requestClose()`. The picker, Skip, Continue anyway and the Codex row's
+/// "Use the OpenAI API" already go through `selectProvider`, `skipAI` and `continueAnyway`, which ask first.
+/// "Use model" is offered while `offersUseModel` is true.
+enum OnboardingDiscardAction: Equatable {
+    /// The close button, ⌘W, Esc or `OnboardingWindowController.requestClose()`.
+    case closeWindow
+    /// Another service in the picker ("" = the placeholder).
+    case selectProvider(String)
+    case skipAI
+    case continueAnyway
+}
+
 @MainActor
 final class OnboardingFlowState: ObservableObject {
     let settings: AppSettings
@@ -152,21 +192,36 @@ final class OnboardingFlowState: ObservableObject {
     let claude: UIClaudeStatusModel
     let providerState: UIProviderSetupState
     private let codexStatusProvider: () -> CodexAccountStatus?
+    /// Codex's account now (`CodexAccountMark`), taken with `baseline` for a Codex draft.
+    private let codexAccount: @MainActor () -> CodexAccountMark
     var onFinish: (() -> Void)?
+    /// Closes the window (set by the controller); a flow without a window only cleans up.
+    var onCloseWindow: (() -> Void)?
 
     @Published var selectedProviderTag: String
     @Published var editingAIAfterReturn = false
     @Published var codexStatus: CodexAccountStatus?
     @Published var saveError: String?
+    /// Set instead of closing, switching the service or skipping while there are unsaved AI changes.
+    @Published var pendingDiscardAction: OnboardingDiscardAction?
 
     private var lastSyncedActivationState: AIActivationState
     private var lastSyncedModel: String
     private var draftBaseURLSubscription: AnyCancellable?
+    /// The selected service as saved when the draft started from it (no secret): what tells the user's edits from
+    /// changes another window saved meanwhile. Taken again whenever the draft is put back to the saved values.
+    private var baseline: ProviderConfigSnapshot?
+    /// The Codex account `baseline` was taken under (nil: another service): another account since, even one signed in
+    /// with ChatGPT too, is a change made elsewhere, like another saved model or address.
+    private var baselineCodexAccount: CodexAccountMark?
+    private var settingsSubscription: AnyCancellable?
+    private var localizationSubscription: AnyCancellable?
 
     init(settings: AppSettings, draftSettings: AppSettings, keys: APIKeyStore,
          permissions: UIPermissionMonitor, claude: UIClaudeStatusModel,
          providerState: UIProviderSetupState,
-         codexStatusProvider: @escaping () -> CodexAccountStatus?) {
+         codexStatusProvider: @escaping () -> CodexAccountStatus?,
+         codexAccount: @escaping @MainActor () -> CodexAccountMark = { CodexAccountMark.current() }) {
         self.settings = settings
         self.draftSettings = draftSettings
         self.keys = keys
@@ -174,15 +229,46 @@ final class OnboardingFlowState: ObservableObject {
         self.claude = claude
         self.providerState = providerState
         self.codexStatusProvider = codexStatusProvider
+        self.codexAccount = codexAccount
         self.selectedProviderTag = settings.isAIActivated ? settings.providerID : ""
         self.codexStatus = codexStatusProvider()
         self.lastSyncedActivationState = settings.aiActivationState
         self.lastSyncedModel = settings.model
+        self.baseline = settings.isAIActivated ? ProviderConfigSnapshot(settings, providerID: settings.providerID) : nil
+        self.baselineCodexAccount = settings.isAIActivated && settings.apiPreset?.backend == .codex ? codexAccount() : nil
         self.draftBaseURLSubscription = draftSettings.$providerBaseURLs
             .dropFirst()
             .sink { [weak self] newBaseURLs in
                 self?.syncProviderBaseURLDraft(from: newBaseURLs)
             }
+        // The same draft rules as Settings: the test and the list follow the draft and the key store.
+        providerState.observeDraft(draftSettings)
+        providerState.observeKeyStore(keys)
+        // Another interface language: a stop message in the previous one goes (Start says it again, in the new one);
+        // the choice and the draft stay as they are.
+        localizationSubscription = AppLocalization.shared.$revision.dropFirst().sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.saveError = nil }
+        }
+        // Setup doesn't edit the path: Claude Code is checked, and used, at the saved one.
+        claude.currentPath = { [weak settings] in settings?.claudePath ?? "" }
+        claude.mayCheckWithoutAsking = { _ in true }
+        // `@Published` publishes before storing: read the saved values on the next turn of the main queue.
+        settingsSubscription = Publishers.MergeMany(
+            settings.$model.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            settings.$providerBaseURLs.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            settings.$providerImageModes.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            settings.$providerModels.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            settings.$codexEfforts.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            settings.$effort.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            settings.$claudePath.dropFirst().map { _ in () }.eraseToAnyPublisher()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] in
+            MainActor.assumeIsolated {
+                self?.claude.pathDidChange() // Another path saved elsewhere.
+                self?.followSettingsIfClean()
+            }
+        }
     }
 
     var missingRequiredPermissions: Bool {
@@ -198,18 +284,29 @@ final class OnboardingFlowState: ObservableObject {
     }
 
     var claudeState: PermissionState {
-        guard let status = claude.status else { return .notDetermined }
+        guard !claude.isChecking, let status = claude.status(for: settings.claudePath) else { return .notDetermined }
         return status.isInstalled && status.loggedIn ? .granted : .denied
+    }
+
+    /// Claude Code is selected and a finished check of the saved path, the one Start uses, found it ready.
+    var isClaudeReadyForStart: Bool {
+        selectedProviderTag == AppSettings.claudeProviderID && claude.isReady(for: settings.claudePath)
     }
 
     var aiReady: Bool {
         guard !selectedProviderTag.isEmpty else { return false }
-        if selectedProviderTag != AppSettings.claudeProviderID, let preset = draftSettings.apiPreset {
-            guard draftSettings.apiSetupProblem(keys: keys) == nil else { return false }
-            if preset.backend == .codex { return codexDisplay.isReady }
-            return true
+        if selectedProviderTag == AppSettings.claudeProviderID { return isClaudeReadyForStart }
+        // Not when the draft holds another service, or none: never Claude Code's readiness instead.
+        guard let preset = draftSettings.apiPreset, preset.id == selectedProviderTag else { return false }
+        guard draftMatchesEditor(preset) else { return false }
+        // With the key the draft will have: a key typed here counts before it is saved, at Start.
+        guard providerState.draftSetupProblem(for: preset, settings: draftSettings, keys: keys) == nil else { return false }
+        // A local server's or OpenCode's model from its current list; the active connection left as it is needs none.
+        guard providerState.localActivationIssue(for: preset, settings: draftSettings, saved: settings) == nil else {
+            return false
         }
-        return claude.isReady
+        if preset.backend == .codex { return codexDisplay.isReady }
+        return true
     }
 
     /// Step 1: skipped is separate from AI readiness; only an activated/ready AI provider satisfies AI readiness.
@@ -219,7 +316,7 @@ final class OnboardingFlowState: ObservableObject {
             return settings.isAISkipped ? .notDetermined : (aiReady ? .granted : .notDetermined)
         }
         if selectedProviderTag.isEmpty { return .notDetermined }
-        if selectedProviderTag != AppSettings.claudeProviderID, draftSettings.apiPreset != nil {
+        if selectedProviderTag != AppSettings.claudeProviderID {
             return aiReady ? .granted : .denied
         }
         return claudeState
@@ -247,33 +344,27 @@ final class OnboardingFlowState: ObservableObject {
         }
     }
 
+    /// Codex's notice (or a return to setup): the status is read again, and a draft without edits follows another
+    /// account. An edited one stays as it is; Start then stops on `hasConflictingSavedChange`.
     func refreshCodexStatus() {
         codexStatus = codexStatusProvider()
+        if hasConflictingSavedChange { followSettingsIfClean() }
     }
 
     func syncFromSettings() {
         lastSyncedActivationState = settings.aiActivationState
         lastSyncedModel = settings.model
+        // AI activated or skipped in another window: an edited draft is kept as it is (Start then stops on the
+        // conflict, `hasConflictingSavedChange`); only a draft without edits takes the saved values and selection.
+        guard pendingDiscardAction == nil, !hasUnsavedChanges else { return }
         if settings.isAIActivated {
             if selectedProviderTag != settings.providerID {
                 selectedProviderTag = settings.providerID
             }
-            if draftSettings.model != settings.model {
-                draftSettings.model = settings.model
-            }
-            for preset in ModelPreset.all where preset.allowsCustomBaseURL {
-                let target = settings.providerBaseURLs[preset.id] ?? ""
-                _ = draftSettings.setBaseURL(target, for: preset)
-            }
-            for preset in ModelPreset.all {
-                let mode = settings.imageMode(for: preset)
-                if draftSettings.imageMode(for: preset) != mode {
-                    draftSettings.setImageMode(mode, for: preset)
-                }
-            }
         } else if settings.isAISkipped {
             selectedProviderTag = ""
         }
+        restoreDraftFromSettings()
         resetProviderState()
     }
 
@@ -295,26 +386,214 @@ final class OnboardingFlowState: ObservableObject {
         }
     }
 
+    // MARK: Unsaved changes
+
+    /// Whether the draft holds something the user typed or picked for the selected API service and hasn't saved:
+    /// a key change, a model id being typed, another model, address, image input or reasoning level. Compared with
+    /// what the draft started from (`baseline`), so neither picking a service nor a change saved in another window
+    /// is an edit.
+    var hasUnsavedChanges: Bool {
+        guard let preset = selectedAPIPreset else { return false }
+        if providerState.presetID == preset.id {
+            if providerState.hasPendingKeyChange { return true }
+            if !providerState.customModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        }
+        return draftDiffersFromBaseline(for: preset)
+    }
+
+    /// Whether "Use model" has something to do: the selected API service is ready (with the key typed here) and is
+    /// not the active one yet, or the draft changes it, its key included, also for the same model.
+    var offersUseModel: Bool {
+        guard aiReady, let preset = selectedAPIPreset, draftSettings.apiPreset?.id == preset.id else { return false }
+        if !settings.isAIActivated || settings.providerID != preset.id { return true }
+        if providerState.presetID == preset.id, providerState.hasPendingKeyChange { return true }
+        return draftDiffersFromBaseline(for: preset)
+    }
+
+    /// Whether the selected API service was saved elsewhere (Settings, the bar, another window) after the draft
+    /// started from it. Read from the saved settings themselves, so it holds before their change reaches the main
+    /// queue.
+    var hasConflictingSavedChange: Bool {
+        guard let preset = selectedAPIPreset, let baseline else { return false }
+        if ProviderConfigSnapshot(settings, providerID: preset.id) != baseline { return true }
+        // Another Codex account (another window, a terminal), also when it too reports ChatGPT.
+        guard preset.backend == .codex, let before = baselineCodexAccount else { return false }
+        return !before.continues(to: codexAccount())
+    }
+
+    /// Whether the draft is what the editor shows: about the selected service, and, where the address can be
+    /// entered, with the address in the field. The view saves a typed address into the draft only on its next
+    /// change, so until then the draft still holds the previous one (its list, its key): nothing is ready or saved.
+    private func draftMatchesEditor(_ preset: ModelPreset) -> Bool {
+        guard preset.id == selectedProviderTag else { return false }
+        guard preset.allowsCustomBaseURL else { return true }
+        return providerState.presetID == preset.id
+            && providerState.baseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                == (draftSettings.providerBaseURLs[preset.id] ?? "")
+    }
+
+    private var selectedAPIPreset: ModelPreset? {
+        guard !selectedProviderTag.isEmpty, selectedProviderTag != AppSettings.claudeProviderID else { return nil }
+        return ModelPreset.preset(id: selectedProviderTag)
+    }
+
+    private func draftDiffersFromBaseline(for preset: ModelPreset) -> Bool {
+        guard let base = baseline ?? ProviderConfigSnapshot(settings, providerID: preset.id),
+              let draft = ProviderConfigSnapshot(draftSettings, providerID: preset.id) else { return false }
+        if draft != base { return true }
+        return providerState.presetID == preset.id
+            && providerState.baseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines) != base.baseURL
+    }
+
+    // MARK: Discarding
+
+    /// Esc and closing from code: closes at once when nothing is unsaved, otherwise asks (`.closeWindow`).
+    @discardableResult
+    func requestClose() -> Bool {
+        guard shouldCloseWindow() else { return false }
+        if let onCloseWindow {
+            onCloseWindow()
+        } else {
+            cleanupOnWindowClose()
+        }
+        return true
+    }
+
+    /// For `windowShouldClose`: false, with the question pending, while there are unsaved changes.
+    func shouldCloseWindow() -> Bool {
+        guard hasUnsavedChanges else { return true }
+        pendingDiscardAction = .closeWindow
+        return false
+    }
+
+    /// The user chose to discard: the draft goes back to what is saved (nothing is written, no CLI is started),
+    /// then the action they asked for runs.
+    func confirmDiscard() {
+        guard let action = pendingDiscardAction else { return }
+        pendingDiscardAction = nil
+        switch action {
+        case .closeWindow:
+            cleanupOnWindowClose()
+            onCloseWindow?()
+        case .selectProvider(let tag):
+            discardDraft()
+            applySelectProvider(tag)
+        case .skipAI:
+            // Busy meanwhile: the draft stays.
+            if refuseWhileActivationBusy() { return }
+            discardDraft()
+            applySkipAI()
+        case .continueAnyway:
+            if refuseWhileActivationBusy() { return }
+            discardDraft()
+            applyContinueAnyway()
+        }
+    }
+
+    /// Back to editing: the draft, the typed key and the results stay as they are.
+    func cancelDiscard() {
+        pendingDiscardAction = nil
+    }
+
+    /// The window closed (confirmed, with nothing unsaved, after Start, or from code): the draft, the typed key,
+    /// the list, the test and any error are dropped, and the selection is the saved one again, so opening the
+    /// window again restores nothing that was abandoned. Writes nothing.
+    func cleanupOnWindowClose() {
+        pendingDiscardAction = nil
+        claude.reset() // The window may stay in memory.
+        editingAIAfterReturn = false
+        selectedProviderTag = settings.isAIActivated ? settings.providerID : ""
+        discardDraft()
+        lastSyncedActivationState = settings.aiActivationState
+        lastSyncedModel = settings.model
+        resetProviderState()
+    }
+
+    /// Stops the service's tests and lists, forgets the typed key, model id and staged key decision, and puts the
+    /// draft and its results back to what is saved, with the selected service selected in it.
+    private func discardDraft() {
+        saveError = nil
+        providerState.cancelPendingOperations()
+        claude.cancelCheck()
+        restoreDraftFromSettings()
+        if let preset = ModelPreset.preset(id: providerState.presetID) {
+            // Also the list, the test and the address field, so the same service picked again starts clean.
+            providerState.reset(for: preset, settings: draftSettings)
+        }
+    }
+
+    /// The draft instance is shared with the view, so it is put back in place: exactly the saved values (the
+    /// remembered models and reasoning levels too), with the selected service selected, and the baseline taken
+    /// again. A draft that isn't in memory only gets the service selected.
+    private func restoreDraftFromSettings() {
+        let tag = selectedProviderTag.isEmpty ? nil : selectedProviderTag
+        if !draftSettings.restoreInMemoryDraft(from: settings, selectingProvider: tag), let tag {
+            draftSettings.selectProvider(tag)
+        }
+        baseline = tag.flatMap { ProviderConfigSnapshot(settings, providerID: $0) }
+        baselineCodexAccount = tag.flatMap { ModelPreset.preset(id: $0) }?.backend == .codex ? codexAccount() : nil
+    }
+
+    /// Another window (or Start, or Skip) changed what is saved. A draft without unsaved changes follows, keeping
+    /// the selected service, so what is shown is what Start would save. An edited draft stays as it is; Start then
+    /// stops with `provider.detail.changed_elsewhere` before writing anything (`hasConflictingSavedChange`).
+    private func followSettingsIfClean() {
+        guard pendingDiscardAction == nil, !hasUnsavedChanges else { return }
+        restoreDraftFromSettings()
+    }
+
+    // MARK: Actions
+
+    /// Another service in the picker. With unsaved changes for the current one it asks first (`.selectProvider`).
     func selectProvider(_ tag: String) {
+        if tag != selectedProviderTag, hasUnsavedChanges {
+            pendingDiscardAction = .selectProvider(tag)
+            return
+        }
+        applySelectProvider(tag)
+    }
+
+    private func applySelectProvider(_ tag: String) {
+        // The service already selected, picked again: its draft, edited or not, stays as it is.
+        guard tag != selectedProviderTag else {
+            saveError = nil
+            if tag == AppSettings.claudeProviderID, !claude.isChecking { claude.recheck() }
+            return
+        }
         selectedProviderTag = tag
         saveError = nil
+        claude.cancelCheck() // A check for the previous choice never answers into this one.
         if tag.isEmpty {
             return
         }
+        // Picking a service starts its draft from what is saved (no edit, no remembered model recorded).
         if tag == AppSettings.claudeProviderID {
-            draftSettings.selectProvider(AppSettings.claudeProviderID)
-            if !claude.isChecking { claude.recheck() }
+            providerState.cancelPendingOperations()
+            restoreDraftFromSettings()
+            claude.recheck() // Afresh: an older result never activates.
         } else {
-            draftSettings.selectProvider(tag)
+            restoreDraftFromSettings()
             resetProviderState()
         }
     }
 
+    /// Skip for now. With unsaved changes it asks first (`.skipAI`).
     func skipAI() {
+        if refuseWhileActivationBusy() { return }
+        if hasUnsavedChanges {
+            pendingDiscardAction = .skipAI
+            return
+        }
+        applySkipAI()
+    }
+
+    private func applySkipAI() {
+        guard !refuseWhileActivationBusy(), settings.skipAI() else { return }
         selectedProviderTag = ""
         editingAIAfterReturn = false
         saveError = nil
-        settings.skipAI()
+        providerState.cancelPendingOperations()
+        claude.cancelCheck()
         lastSyncedActivationState = settings.aiActivationState
         lastSyncedModel = settings.model
     }
@@ -334,12 +613,22 @@ final class OnboardingFlowState: ObservableObject {
                 saveError = L10n.tr("provider.key.in_use")
                 return false
             }
+            if refuseWhileActivationBusy() { return false }
+            // Here too, not only through Start and the button.
+            guard isClaudeReadyForStart else {
+                saveError = claudeBlocker
+                return false
+            }
             let claudeModel = draftSettings.apiPreset == nil
                 ? draftSettings.model
                 : (settings.providerModels[AppSettings.claudeProviderID] ?? "sonnet")
-            settings.activateAI(model: claudeModel)
+            guard settings.activateAI(model: claudeModel) else {
+                saveError = settings.activationBusyProblem() ?? L10n.tr("local_cmd.busy_task")
+                return false
+            }
             lastSyncedActivationState = settings.aiActivationState
             lastSyncedModel = settings.model
+            restoreDraftFromSettings()
             saveError = nil
             return true
         }
@@ -349,24 +638,101 @@ final class OnboardingFlowState: ObservableObject {
                 saveError = L10n.tr("provider.key.in_use")
                 return false
             }
-            let draftURL = draftSettings.providerBaseURLs[preset.id] ?? ""
-            guard settings.setBaseURL(draftURL, for: preset) else {
-                saveError = L10n.tr("provider.key.in_use")
+            if refuseWhileActivationBusy() { return false }
+            // Before anything is written: an address typed but not in the draft yet, or another service, would
+            // save the previous configuration under what the screen shows.
+            guard draftMatchesEditor(preset) else {
+                saveError = L10n.tr("provider.key.changed_meanwhile")
                 return false
             }
-            settings.setImageMode(draftSettings.imageMode(for: preset), for: preset)
-            settings.activateAI(model: draftSettings.model)
+            // Codex's account as it is now, not as last drawn: a sign-out or another account since (the browser, a
+            // terminal) drops the earlier account's list and test, and only a ChatGPT session read now is used.
+            if preset.backend == .codex {
+                providerState.revalidateAccount()
+                codexStatus = codexStatusProvider()
+                guard codexDisplay.isReady else {
+                    saveError = codexDisplay.title
+                    return false
+                }
+            }
+            // Saved elsewhere since the draft started (another address, model or option): stop before the key or
+            // anything else is written, so a key typed for one address is never saved next to another. A draft
+            // without edits takes the saved values now: what is shown is what a retry would save.
+            if hasConflictingSavedChange {
+                followSettingsIfClean()
+                saveError = L10n.tr("provider.detail.changed_elsewhere")
+                return false
+            }
+            guard let base = ProviderConfigSnapshot(settings, providerID: preset.id),
+                  let draft = ProviderConfigSnapshot(draftSettings, providerID: preset.id) else { return false }
+            // Checked again right before writing: the draft, the Keychain and the task may have changed since Start
+            // was enabled. Nothing is activated unless every step below succeeds.
+            if let issue = providerState.commitIssue(for: preset, settings: draftSettings,
+                                                     savedAddress: settings.keyAddress(for: preset), savedModel: nil,
+                                                     keys: keys, activating: true, saved: settings,
+                                                     isInUse: settings.isConnectionInUse) {
+                saveError = issue.message
+                return false
+            }
+            if let problem = providerState.draftSetupProblem(for: preset, settings: draftSettings, keys: keys) {
+                saveError = problem
+                return false
+            }
+            // Again right before the first write, the key.
+            if refuseWhileActivationBusy() { return false }
+            // The key and its address first, in one Keychain call: a refusal leaves the old pair and every setting.
+            if let change = providerState.commitKeyDecision(for: preset, settings: draftSettings, keys: keys), change != .done {
+                saveError = ProviderDraftIssue.keyChangeFailed(change).message
+                return false
+            }
+            // Only the fields that differ (no conflict, so the saved values are the baseline); the active model last.
+            if draft.baseURL != base.baseURL {
+                guard settings.setBaseURL(draft.baseURL, for: preset) else {
+                    saveError = L10n.tr("provider.key.in_use")
+                    return false
+                }
+            }
+            if draft.imageMode != base.imageMode {
+                settings.setImageMode(draftSettings.imageMode(for: preset), for: preset)
+            }
+            let fullModelID = ModelChoice.apiID(preset: preset, model: draft.model)
+            if preset.backend == .codex, !draft.effort.isEmpty, settings.reasoningEffort(for: fullModelID) != draft.effort {
+                settings.setReasoningEffort(draft.effort, for: fullModelID)
+            }
+            guard settings.activateAI(model: fullModelID) else {
+                saveError = settings.activationBusyProblem() ?? L10n.tr("local_cmd.busy_task")
+                return false
+            }
             lastSyncedActivationState = settings.aiActivationState
             lastSyncedModel = settings.model
+            // What is saved now is the draft's new starting point.
+            restoreDraftFromSettings()
             saveError = nil
             return true
         }
         return false
     }
 
+    /// Why Claude Code can't be used yet at the saved path: checking, not checked, not installed or not signed in.
+    private var claudeBlocker: String {
+        if claude.isChecking { return L10n.tr("settings.claude.checking") }
+        guard let status = claude.status(for: settings.claudePath) else { return L10n.tr("settings.claude.not_checked") }
+        return L10n.tr(status.isInstalled ? "app.hint.claude_signed_out" : "app.hint.claude_missing")
+    }
+
+    /// Continue anyway (skips AI and closes). With unsaved changes it asks first (`.continueAnyway`).
     func continueAnyway() {
         guard canContinueAnyway else { return }
-        settings.skipAI()
+        if refuseWhileActivationBusy() { return }
+        if hasUnsavedChanges {
+            pendingDiscardAction = .continueAnyway
+            return
+        }
+        applyContinueAnyway()
+    }
+
+    private func applyContinueAnyway() {
+        guard canContinueAnyway, !refuseWhileActivationBusy(), settings.skipAI() else { return }
         lastSyncedActivationState = settings.aiActivationState
         lastSyncedModel = settings.model
         onFinish?()
@@ -377,7 +743,20 @@ final class OnboardingFlowState: ObservableObject {
         if !selectedProviderTag.isEmpty && aiReady && !(isPermissionsOnlyReturn && !editingAIAfterReturn) {
             guard commitDraftAndActivateAI() else { return }
         }
+        // Finishing without a choice skips AI (`OnboardingWindowController.finish`): not while the activation is busy.
+        if settings.aiActivationState == .unconfigured, refuseWhileActivationBusy() { return }
         onFinish?()
+    }
+
+    /// `AppSettings.activationBusyProblem`: true, with the reason shown and the draft and the choice kept, while a
+    /// task, a pause or a clip runs. Otherwise an earlier refusal of this kind doesn't stay on screen.
+    private func refuseWhileActivationBusy() -> Bool {
+        if let busy = settings.activationBusyProblem() {
+            saveError = busy
+            return true
+        }
+        if saveError == L10n.tr("local_cmd.busy_task") { saveError = nil }
+        return false
     }
 }
 
@@ -393,6 +772,7 @@ private struct OnboardingView: View {
     @ObservedObject var providerState: UIProviderSetupState
     let hotKeyName: String
     let onHeightChange: (CGFloat) -> Void
+    @State private var isDiscardDialogPresented = false
     @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
@@ -437,16 +817,67 @@ private struct OnboardingView: View {
         .frame(width: 560)
         .frame(minHeight: 620)
         .background(SettingsTheme.canvas)
+        .background {
+            Button(action: handleEscape) {
+                EmptyView()
+            }
+            .buttonStyle(.plain)
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .allowsHitTesting(false)
+            .focusable(false)
+            .accessibilityHidden(true)
+            .keyboardShortcut(.cancelAction)
+        }
         .background(GeometryReader { proxy in
             Color.clear.preference(key: OnboardingHeightKey.self, value: proxy.size.height)
         })
         .onPreferenceChange(OnboardingHeightKey.self) { onHeightChange($0) }
         .frame(maxHeight: .infinity, alignment: .top)
-        .onAppear { flow.onAppear() }
+        .onAppear {
+            flow.onAppear()
+            isDiscardDialogPresented = flow.pendingDiscardAction != nil
+        }
         .onChange(of: draftSettings.providerID) { _, _ in flow.resetProviderState() }
         .onChange(of: settings.aiActivationState) { _, _ in flow.syncFromSettings() }
+        .onChange(of: flow.pendingDiscardAction) { _, action in
+            isDiscardDialogPresented = action != nil
+        }
+        .onChange(of: isDiscardDialogPresented) { _, presented in
+            guard !presented, let dismissedAction = flow.pendingDiscardAction else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if !isDiscardDialogPresented, flow.pendingDiscardAction == dismissedAction {
+                        flow.cancelDiscard()
+                    }
+                }
+            }
+        }
+        .onExitCommand { handleEscape() }
+        .confirmationDialog(
+            l10n.tr("provider.discard.title"),
+            isPresented: $isDiscardDialogPresented,
+            titleVisibility: .visible
+        ) {
+            Button(l10n.tr("provider.discard.confirm"), role: .destructive) {
+                flow.confirmDiscard()
+            }
+            Button(l10n.tr("provider.discard.keep_editing"), role: .cancel) {
+                flow.cancelDiscard()
+            }
+        } message: {
+            Text(l10n.tr("provider.discard.message"))
+        }
         .onReceive(NotificationCenter.default.publisher(for: CodexAccountTracker.didChange).receive(on: DispatchQueue.main)) { _ in
             flow.refreshCodexStatus()
+        }
+    }
+
+    private func handleEscape() {
+        if flow.pendingDiscardAction != nil {
+            flow.cancelDiscard()
+        } else {
+            _ = flow.requestClose()
         }
     }
 
@@ -530,7 +961,7 @@ private struct OnboardingView: View {
 
                 if flow.selectedProviderTag == AppSettings.claudeProviderID {
                     claudeDetail
-                    if claude.isReady && !settings.isAIActivated {
+                    if flow.isClaudeReadyForStart && !settings.isAIActivated {
                         Button(l10n.tr("onboarding.ai.use_model")) {
                             _ = flow.commitDraftAndActivateAI()
                         }
@@ -541,14 +972,13 @@ private struct OnboardingView: View {
                 } else if !flow.selectedProviderTag.isEmpty, let preset = draftSettings.apiPreset {
                     VStack(alignment: .leading, spacing: 8) {
                         UIProviderSetup(preset: preset, settings: draftSettings, keys: keys,
-                                        state: providerState, compact: true)
+                                        state: providerState, compact: true,
+                                        onUseOpenAIAPI: { flow.selectProvider(ModelPreset.openai.id) })
                         Text(draftSettings.privacyNote(for: preset))
                             .font(.system(size: 11))
                             .foregroundStyle(.tertiary)
                             .fixedSize(horizontal: false, vertical: true)
-                        if flow.aiReady && (!settings.isAIActivated || settings.model != draftSettings.model ||
-                                       (settings.providerBaseURLs[preset.id] ?? "") != (draftSettings.providerBaseURLs[preset.id] ?? "") ||
-                                       settings.imageMode(for: preset) != draftSettings.imageMode(for: preset)) {
+                        if flow.offersUseModel {
                             Button(l10n.tr("onboarding.ai.use_model")) {
                                 _ = flow.commitDraftAndActivateAI()
                             }
@@ -588,11 +1018,11 @@ private struct OnboardingView: View {
     @ViewBuilder
     private var claudeDetail: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let status = claude.status, !status.isInstalled {
+            if let status = claude.currentStatus, !status.isInstalled {
                 Text(l10n.tr("onboarding.claude.install"))
                 UICommandSnippet(command: "curl -fsSL https://claude.ai/install.sh | bash")
-            } else if claude.isReady, let status = claude.status {
-                Text(status.version.map { l10n.format("onboarding.claude.ready_version", $0) } ?? l10n.tr("onboarding.claude.ready"))
+            } else if claude.isReady, let status = claude.currentStatus {
+                Text(UIClaudeStatusModel.displayVersion(status).map { l10n.format("onboarding.claude.ready_version", $0) } ?? l10n.tr("onboarding.claude.ready"))
             } else {
                 Text(l10n.tr("onboarding.claude.signin_hint"))
             }
@@ -600,10 +1030,10 @@ private struct OnboardingView: View {
                 if !claude.isReady {
                     UICommandSnippet(command: "claude")
                 }
-                Button(l10n.tr("onboarding.recheck")) { claude.recheck() }
+                Button(l10n.tr("onboarding.recheck")) { claude.recheckAsked() }
                     .disabled(claude.isChecking)
             }
-            if let detail = claude.status?.detail, !detail.isEmpty, !claude.isReady {
+            if let detail = claude.currentStatus?.detail, !detail.isEmpty, !claude.isReady {
                 Text(detail).font(.system(size: 11)).foregroundStyle(.tertiary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -656,7 +1086,6 @@ private struct OnboardingView: View {
             .buttonStyle(.borderedProminent)
             .tint(Color.uiAccent)
             .controlSize(.large)
-            .keyboardShortcut(.defaultAction)
             .disabled(!flow.canStart)
         }
     }

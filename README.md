@@ -1,12 +1,10 @@
 # Hyperglide
 
-**[Download Hyperglide 0.6.0 Preview 4 for Mac (DMG)](https://drive.google.com/uc?id=1OVC8oh-VhNqM9kkwpHwy0VkDAfvKEsA1&export=download)**
+**[Download Hyperglide 0.6.0 Preview 6 for Mac (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.6/Hyperglide-0.6.0-preview.6-arm64.dmg)**
 
-Apple Silicon · macOS 14+ · Build 18 · Signed with Developer ID and notarized by Apple
+Apple Silicon · macOS 14+ · Build 27 · Signed with Developer ID and notarized by Apple
 
-In **Settings → Behavior → Recording & streaming**, you can show the command bar and the Notes shelf independently. Both options reset when you quit Hyperglide. Check your recorder preview before going live, especially if your notes contain private text or screenshots. The public source on `main` matches this test release (0.6.0 Preview 4, build 18).
-
-Preview 4 adds ChatGPT sign-in for Codex through your browser and a new provider list in **Settings → AI**. The Codex CLI is still required. The full API key setup flow is still in development. Before the stable 0.6.0 release, we will verify browser sign-in manually on a separate macOS profile.
+This is a test build. The source on `main` matches it (0.6.0 Preview 6, build 27). See [what's new](CHANGELOG.md).
 
 [Installation and SHA-256](#install) · [Instrukcja po polsku](docs/INSTRUKCJA.md) · [Upstream Glide](https://github.com/kendrekaran/glide)
 
@@ -14,7 +12,7 @@ Hyperglide is a fork of [Glide](https://github.com/kendrekaran/glide). It adds a
 
 Hyperglide is an open-source macOS menu-bar app that lets an AI model operate your Mac in real time. You tell it what you want, by typing or by talking, and it clicks, types and scrolls for you while you watch. You can change your mind halfway through, grab the mouse to pause it, or ask it to point something out on screen instead of doing it.
 
-You choose the model. Hyperglide works with your ChatGPT account through the Codex CLI, with your Claude subscription through the local Claude Code CLI, with OpenCode's free models (no key at all), with an API key from DeepSeek, Kimi (Moonshot), MiniMax, OpenRouter, Anthropic, OpenAI, Google Gemini or Groq, with any Anthropic- or OpenAI-compatible endpoint, or fully offline with Ollama or LM Studio.
+You choose the model. Hyperglide works with your ChatGPT account through the Codex CLI, with your Claude subscription through the local Claude Code CLI, with models available through OpenCode, with an API key from DeepSeek, Kimi (Moonshot), MiniMax, OpenRouter, Anthropic, OpenAI, Google Gemini or Groq, with any Anthropic- or OpenAI-compatible endpoint, or with a local model in Ollama or LM Studio.
 
 There is no Hyperglide server and no Hyperglide account. Your instructions and what Hyperglide reads from the screen go straight from your Mac to the provider you picked, or nowhere at all if you run a local model.
 
@@ -62,11 +60,11 @@ With a ready local model the microphone opens as soon as the shortcut goes down,
 
 Use **Settings → Commands** to add and edit your own phrases. The plus on a built-in row gives it another name. Actions with an ellipsis take the remaining words as text. You can also save a fixed instruction for the assistant. The preview field checks a phrase without running it. Phrases and instructions are stored in local preferences. Keep passwords and tokens out of these fields.
 
-The model menu in the command bar switches models between tasks, so you can keep a fast model as the default and move to a stronger one for a hard task.
+In either command bar, open the model menu to switch services, **Add provider** or **Manage connections**. Your current model stays selected until the new choice is ready. You can cancel the check and keep typing. Finish or stop the current task or Astra Clip before switching.
 
 ### The command bar
 
-The dark Hyperglide capsule opens into a composer. Pick a model, click the reasoning level to reveal the slider, or open saved notes with the bookmark button. The field keeps your draft. macOS Reduce Motion suppresses the spring and particle effects.
+The dark Hyperglide capsule opens into a composer. Pick a model, click the reasoning level to reveal the slider, or open the Hyperglide Shelf with the bookmark button. The field keeps your draft. macOS Reduce Motion suppresses the spring and particle effects.
 
 - **Position.** Drag the bar to the left, center or right of the top of the screen; it snaps to the nearest of the three and remembers it. It opens on the display with the pointer and moves back into place when displays are added, removed or rearranged.
 - **Voice.** Hold the global shortcut to display a compact waveform. Release to send a single instruction. In continuous dictation, live words appear above a bed of animated glyphs. Each pause commits an utterance.
@@ -96,15 +94,15 @@ The dark Hyperglide capsule opens into a composer. Pick a model, click the reaso
 - **macOS 14+, Apple Silicon** (local speech models - Parakeet TDT v3 and Cohere Transcribe 2.0 Nano - run via Core ML on the Apple Neural Engine).
 - `scripts/build_app.sh` builds an `arm64`-only bundle and exits with an error on Intel (`x86_64`) Macs. Building directly from source with `swift build` on an Intel Mac has not been tested and is not supported.
 - Xcode 26 or later (Swift 6.2 or newer), or matching command line tools, to build with `scripts/build_app.sh` (selects `Package@swift-6.2.swift` for ASR-only FluidAudio and enables the `SpeechAnalyzer` live voice engine on macOS 26).
-- To use AI, choose the Codex CLI and a ChatGPT account with access to Codex (you can sign in from Hyperglide), the Claude Code CLI signed in to your Claude account, an API key from a supported provider, or Ollama or LM Studio running locally.
+- For AI features, use the Codex CLI signed in with ChatGPT, the Claude Code CLI signed in to your Claude account, a model available through the OpenCode CLI, an API key from a supported provider, or a server running Ollama or LM Studio.
 
 ### Install
 
-Google Drive may say it can't scan the disk image. You can compare the downloaded file with this SHA-256 checksum.
+You can compare the downloaded file with this SHA-256 checksum.
 
-`6bbcc19da7d46014c0973f73b6764cd6874af0a94cc302ebab55ad2fd7665a1e`
+`1be5efd6d99741b86faf934b9592b0bb5b02de82e58a401637249945b65a5d69`
 
-1. [Download the signed Preview 4 DMG](https://drive.google.com/uc?id=1OVC8oh-VhNqM9kkwpHwy0VkDAfvKEsA1&export=download) and quit any running copy of Hyperglide. To build Preview 4 from source instead, follow [Build and open](#build-and-open).
+1. [Download the signed Preview 6 DMG](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.6/Hyperglide-0.6.0-preview.6-arm64.dmg) and quit any running copy of Hyperglide. Other versions are on the repository's [Releases](https://github.com/Szewowsky/Hyperglide/releases) page.
 2. Open the DMG and drag `Hyperglide.app` onto the `Applications` shortcut. If an older `Glide.app` is running, quit it first; on first launch Hyperglide migrates your settings, Keychain keys, notes, and voice models automatically without deleting the old `Glide` preferences domain.
 3. Open **Hyperglide** from Applications. Hyperglide has no Dock icon - it lives in the menu bar, and **⌃⌥Space** (Control-Option-Space) opens the command bar.
 4. On first launch, follow the setup prompt to grant **Accessibility**, **Screen Recording**, and (for voice) **Microphone** and **Speech Recognition** in **System Settings → Privacy & Security** (see [Grant permissions](#grant-permissions)). Because Hyperglide uses its own bundle identifier (`app.hyperglide.mac`), re-grant permissions and re-enable **Launch at login** if you are upgrading from `Glide.app`.
@@ -142,27 +140,19 @@ The first launch opens a short setup window. macOS asks for each permission the 
 
 ### Pick a provider
 
-1. Open **Settings → AI** and expand **Add provider**. You can also choose **+ Add provider…** in the command bar's model menu. Browsing the list doesn't change your active model.
-2. Find your provider under **Account**, **OpenCode**, **Local**, **API Key** or **Custom server**, and click **Configure**.
-3. Check the base URL if you use a custom server. If your provider requires an API key, paste it and click **Save** next to the key field to store it in the macOS Keychain. Choose a model and click **Test connection**.
-4. Click **Use model** to switch to it. **Save** keeps the configuration without switching. For the provider you already use, the button is **Save & use**.
+Open **Settings → AI → Add provider** and choose a service. Enter its API key if required and select a model. **Save** stores an inactive connection without switching models. **Use model** saves the connection and switches to it. When editing the active connection, choose **Save & use**. Hyperglide stores API keys in the macOS Keychain.
 
-#### Sign in to Codex with ChatGPT
+If a server is saved without a model, choose **Configure** under its name in the model menu to finish setup.
 
-1. [Install the Codex CLI](https://developers.openai.com/codex/cli/). Hyperglide doesn't include it.
-2. In **Settings → AI → Add provider**, find **Codex (ChatGPT sign-in)** under **Account** and click **Configure**.
-3. Click **Sign in with ChatGPT** and finish in your browser within 5 minutes. If Codex is already signed in with ChatGPT, Hyperglide shows **Signed in with ChatGPT** and you can skip this step.
-4. Choose a model and click **Use model**.
-
-Hyperglide and the Codex CLI on this Mac share one session. If Codex uses an API key or another account, Hyperglide asks before replacing that session. You can also run `codex login` in Terminal, then click **Check again** in Hyperglide.
+To tidy up the model menu, open **Settings → AI** and choose **Hide from list** next to an inactive connection. This hides it in Settings and both command bars, including after a restart. Its address, model, key and CLI sign-in stay in place. To bring it back, open **Add provider** and choose **Restore**. Saving or using the connection also brings it back.
 
 ## Choose your AI
 
 | Provider | How to get access | Default model | Notes |
 | --- | --- | --- | --- |
-| Codex (ChatGPT sign-in) | [Install Codex](https://developers.openai.com/codex/cli/) and [sign in with ChatGPT](#sign-in-to-codex-with-chatgpt) from Hyperglide, or run `codex login` | `gpt-6.3-astra` | Uses the Codex CLI's session. Choose **Refresh models** to query Codex or **Test connection** to send a short test. |
-| Claude Code | Install Claude Code, run `claude` in Terminal once and sign in | Claude Sonnet 5.5 | Uses your Claude Pro or Max subscription through the local CLI. No API key in Hyperglide. |
-| OpenCode (free models) | Install [OpenCode](https://opencode.ai/download) | `deepseek-v4.1-flash-free` | No key. Hyperglide runs `opencode serve` on this Mac and uses OpenCode's free models, which are rate-limited. Models you've signed in to with `opencode auth login` (for example `github-copilot/<model>`) work too. Steps take about 0.7 to 2 s once warm. |
+| Codex (ChatGPT sign-in) | [Install Codex](https://developers.openai.com/codex/cli/) and choose **Sign in with ChatGPT** if prompted | `gpt-6.3-astra` | Hyperglide checks the CLI session and loads its models. The OpenAI API is billed separately. |
+| Claude Code | Install Claude Code, run `claude` in Terminal once and sign in | Claude Sonnet 5.6 | Uses your Claude Pro or Max subscription through the local CLI. No API key in Hyperglide. |
+| OpenCode | Install [OpenCode](https://opencode.ai/download) and manage your sign-ins there | `deepseek-v4.1-flash-free` | Choose **Refresh models** in Hyperglide. Availability, charges and limits depend on the provider and account selected in OpenCode. |
 | MiniMax | [platform.minimax.io](https://platform.minimax.io) | `DeepSeek-Flash` | DeepSeek Flash on MiniMax is the fastest setup we have measured: about 0.8 to 1.3 s from instruction to first action. |
 | DeepSeek | [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) | `deepseek-flash` | Direct from DeepSeek. DeepSeek models are text only: they work from the element list, without screenshots. |
 | Kimi (Moonshot) | [platform.moonshot.ai/console/api-keys](https://platform.moonshot.ai/console/api-keys) | `kimi-k2.7-code-highspeed` | Mainland China keys: use "Other Anthropic-compatible API" with `https://api.moonshot.cn/anthropic`. |
@@ -171,19 +161,19 @@ Hyperglide and the Codex CLI on this Mac share one session. If Codex uses an API
 | OpenAI | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) | `gpt-5.4-mini` | |
 | Google Gemini | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) | `gemini-3.8-flash` | Uses Gemini's OpenAI-compatible endpoint. |
 | Groq | [console.groq.com/keys](https://console.groq.com/keys) | `openai/gpt-oss-120b` | Very fast inference. The gpt-oss models are text only, so they can't use screenshots. |
-| Ollama (local) | [ollama.com](https://ollama.com), then `ollama pull <model>` | `qwen3.6:27b-q4_K_M` | Runs on your Mac. Private, free, slower. Models are listed from your Ollama server. |
-| LM Studio (local) | [lmstudio.ai](https://lmstudio.ai), load a model and start the local server | whatever is loaded | Runs on your Mac. No key needed. |
+| Ollama (local) | [ollama.com](https://ollama.com), then `ollama pull <model>` | `qwen3.6:27b-q4_K_M` | Choose a model reported by your Ollama server. |
+| LM Studio (local) | [lmstudio.ai](https://lmstudio.ai), load a model and start the local server | choose from the server list | Load the model in LM Studio. A local server can optionally require a key. |
 | Other Anthropic-compatible API | Your provider | you enter it | Any server that speaks the Anthropic Messages API. |
 | Other OpenAI-compatible API | Your provider | you enter it | Any server that speaks OpenAI Chat Completions. Key optional for servers on this Mac or your local network (localhost, `*.local`, 192.168.x.x, 10.x.x.x and so on); required for any other host. |
 
-Provider model lineups change often. The model field always accepts any model name, and **Refresh models** asks the provider for its current list. The command bar's model menu lists models under their provider and shows the selected one by its short name (`kimi-k3`). Internally, and in the debug modes, an API model has an id of the form `<provider id>/<model>`: the provider id from the presets table in [docs/PROVIDERS.md](docs/PROVIDERS.md#presets) plus the model name shown in Settings, for example `deepseek/deepseek-flash` or `openrouter/moonshotai/kimi-k3`.
+Choose **Refresh models** to request the current list. For Ollama, LM Studio and OpenCode, choose a model from that list. Refresh again after changing the server address. For other APIs you can also enter a model ID. The command bar's model menu lists models under their provider and shows the selected one by its short name (`kimi-k3`). Internally, and in the debug modes, an API model has an id of the form `<provider id>/<model>`: the provider id from the presets table in [docs/PROVIDERS.md](docs/PROVIDERS.md#presets) plus the model name shown in Settings, for example `deepseek/deepseek-flash` or `openrouter/moonshotai/kimi-k3`.
 
 Which one to pick:
 
 - **Fastest:** MiniMax with `DeepSeek-Flash`. DeepSeek directly and Groq are also quick, but their models there are text only, so they can't fall back to screenshots in apps with poor accessibility support.
 - **Already pay for Claude:** Claude Code. Nothing to set up beyond signing in to the CLI.
-- **Free, no key:** OpenCode. Install it and pick it in Settings. The free models are rate-limited; when OpenCode reports a limit, Hyperglide says so instead of waiting.
-- **Private:** Ollama or LM Studio. Nothing leaves the Mac. Expect several seconds per step unless you have a fast Mac and a small model.
+- If you already use OpenCode, choose a model from its catalog. Check the provider's billing and limits before you test the connection.
+- For on-device inference, run Ollama or LM Studio on this Mac with a local model. Check the server address before sharing screen data. Voice recognition and Astra clips have separate settings.
 - **Many models, one bill:** OpenRouter.
 
 Base URLs, auth headers, China endpoints, custom servers and how to add a new provider in code are in [docs/PROVIDERS.md](docs/PROVIDERS.md).
@@ -236,15 +226,15 @@ Drawings accept a color name or hex value at the end: `circle #4 "here" red`.
 
 ## Settings
 
-- **AI** shows your active connection, other connections and **Add provider**. Choose **Configure** to edit the API key, model or server URL and access **Refresh models** and **Test connection**. Test connection sends one tiny request and reports the time to the first token, or the same error a real task would show. To remove a saved key, click **Remove key** next to "Saved in your Keychain".
+- **AI** lets you configure providers, choose a model and manage [API keys](docs/PROVIDERS.md#keys). **Refresh models** asks for a list. **Test connection** sends a short prompt without your screen or conversation history and may incur a charge. Both actions use the current draft. Neither saves your edits.
 - **Image input** (API providers): Automatic sends screenshots unless the model is marked text-only; On always sends them, even to a model marked text-only; Off never does.
-- **Model**: for Claude Code, Fastest (Haiku 5.5), Balanced (Sonnet 5.5) or Smartest (Opus 5.5). The command bar's model menu switches between these and your configured API models.
+- **Model**: for Claude Code, Fastest (Haiku 5.5), Balanced (Sonnet 5.6) or Smartest (Opus 5.6). The command bar's model menu switches between these and your configured API models.
 - **Effort**: how much thinking Claude Code does per turn. Low by default.
 - **Mouse speed**: how quickly the pointer glides before a click, from Instant to Deliberate.
 - **Screenshots**: Auto (when the element list isn't enough, or the model asks), Always or Never, and the screenshot width (1024, 1280 or 1568 pixels).
 - **Max steps per task**: a safety limit on how many rounds one task may take (80 by default).
 - **Custom instructions**: preferences added to the system prompt, such as "I use Arc, not Safari".
-- **Claude Code CLI > CLI path** under **Settings → AI** can stay empty for automatic detection. Hyperglide looks in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin` and your `PATH`.
+- In **Settings → AI → Claude Code**, leave **Path** empty for automatic detection. To choose another installation, enter the path to a trusted `claude` executable and choose **Re-check**. This runs the executable to check its version and sign-in status.
 - **Voice** selects the microphone for Hyperglide, recognition language and push-to-talk. The pause length applies to continuous listening (⌘D).
 - **Transcription** offers Apple Speech or one local model at a time. Installed voice models stay in `~/Library/Application Support/Hyperglide/Models`. Cohere uses roughly 600 MB, Parakeet roughly 640 MB. First load may take longer while Core ML prepares the Neural Engine.
 - **Speak replies**: read the model's messages aloud.
@@ -302,16 +292,18 @@ Hyperglide has no server. What it sends, and where, depends only on the provider
 | --- | --- |
 | Codex | OpenAI through a local `codex app-server` process and your ChatGPT login. Each request uses an ephemeral thread. Codex may include its global instructions from `~/.codex/AGENTS.md`. |
 | Claude Code | Anthropic, through the Claude Code CLI on your Mac. The CLI runs with session persistence off, so it writes no transcript. |
-| OpenCode | The `opencode` server on your Mac (bound to 127.0.0.1, password-protected), which forwards each request to the model's provider: OpenCode's own service for the free models. Hyperglide starts it without your OpenCode configuration and plugins, and rejects every tool the model asks OpenCode to use, so OpenCode itself never reads your files or runs commands. It also adds its own details to each request: its working-folder path (inside your user folder, so it includes your macOS user name), the platform and date, and the definition of its `read` tool. |
+| OpenCode | The local `opencode` server forwards requests to the model provider selected in OpenCode. It can include the working folder path, which may contain your macOS user name, the platform, date and a tool definition. Hyperglide binds the server to 127.0.0.1 with a random password, disables external plugins and declines tool requests. |
 | MiniMax, DeepSeek, Kimi, OpenRouter, Anthropic API, OpenAI, Gemini, Groq | That provider, over HTTPS, directly from your Mac. OpenRouter forwards requests to the model's vendor. Each provider's own data policy applies. |
-| Ollama, LM Studio | Nobody. The server runs on your Mac and the data stays there (unless you point the base URL at another machine). |
-| Custom endpoints | Whatever server you entered. If you change a custom provider's base URL later, the saved key goes to the new server. |
+| Ollama, LM Studio | The server at the address you chose. With a server on another computer, screen data travels to that computer. |
+| Custom endpoints | The server you entered. A change of host, port or protocol requires your approval before Hyperglide can send the saved key there. |
+
+**Shelf requests in your own words.** When you ask for a Shelf entry in words the local grammar doesn't know and an API model or Claude Code is active, that model gets one separate request: your sentence, a list of at most 50 newest entries (number, kind, source app, highlighted row) and the **captions of screenshots**, cut to 120 characters. Images and the content of text notes, selections and clipboard entries are never included, and the list never becomes part of an ordinary task. Hyperglide tells you about this once before the first list goes out. Turn it off with **Settings → Commands → Let the model recognize commands I don't know**; then the list is never sent. With Claude Code it goes to a separate one-time process without tools. Codex and OpenCode don't get it yet. An entry you paste is on screen from then on and can reach the model with the next task, as after pasting it by hand.
 
 **Speech.** Apple SpeechAnalyzer or SFSpeechRecognizer provides live words in conversation mode, and in hold mode when no local model is ready or you turned local-only holds off. Apple may use its servers when device recognition is unavailable. The selected local model processes a rolling buffer of up to 35 seconds in memory. Hold mode with a ready local model skips Apple's recognizer entirely. It starts recording when the shortcut goes down; a tap erases that at once. If you turned local-only holds on yourself, Hyperglide refuses to record when the local engine is unavailable. The microphone test uses local input only. After transcription, ordinary requests and custom assistant prompts still go to the selected assistant.
 
 **Astra clips** send up to 10 seconds of system audio and sampled screen images to OpenAI when you release the shortcut or reach the time limit. Hyperglide samples up to 20 frames from one display. Visible text and sounds from other apps can be included. Press Esc during recording to discard the clip. This mode uses system audio only.
 
-**API keys** are stored in the macOS login Keychain (service `app.hyperglide.mac`, one item per provider), are never synced to iCloud, and are never logged or written to disk by Hyperglide. A key is sent only in requests to its own provider: the preset's fixed host, or, for custom and local providers, the base URL saved in Settings (so changing that URL sends the saved key to the new server). The debug modes' `--base-url` flag is the exception: it sends that provider's key (from the Keychain or the environment) to the URL you pass, so only use it with servers you trust.
+**API keys** are stored in the macOS login Keychain (service `app.hyperglide.mac`, one item per provider), are never synced to iCloud, and are never logged or written to disk by Hyperglide. A key is sent only in requests to its own provider: the preset's fixed host, or, for custom and local providers, the base URL the key was saved for. After you change that URL, nothing is sent until you enter a new key, remove the saved one or allow the new address. The debug modes' `--base-url` flag never uses a saved key, only one from the environment, so only use it with servers you trust.
 
 **On disk** Hyperglide stores its settings in UserDefaults, keys in the Keychain and the voice model's files in `~/Library/Application Support/Hyperglide/Models` (delete the folder to remove them; they download again when needed). Only an explicit note command or a manual note saves content to `~/Library/Application Support/Hyperglide/Notes`. A saved note can contain text and an image of the entire display under the pointer. The notebook and keyboard shortcut do not monitor your clipboard. Screen Studio creates its own recording projects. Usage counts toward the selected account's limits or API bill.
 
@@ -322,7 +314,7 @@ Hyperglide acts with your permissions on your Mac. These layers keep it in check
 - **The model asks first.** The system prompt requires a `confirm` line right before anything irreversible or outward-facing: sending, posting, submitting, buying, deleting, changing account or security settings.
 - **A risk gate that doesn't trust the model.** If the model forgets to confirm, Hyperglide asks you itself before clicking a Send, Post, Buy, Delete or similar button, before ⌘Return, before ⇧⌘D in Mail, and before Return in a messaging app, where Return sends. In a sheet or dialog, a button is judged against that dialog's own text, so "Yes, delete it" under "Delete 3 items?" asks and Cancel doesn't. Right before an unmodified Return or Space, Hyperglide reads what the key would actually press (the focused control, or the default button of the sheet or window) and asks if that is a Send or Delete-style button. The gate matches English labels; it backs up the model's `confirm`, it doesn't replace it.
 - **A confirm only covers what it names.** A model-written `confirm` stands in for the gate's question only when it repeats the words of the risky button or step. A `confirm "Open settings?"` followed by a click on "Delete account" still gets Hyperglide's own question about the deletion.
-- **Password fields.** Their contents are never read or sent. Typing into a password field, or into a field Hyperglide can't classify, needs your approval for that field; a model `confirm` covers it only when it mentions a password.
+- **Password fields.** The value of a protected password field is never read or sent. A field that is only labelled as a password can still have its value read, like any other field on screen. The model never enters text into a field that is protected or labelled as a password, not even with your approval: typing the password is your step. Text for a field Hyperglide can't classify needs your approval. After a Tab or Return, Hyperglide waits up to 250 ms for the app to report the new field, and refuses if it is a password field. If the app reports a password field later than that, the first piece of text may still reach it. A more cautious mode, which asks before typing when no new field was reported, is in the code (`FocusRules`) and off by default. A field whose whole label is the name of a one-time code ("one-time password", "Enter one-time password (6 digits)") follows the rules for codes; any other label that mentions a password counts as a password. This covers typing, replacing a field's text, character keys and paste shortcuts, and it relies on what the app reports. Shortcuts that enter no text, such as ⌘A, don't look at the field. If it stops halfway, the text already sent to the app is not taken back. It can't recognize a field without a protected type or a password label (a password prompt in Terminal, say), an app that reports no focused field, or a paste through the Edit menu or by dragging.
 - **Guarded actions.** Shortcuts such as ⌘Q, and opening files or non-web URLs, ask with a prompt written by Hyperglide, not the model.
 - **A failure or a "no" stops the batch.** When a command fails, or you decline a confirmation, the rest of the batch is dropped, including commands the model is still streaming, because they were planned on the step that didn't happen. A `done` from such a turn doesn't count, and a task stops after three failing turns in a row that make no progress.
 - **Commands are checked before they act.** An element id that wasn't on the screen the model was shown is refused as soon as its line arrives, and the rest of the reply is not run. A click or `set` on a control that reads disabled is refused (after a short wait, in case it is just being enabled). Keys are held when the app the model just opened hasn't come to the front yet, and refused if another app is still in front, so they never land in the previous app; they are also refused while a system alert the model hasn't seen (such as Gatekeeper's) is in front. `set` checks that the keyboard focus really landed on the field before it selects all and types, so a missed click can't replace a whole document. Opening a URL in the current tab types it only once the browser's address bar has the focus; otherwise it opens a new tab.
@@ -336,7 +328,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Troubleshooting
 
-**Test connection** in a provider's settings (**Settings → AI → Configure**) shows the provider's own error. The table covers common errors.
+Settings > AI provider > **Test connection** shows the provider's own error. The common ones:
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
@@ -349,7 +341,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 | "Couldn't connect to LM Studio at localhost:1234" | The local server isn't started | In LM Studio, load a model and start the server on port 1234 (Developer tab). |
 | Very slow local model | Model too large for your Mac's memory | Use a smaller or more quantized model. |
 | "Claude Code isn't signed in" | The CLI isn't signed in | Run `claude` in Terminal and sign in, then check that `claude -p "say hi"` prints a reply. Apps opened from Finder don't see `ANTHROPIC_API_KEY` exported in your shell profile, so signing in is the reliable route. |
-| "Claude Code CLI not found" | It's installed somewhere unusual | Open Claude Code's configuration in **Settings → AI** and set **CLI path** under **Claude Code CLI**. |
+| Claude Code CLI not found | The app cannot locate the executable | Open **Settings → AI → Claude Code** and check **Path**. Leave it blank for automatic detection. |
 
 **Hyperglide keeps asking for permissions after every rebuild.** The app is signed ad hoc, so each build looks like a new app to macOS. Sign with a development certificate (see [Quick start](#build-and-open)). To clear stale entries, remove Hyperglide from the lists in System Settings > Privacy & Security, or run `tccutil reset Accessibility app.hyperglide.mac` and `tccutil reset ScreenCapture app.hyperglide.mac`, then grant them again.
 
@@ -432,7 +424,7 @@ The tests run the HTTP backends against an in-process stub server (a `URLProtoco
 
 The app binary accepts a few flags for testing without the UI. Run them with `swift run Glide <flags>` or with the built binary at `build/Hyperglide.app/Contents/MacOS/Glide`. Modes that read the screen need the Accessibility permission for whatever runs them (your terminal, when you use `swift run`).
 
-The debug modes use the keys saved in the Keychain. An environment variable `GLIDE_<PRESET>_API_KEY` overrides the saved key for that process: `GLIDE_DEEPSEEK_API_KEY`, `GLIDE_KIMI_API_KEY`, `GLIDE_OPENROUTER_API_KEY` and so on, where `<PRESET>` is the provider id in capitals with `-` replaced by `_` (so `custom-openai` becomes `GLIDE_CUSTOM_OPENAI_API_KEY`). The variable is read, never stored. The app reads it in every mode, not only the debug ones: if the app is launched with it set (for example through `launchctl setenv`), it replaces the Keychain key and Settings says so.
+The debug modes use the keys saved in the Keychain. An environment variable `GLIDE_<PRESET>_API_KEY` overrides the saved key for that process: `GLIDE_DEEPSEEK_API_KEY`, `GLIDE_KIMI_API_KEY`, `GLIDE_OPENROUTER_API_KEY` and so on, where `<PRESET>` is the provider id in capitals with `-` replaced by `_` (so `custom-openai` becomes `GLIDE_CUSTOM_OPENAI_API_KEY`). The variable is read, never stored, and only by debug builds; a release build ignores it.
 
 Model ids are `haiku`, `sonnet` or `opus` for Claude Code, or `<provider id>/<model>` for API models (see [Choose your AI](#choose-your-ai)). `--dry-run`, `--run-task`, and `--bench` without a model list, use the model selected in Settings unless you pass `--model <id>`. `--base-url <url>` points an API model at another server for that run (and sends that provider's key there, so only use servers you trust).
 
@@ -498,7 +490,7 @@ What the fork adds:
 - push-to-talk, a hands-free conversation started from any app, and a microphone choice for the app alone;
 - a dark command bar in two layouts, with model and reasoning controls, and redesigned Settings;
 - local Polish voice commands, your own command phrases, and control of Screen Studio and T3 Code;
-- a notebook for dictated notes, selections and screenshots;
+- the Hyperglide Shelf for dictated text, selections and screenshots;
 - Codex with a ChatGPT sign-in, and opt-in screen and audio clips analyzed by GPT-6.3 Astra;
 - Parakeet TDT v3 as a second local speech model, numbered on-screen steps, and an opt-in latency log.
 

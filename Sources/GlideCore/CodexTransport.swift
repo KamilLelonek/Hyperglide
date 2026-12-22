@@ -137,15 +137,33 @@ enum CodexTransport {
 
     /// Takes a new server to the point where it may be used: prepared, then the account checked. Anything but
     /// a ChatGPT account stops before content or a model list.
-    private static func openSession(_ connection: CodexConnection, tracker: CodexAccountTracker,
-                                    refreshingSession: Bool) async throws -> Session {
+    private static func openSession(_ connection: CodexConnection, tracker: CodexAccountTracker, refreshingSession: Bool,
+                                    quickSelectionBaseline: CodexAccountTracker.Snapshot?) async throws -> Session {
         let server = try await prepare(connection)
-        let refresh = refreshingSession || tracker.needsSessionRefresh
-        let account = try await readAccount(connection, tracker: tracker, refreshingSession: refresh)
-        try CodexAppServer.checkAccount(inAccountRead: account)
-        let revision = tracker.confirmed(CodexAccountIdentity(accountRead: account), refreshed: refresh)
+        let revision: UInt64
+        if let quickSelectionBaseline {
+            revision = try await confirmQuickSelection(connection, tracker: tracker, baseline: quickSelectionBaseline)
+        } else {
+            let refresh = refreshingSession || tracker.needsSessionRefresh
+            let account = try await readAccount(connection, tracker: tracker, refreshingSession: refresh)
+            try CodexAppServer.checkAccount(inAccountRead: account)
+            revision = tracker.confirmed(CodexAccountIdentity(accountRead: account), refreshed: refresh)
+        }
         connection.sessionConfirmed = true
         return Session(cwd: server.cwd, mcpServers: server.mcpServers, plugins: server.plugins, accountRevision: revision)
+    }
+
+    /// A quick selection's account step: never renews; a refused session may still report its account.
+    private static func confirmQuickSelection(_ connection: CodexConnection, tracker: CodexAccountTracker,
+                                              baseline: CodexAccountTracker.Snapshot) async throws -> UInt64 {
+        guard !tracker.needsSessionRefresh else { throw CodexQuickSelectionNotTrusted() }
+        let account = try await readAccount(connection, tracker: tracker, refreshingSession: false)
+        try CodexAppServer.checkAccount(inAccountRead: account)
+        try Task.checkCancellation()
+        guard let revision = tracker.confirmed(CodexAccountIdentity(accountRead: account), unchangedSince: baseline) else {
+            throw CodexQuickSelectionNotTrusted()
+        }
+        return revision
     }
 
     static func readAccount(_ connection: CodexConnection, tracker: CodexAccountTracker, refreshingSession: Bool,
@@ -168,23 +186,36 @@ enum CodexTransport {
 
     /// Starts a server, opens a session and runs `body` on it; always ends the server. What the session or
     /// `body` proves about the CLI and the account goes to `tracker`.
+    ///
+    /// - Parameter quickSelectionBaseline: a quick selection's (`tracker.quickSelectionBaseline`): never renews, and
+    ///   an answer that no longer matches throws `CodexQuickSelectionNotTrusted` without changing `tracker`.
     static func withSession<T>(launcher: CodexLauncher, tracker: CodexAccountTracker, refreshingSession: Bool = false,
+                               quickSelectionBaseline: CodexAccountTracker.Snapshot? = nil,
                                idleTimeout: Duration = setupLimit, totalTimeout: Duration = .seconds(30),
                                onCancel: @escaping @Sendable (CodexChannel) -> Void = { _ in },
                                _ body: (CodexConnection, Session) async throws -> T) async throws -> T {
         try Task.checkCancellation()
+        /// A quick selection's failure counts only if nothing changed since its baseline.
+        func keep(_ failure: CodexFailure, sessionConfirmed: Bool) throws {
+            guard let quickSelectionBaseline else { tracker.record(failure, sessionConfirmed: sessionConfirmed); return }
+            if Task.isCancelled { throw CancellationError() }
+            guard tracker.record(failure, sessionConfirmed: sessionConfirmed, unchangedSince: quickSelectionBaseline) else {
+                throw CodexQuickSelectionNotTrusted()
+            }
+        }
         let channel: CodexChannel
         do {
             channel = try launcher.launch()
         } catch let failure as CodexFailure {
-            tracker.record(failure, sessionConfirmed: false)
+            try keep(failure, sessionConfirmed: false)
             throw failure
         }
         defer { channel.close() }
         let connection = CodexConnection(channel: channel, idleTimeout: idleTimeout, totalTimeout: totalTimeout)
         do {
             return try await withTaskCancellationHandler {
-                let session = try await openSession(connection, tracker: tracker, refreshingSession: refreshingSession)
+                let session = try await openSession(connection, tracker: tracker, refreshingSession: refreshingSession,
+                                                    quickSelectionBaseline: quickSelectionBaseline)
                 return try await body(connection, session)
             } onCancel: {
                 onCancel(channel)
@@ -192,9 +223,7 @@ enum CodexTransport {
             }
         } catch {
             if Task.isCancelled { throw CancellationError() }
-            if let failure = error as? CodexFailure {
-                tracker.record(failure, sessionConfirmed: connection.sessionConfirmed)
-            }
+            if let failure = error as? CodexFailure { try keep(failure, sessionConfirmed: connection.sessionConfirmed) }
             throw error
         }
     }
@@ -230,8 +259,9 @@ enum CodexTransport {
             try await withSession(launcher: launcher, tracker: tracker, idleTimeout: request.idleTimeout,
                                   totalTimeout: request.totalTimeout, onCancel: interrupt) { connection, session in
                 do {
-                    try await drive(request, connection: connection, session: session, ids: ids, emit: emit)
+                    try await drive(request, connection: connection, session: session, tracker: tracker, ids: ids, emit: emit)
                 } catch let failure as CodexFailure {
+                    if connection.accountWasUpdated { tracker.endAccount() }
                     // A turn may still be running on the server: stop it before the process goes.
                     if !Task.isCancelled { interrupt(connection.channel) }
                     throw failure
@@ -244,10 +274,12 @@ enum CodexTransport {
     }
 
     private static func drive(_ request: CodexTurnRequest, connection: CodexConnection, session: Session,
-                              ids: CodexTurnIDs, emit: (HTTPStreamEvent) -> Void) async throws {
+                              tracker: CodexAccountTracker, ids: CodexTurnIDs,
+                              emit: (HTTPStreamEvent) -> Void) async throws {
         if let expected = request.expectedAccountRevision, expected != session.accountRevision {
             throw CodexFailure.accountChanged
         }
+        connection.changeOfAccount = .accountChanged
         let thread = try await connection.request("thread/start", CodexAppServer.threadStartParams(
             model: request.model, baseInstructions: request.baseInstructions, cwd: session.cwd,
             mcpServers: session.mcpServers, plugins: session.plugins))
@@ -256,8 +288,13 @@ enum CodexTransport {
         let threadID = try CodexAppServer.checkThreadStart(thread, model: request.model,
                                                             codexHome: CodexAppServer.codexHome())
         ids.setThread(threadID)
-
+        // Nothing was asked yet: text that comes now answers nobody. Only a tool or a hook that starts counts.
+        let early = CodexTurnState(threadID: threadID, model: request.model)
+        try await connection.readArrived { _ = try early.handle($0, $1) }
+        // Another request may have found a different account, or none, while this one waited for its thread.
+        guard tracker.snapshot.accountRevision == session.accountRevision else { throw CodexFailure.accountChanged }
         let turn = CodexTurnState(threadID: threadID, model: request.model)
+        connection.changeOfAccount = .accountChangedDuringTurn
         let started = try await connection.request(
             "turn/start", CodexAppServer.turnStartParams(threadID: threadID, input: request.input, effort: request.effort),
             onNotification: { try turn.handle($0, $1).forEach(emit) })
@@ -276,6 +313,9 @@ enum CodexTransport {
         try turn.finish().forEach(emit)
     }
 }
+
+/// A quick selection's answer no longer matches the tracker: says nothing about the session.
+struct CodexQuickSelectionNotTrusted: Error {}
 
 /// The ids needed to interrupt the running turn, readable from the cancellation handler.
 final class CodexTurnIDs: @unchecked Sendable {
@@ -301,6 +341,11 @@ final class CodexConnection {
     let idleTimeout: Duration
     /// `account/read` found a ChatGPT account on this connection.
     var sessionConfirmed = false
+    /// Set once the checked account is relied on: what `account/updated` means from then on. It says that the sign-in
+    /// changed and at most of what kind it is now, never whose, so nothing after it counts as the same account.
+    var changeOfAccount: CodexFailure?
+    /// An `account/updated` ended the request.
+    private(set) var accountWasUpdated = false
     private let deadline: ContinuousClock.Instant
     private let totalSeconds: Int
     private var nextID = 1
@@ -329,8 +374,36 @@ final class CodexConnection {
                 try Task.checkCancellation()
                 throw CodexFailure.processExited
             }
-            if let message = CodexAppServer.parse(line) { return message }
+            if let message = try read(line) { return message }
         }
+    }
+
+    /// Handles the messages that have already arrived, without waiting for more. A server that never stops sending
+    /// runs into the request's time limit like any other.
+    func readArrived(onNotification: (String, [String: Any]) throws -> Void) async throws {
+        while true {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw CodexFailure.timedOut(seconds: totalSeconds) }
+            let line: Data?
+            do { line = try await channel.nextLine(timeout: .zero) } catch CodexFailure.timedOut(_) { return }
+            guard let line else { throw CodexFailure.processExited }
+            guard let message = try read(line) else { continue }
+            switch message {
+            case let .request(id, method): try reject(id, method: method)
+            case let .notification(method, params): try onNotification(method, params)
+            case .response, .errorResponse: continue
+            }
+        }
+    }
+
+    /// nil for a line that isn't a message.
+    private func read(_ line: Data) throws -> CodexMessage? {
+        let message = CodexAppServer.parse(line)
+        if let changeOfAccount, case .notification(CodexAppServer.accountUpdatedMethod, _)? = message {
+            accountWasUpdated = true
+            throw changeOfAccount
+        }
+        return message
     }
 
     /// Sends a request without waiting for its reply; returns its id.

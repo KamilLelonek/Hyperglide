@@ -2,30 +2,147 @@
 
 All notable changes to Hyperglide, and to Glide before the fork took its own name, are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## 0.6.0 Preview 4 (build 18) - 2026-12-19
+## 0.6.0 - Unreleased
 
-### Added
+This version is being delivered as a series of Preview builds for testing.
 
-- ChatGPT sign-in for Codex from Hyperglide (`Settings` -> `AI` -> `Add provider` -> `Codex (ChatGPT sign-in)` -> `Configure` -> `Sign in with ChatGPT`). You finish in your browser, and the Codex CLI on the same Mac shares the session. The Codex CLI is still required, and `codex login` in Terminal still works.
-- A confirmation before a ChatGPT sign-in replaces a Codex session that uses an API key or another account.
-- A provider list in `Settings` -> `AI` with five groups for accounts, OpenCode, local models, API keys and custom servers. The command bar's model menu links to it with `+ Add provider…`.
+### Preview 6 - 2026-12-22 (build 27)
 
-### Changed
+#### Added
 
-- Each provider has its own configuration page with its status, model and image support. Changes there are saved manually, and browsing providers doesn't change the active model.
+- **Shelf requests in your own words (API models and Claude Code):** A request such as *"Weź, proszę, wklej screen jeden z półki"* that the local grammar doesn't know is now matched to a paste, copy or show command by the selected model in a separate one-time request (with Claude Code, a separate process without tools). Hyperglide checks the answer against your sentence (operation, destination, entry kind and number) and falls back to the previous local hint on any mismatch, error, Stop, model change or timeout. Without a number, and with several entries that fit, it asks before pasting or copying and names the entry the model picked. The request contains your sentence, a list of entries and the captions of screenshots; images and the content of text notes, selections and clipboard entries never leave the Mac. A one-time notice appears before the first list is sent, and `Settings` → `Commands` → **Let the model recognize commands I don't know** turns it off. Not available yet for Codex and OpenCode, which keep the local hint.
 
-### Known limitations
+- **Paste a Shelf text into any app:** *"Wklej tekst 1"* without a destination now pastes into the field you are working in, not only into T3 Code. Hyperglide never presses Return, and it refuses when the field, window or app changed, when the field is a password field or has selected text, and when several lines would go to a terminal. Your clipboard is restored afterwards. With T3 Code in front, the previous guarded path is used.
+- **Paste a Shelf image into any app:** *"Wklej screen 1"* does the same with an image. Outside T3 Code only the image is pasted and the message says the caption was skipped.
+  - Known limits: an image paste always ends with *"Paste sent, I can't confirm it"*, and a text paste may end with a similar message in apps that don't report the length of a field, even when it worked.
+  - Some apps don't tell other apps which text field is active. There, for example in Discord, Hyperglide refuses and says it doesn't know where to paste. Copy the entry and press ⌘V instead.
 
-- The new Codex sign-in still needs a manual check on a separate profile before the stable 0.6.0.
-- The full API key setup flow is still in development.
+#### Changed
 
-## 0.6.0 Preview 3 (build 17) - 2026-12-19
+- **Anthropic API models:** Replaced Claude Sonnet 5.5 and Opus 5.5 with Claude Sonnet 5.6 (`claude-sonnet-5-6`) and Claude Opus 5.6 (`claude-opus-5-6`) in the built-in Anthropic list; Haiku remains 5.5 and the OpenRouter list is unchanged. Saved Anthropic 5.5 choices migrate to 5.6 once without overwriting a later manual switch back to 5.5. Requests to 5.6 models omit thinking-disable settings and use the lowest reasoning effort (with a higher default output limit), while manually entered 5.5 models keep their existing rules.
+- **Claude Opus 5.6 data-retention fallback:** On the built-in Anthropic preset (not OpenRouter or custom URLs), if an account lacks the required 30-day data retention for Opus 5.6, Hyperglide displays a specific explanation and permanently switches the saved choice to Claude Opus 5.5 (`claude-opus-5-5`). Connection tests in Settings reject Opus 5.6 with the same explanation without changing the draft.
+- **Claude Code CLI model labels:** Updated the Balanced and Smartest labels to **Claude Sonnet 5.6** and **Claude Opus 5.6** (Haiku stays 5.5). Labels are fixed and do not check your installed CLI version; Hyperglide still passes the `sonnet` and `opus` aliases, so older Claude Code CLI versions (prior to 2.1.354) continue to run 5.5 under the 5.6 label.
+- **Password entry protection:** The model is blocked from entering passwords by any path (typing, setting a field's value, character keys, or `cmd+v` paste) in secure fields and fields identified as passwords by label. When it reaches one, it stops the task with *"Stopped: I never enter passwords. Type it yourself, that step is yours."* A standalone click to focus a password field remains allowed so you can type it yourself, and model instructions now require handing control back. Fields of unknown kind now also ask for approval before character keys and `cmd+v` pastes.
+  - Known changes and limits: secure PIN or CVV fields now hit the same hard stop instead of asking for approval; one-time codes in ordinary fields continue to follow approval rules; `cmd+v` stops as unverifiable when an app exposes no focused element, and `set` by element ID stops when the element under the click point cannot be described; re-prompting after a Tab or Return that did not visibly move focus is off by default to avoid extra prompts in chat apps, so an app that delays reporting a password field by more than ~250 ms could still receive the first short chunk of text; your own local paste commands are unaffected.
 
-### Added
+#### Fixed
 
-- Separate options to show the command bar and the Notes shelf in recordings and streams (`Settings` -> `Behavior` -> `Recording & streaming`). Both are off by default and reset when you quit Hyperglide.
-- An option to skip AI setup.
-- A Codex account status check. Browser sign-in for Codex is not included in this preview.
+- **Misheard "T3 Code":** After a numbered Shelf entry, common mishearings such as *"dote trzy kołd"* are recognized locally as T3 Code instead of being sent to the model.
+
+### Preview 5.2 - 2026-12-22 (build 25)
+
+#### Added
+
+- **Built-in command toggles:** `Settings` → `Commands` now provides a switch for each command group to turn the action and all of its variants on or off, persisted across restarts. Disabled commands stop locally with *"Command turned off"* without running or sending text to the model. Phrases from disabled commands can be reassigned to custom shortcuts, and re-enabling a conflicting command prompts **Delete and turn on** or **Keep it off**. A **Restore defaults** button re-enables all commands with their default phrases. Stopping commands (pause/finish recording and end conversation) show a lock and cannot be disabled or have their default phrase replaced, though extra shortcuts can still be added.
+
+#### Changed
+
+- **Command precedence and safety:** Saved custom phrases take precedence over mishearing corrections, and assistant shortcuts that contain a local or instant command are blocked both when saving and at execution time.
+
+#### Fixed
+
+- **Short Shelf text commands:** Common mishearings (such as *"wklei"*, *"w klej"*, *"text"*, *"okej, …"*, or *"… tutaj"*) and incomplete variants (such as *"Wklej pierwszy"*) are handled locally instead of being sent to the model.
+- **Sourceless T3 text requests:** Phrases like *"wklej tekst do t3 code"* without a source now return a local hint naming the full Shelf command and ⌘V instead of guessing or invoking the model; a saved user shortcut still takes precedence.
+- **Typed short Shelf commands:** Retries reading T3 Code's focused field for up to ~500 ms when focus is briefly unreadable after the command bar yields it; any window/document change, click, key press, or scroll during that wait cancels the paste.
+- Duplicate shortcut IDs loaded from saved preferences now receive unique in-memory IDs, and assistant shortcut validation checks for local commands only from the start of the instruction text.
+
+### Preview 5.1 - 2026-12-21 (build 24)
+
+#### Added
+
+- **Customizing built-in phrases:** `Settings` → `Commands` lets you replace a built-in phrase (pencil icon), add an extra shortcut (plus icon), or restore the default. Replacing a phrase stops the exact old phrase with a local hint pointing to the new one, while other variants continue to work.
+- **Separate card hover highlights:** In `Settings` → `AI`, a connection card and its hide button now highlight independently.
+
+#### Changed
+
+- **Direct numbered Shelf commands:** Adding *"do T3 Code"* after a number without *"z półki"* (for example, *"Wklej screen 4 do T3 Code"*) is recognized locally and targets the active empty T3 draft without activating another window or sending the message. Both word orders are validated to avoid claiming unrelated phrases or overwriting draft/repeat shortcuts.
+- **Single-action confirmation migration:** When migrating from **Show me**, Hyperglide enables **Ask before every external change** once so actions still require confirmation.
+
+#### Removed
+
+- Removed the **Show me** / **Do it for me** work-mode selector from both command bars, Settings, and voice commands. Stop, action confirmations, and speech-provider consent remain active.
+
+### Preview 5 - 2026-12-21 (build 23)
+
+#### Added
+
+- **Conversation and account isolation:** Switching providers, accounts, or losing a CLI session isolates active and queued conversations so history and prompts never mix across accounts; failed Codex turns on unidentified accounts are not retried automatically.
+- **Managed AI provider setup and connections:**
+  - Single-save API key and provider configuration that separates **Save** from activating a model, guards drafts across Settings and onboarding windows, distinguishes local Keychain errors from HTTP 401/403 responses, and rejects newly entered URLs containing credentials, query strings, or fragments.
+  - Local server validation for Ollama and LM Studio against the current model list, with empty-list cards showing the server address and refresh control without scrolling.
+  - Custom Claude Code executable path/version/session verification with cancellation, plus isolated OpenCode model refreshes and connection tests that do not interrupt an active conversation.
+  - Shared connection list across Settings and both command bars with **Hide from list** / **Restore** for inactive connections (preserving addresses, keys, models, and CLI sign-ins) and a **Configure** link for servers saved without a model.
+  - Pre-switch model readiness checks that preserve your draft, allow canceling the check, and verify Codex sessions without forcing a token refresh.
+- **Guided vs. acting work modes:** Added **Show me** and **Do it for me** modes across both command bars, Settings, and onboarding (later removed in Preview 5.1).
+- **Apple Speech consent:** Sending speech to Apple Speech now requires explicit consent. Revoking consent stops listening and discards unsent audio and late transcripts (audio already sent cannot be retracted), while keeping the local-only push-to-talk option available.
+- **Exact-action confirmations:** Bound approvals to the single verified action (target, content, recipient, amount), re-checking details immediately before execution and stopping if they changed or cannot be verified, with a 60-second expiry. Added **Ask before every external change** under `Settings` → `Behavior`.
+- **Shelf numbering and T3 drafts:** Integrated the Shelf and T3 draft transfer workflow from the Preview 4.1–4.4 hotfix builds, adding separate numbering for the full list, images (`screen`), and text entries (`text`) unaffected by filters, optional caption editing on images, caption-included transfers (*"Wklej screen z opisem…"*), short commands for the active empty T3 draft, cancellation when a referenced entry changes before pasting, compact Finder access, and Unicode quote/compound-send handling.
+
+#### Changed
+
+- Removed outdated promises of free models from OpenCode descriptions in Settings.
+- Instant commands no longer treat filename-like targets (such as `report.pdf`, `README.md`, or `main.swift`) as web domains to open.
+
+#### Fixed
+
+- Stabilized provider catalog drafts so browsing does not send model requests, cleared stale Codex session labels when a session becomes unknown, prevented overlapping Cancel and repair controls during model status changes, and aligned Settings card borders and Shelf filter accessibility labels.
+
+### Preview 4.4 - 2026-12-21 (build 22)
+
+Separate hotfix build based on Preview 4; its Shelf and T3 changes were later integrated into Preview 5.
+
+#### Fixed
+
+- **Shelf screenshot attachments to T3:** Opening a new T3 draft uses `⇧⌘N` (creating a draft in the current project instead of opening the project picker), handles empty editors that report a single newline, and verifies the attached image chip before finishing without sending or overwriting newer clipboard contents.
+
+### Preview 4.3 - 2026-12-21 (build 21)
+
+Separate hotfix build based on Preview 4; its Shelf and T3 changes were later integrated into Preview 5.
+
+#### Added
+
+- **Numbered Shelf selection and local saving:** Added selecting Shelf entries by number, saving spoken text directly to the Shelf (*"Dodaj do półki…"*), and recognizing spoken *"te trzy"* as T3.
+
+#### Fixed
+
+- Fixed *"Pokaż mi półkę"* not opening the Shelf window and T3 recognition failures in Shelf transfer commands.
+
+### Preview 4.2 - 2026-12-21 (build 20)
+
+Separate hotfix build based on Preview 4; its Shelf and T3 changes were later integrated into Preview 5.
+
+#### Added
+
+- **Local Shelf-to-T3 transfer:** Handled commands such as *"Skopiuj ostatni wpis z półki i wklej go do nowego wątku w T3 bez wysyłania"* locally, with cancellation during T3 launch and explicit focus timeouts.
+
+### Preview 4.1 - 2026-12-21 (build 19)
+
+Separate hotfix build based on Preview 4; its Shelf and T3 changes were later integrated into Preview 5.
+
+#### Fixed
+
+- Separated Hyperglide's local Shelf commands from Apple Notes to prevent notes meant for the Shelf from being routed to Apple Notes, and kept Shelf examples within the command bar help limit.
+
+### Preview 4 - 2026-12-19 (build 18)
+
+#### Added
+
+- **Codex browser sign-in:** Added **Sign in with ChatGPT** through the local Codex CLI, opening the browser sign-in page with confirmation before replacing an existing session and clear status/error messages.
+- **AI provider center:** Added the **Add provider…** five-path catalog (Account, OpenCode, Local, API Key, Custom server) and provider detail view in `Settings` → `AI`. Full API configuration and local provider workflows remained in progress.
+- **OpenCode session checks:** Detects changes to OpenCode 1.x sign-in metadata at task boundaries without reading secrets.
+
+### Preview 3 - 2026-12-19 (build 17)
+
+#### Added
+
+- **Independent Shelf recording consent:** Added **Show Notes shelf in recordings & streams** under `Settings` → `Behavior` → `Recording & streaming`, separate from the command bar toggle. Off by default and reset whenever Hyperglide quits; check your recorder preview because macOS does not guarantee window exclusion.
+
+### Preview 2 - 2026-12-19 (build 16)
+
+#### Added
+
+- **Recording consent for the command bar:** Added **Show Hyperglide bar in recordings & streams** under `Settings` → `Behavior` → `Recording & streaming`. Off by default and reset whenever Hyperglide quits; check your recorder preview because macOS does not guarantee window exclusion. The Notes shelf remained excluded separately.
+- **Connection isolation and account checks:** Pinned API keys to their saved server addresses (blocking sends to changed addresses without explicit confirmation and distinguishing unreadable Keychain entries), added Codex CLI account status checks, enforced provider/connection isolation across tasks, and added onboarding AI-skip support.
 
 ## 0.5.1 - 2026-12-19
 

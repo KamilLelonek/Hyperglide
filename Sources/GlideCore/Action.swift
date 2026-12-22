@@ -117,6 +117,24 @@ public enum Action: Equatable, Sendable {
         }
     }
 
+    /// What running this action would do. Builds on the exhaustive `touchesUI`.
+    /// `confirm` counts as an effect: it only exists to approve one.
+    /// A case added later without a deliberate place here is `.unknown`, which is always blocked.
+    public var effectKind: EffectKind {
+        if touchesUI { return .effect }
+        switch self {
+        case .wait, .done, .clearAnnotations: return .control
+        case .look, .say, .annotate: return .guidance
+        case .confirm: return .effect
+        default: return .unknown
+        }
+    }
+
+    /// The decision right before this action takes effect.
+    public var effectDecision: EffectDecision {
+        effectKind.decision
+    }
+
     /// A short human-readable description, e.g. for the panel's activity line.
     public var shortDescription: String {
         switch self {
@@ -142,6 +160,27 @@ public enum Action: Equatable, Sendable {
         case .clearAnnotations: return "Clear drawings"
         case let .confirm(s): return "Confirm: \(s.truncatedForDisplay(60))"
         case .done: return "Done"
+        }
+    }
+
+    /// "type", "set" or "key": the actions whose own descriptions show what is entered. Nil for the rest.
+    public var textEntryKind: String? {
+        switch self {
+        case .type: return "type"
+        case .set: return "set"
+        case .key: return "key"
+        default: return nil
+        }
+    }
+
+    /// `uiActivityDescription` without the text that was to be entered, for a command that failed: the
+    /// executor may have hidden that text.
+    public var uiDescriptionWithoutText: String {
+        switch self {
+        case .type: return L10n.tr("executor.activity.type_unknown")
+        case let .set(target, _): return L10n.format("executor.activity.set_hidden", target.shortDescription)
+        case let .key(combos) where combos.contains(where: \.typesCharacter): return L10n.tr("executor.activity.type_unknown")
+        default: return uiActivityDescription
         }
     }
 
@@ -197,6 +236,43 @@ public enum Action: Equatable, Sendable {
             return L10n.format("executor.activity.confirm", s.truncatedForDisplay(60))
         case .done:
             return L10n.tr("executor.activity.done")
+        }
+    }
+}
+
+/// What an intent would do if it ran, whichever way it arrives: a model command (`Action.effectKind`), a local or
+/// instant command, voice, text or an integration. Callers that cannot tell must say `.unknown`.
+public enum EffectKind: Equatable, Sendable {
+    /// Stop, pause, mute, clearing drawings, help, manual settings, waiting, ending the task.
+    case control
+    /// Reading the screen and showing an instruction: `say`, a drawing, `look`. Exclusion checks still apply.
+    case guidance
+    /// Anything that changes the Mac or leaves it: pointer, click, keys, typing, scrolling, opening an app or URL,
+    /// saving a note, the clipboard, an integration call, and asking to approve one of these.
+    case effect
+    case unknown
+}
+
+/// The answer of `EffectKind.decision`. Asked right before the effect, also after any wait.
+public enum EffectDecision: Equatable, Sendable {
+    case allow
+    /// Allowed only once the consents and the target pass their own checks (exclusions, `RiskGate`, approvals).
+    case allowAfterChecks
+    /// Refused: end the attempt. Nothing runs in its place.
+    case block
+
+    public var isBlocked: Bool { self == .block }
+}
+
+public extension EffectKind {
+    /// The single decision every path consults before an effect.
+    /// Control and guidance are allowed, effects require their own checks (exclusions, `RiskGate`, approvals),
+    /// and unknown effects are always blocked.
+    var decision: EffectDecision {
+        switch self {
+        case .control, .guidance: return .allow
+        case .effect: return .allowAfterChecks
+        case .unknown: return .block
         }
     }
 }

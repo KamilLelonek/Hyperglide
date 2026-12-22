@@ -95,6 +95,19 @@ final class LocalizationTests: XCTestCase {
         XCTAssertTrue(missingPL.isEmpty, "Missing PL keys referenced in Sources/: \(missingPL)")
     }
 
+    func testEveryConsentOperationAndFieldUsesItsOwnTranslation() throws {
+        for language in [InterfaceLanguage.english, .polish] {
+            L10n.setSelection(language)
+            let table = L10n.stringTable(for: language.resolved(preferredLanguages: []))
+            for operation in ConsentOperation.allCases {
+                XCTAssertEqual(operation.localizedTitle, try XCTUnwrap(table["risk.consent.op.\(operation.rawValue)"]))
+            }
+            for field in ConsentFieldKind.allCases {
+                XCTAssertEqual(field.localizedLabel, try XCTUnwrap(table["risk.consent.field.\(field.rawValue)"]))
+            }
+        }
+    }
+
     func testInfoPlistStringsHaveEnglishAndPolishParity() throws {
         let root = repositoryRoot()
         let requiredKeys: Set<String> = [

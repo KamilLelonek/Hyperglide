@@ -9,6 +9,7 @@ final class AstraClipControllerTests: XCTestCase {
         case finishFailed
         case analyzeFailed
         case lateError
+        case bindRefused
     }
 
     private struct RecordedAnalyzeCall: Equatable {
@@ -32,6 +33,52 @@ final class AstraClipControllerTests: XCTestCase {
             (frames: [Data([0x01, 0x02])], audioWAV: Data([0x03, 0x04]))
         }
         var analyzeImpl: (String, [Data], Data) async throws -> String = { _, _, _ in "clip summary" }
+        /// With `bound`: what the press binds (a token standing for, say, the account), or a refusal.
+        var bindCount = 0
+        var bindImpl: () throws -> String = { "bound" }
+        /// The token each analysis was sent with, in order.
+        var analyzedTokens: [String] = []
+
+        /// As `makeController`, with the analysis bound at every press (`bindAnalysis`).
+        func makeBoundController() -> AstraClipController {
+            AstraClipController(
+                isEnabled: true,
+                prompt: "Test prompt",
+                startCapture: { [weak self] in
+                    guard let self else { return }
+                    self.startCount += 1
+                    try await self.startImpl()
+                },
+                finishCapture: { [weak self] in
+                    guard let self else { return ([], Data()) }
+                    self.finishCount += 1
+                    return try await self.finishImpl()
+                },
+                cancelCapture: { [weak self] in
+                    self?.cancelCount += 1
+                },
+                bindAnalysis: { [weak self] in
+                    guard let self else { return { _, _, _ in "" } }
+                    self.bindCount += 1
+                    let token = try self.bindImpl()
+                    return { [weak self] prompt, frames, audioWAV in
+                        guard let self else { return "" }
+                        self.analyzedTokens.append(token)
+                        self.analyzeCalls.append(RecordedAnalyzeCall(prompt: prompt, frames: frames, audioWAV: audioWAV))
+                        return try await self.analyzeImpl(prompt, frames, audioWAV)
+                    }
+                },
+                onStatus: { [weak self] status in
+                    self?.statuses.append(status)
+                },
+                onResult: { [weak self] result in
+                    self?.results.append(result)
+                },
+                onError: { [weak self] error in
+                    self?.errors.append(error)
+                }
+            )
+        }
 
         func makeController(
             isEnabled: Bool = true,
@@ -582,5 +629,226 @@ final class AstraClipControllerTests: XCTestCase {
         XCTAssertEqual(h.analyzeCalls.count, 1)
         XCTAssertEqual(h.analyzeCalls.first?.prompt, "second")
         XCTAssertEqual(h.results, ["clip summary"])
+    }
+
+    // MARK: The connection a clip holds
+
+    func testConnectionStaysInUseUntilACancelledAnalysisComesBack() async {
+        let h = Harness()
+        var pending: CheckedContinuation<String, Error>?
+        h.analyzeImpl = { _, _, _ in
+            try await withCheckedThrowingContinuation { continuation in
+                pending = continuation
+            }
+        }
+        let controller = h.makeController(isEnabled: true)
+        XCTAssertFalse(controller.isConnectionInUse)
+
+        // 1) Late result after Esc.
+        controller.shortcutPressed()
+        XCTAssertTrue(controller.isConnectionInUse, "held from the press")
+        await settleMainActor()
+        XCTAssertEqual(controller.status, .recording)
+        XCTAssertTrue(controller.isConnectionInUse)
+        controller.shortcutReleased()
+        XCTAssertTrue(controller.isConnectionInUse)
+        await settleMainActor()
+        XCTAssertEqual(h.analyzeCalls.count, 1)
+
+        XCTAssertTrue(controller.cancel())
+        XCTAssertEqual(controller.status, .idle, "the bar ends the clip at once, as before")
+        XCTAssertTrue(controller.isConnectionInUse, "the analysis it sent hasn't come back")
+        await settleMainActor()
+        XCTAssertTrue(controller.isConnectionInUse)
+
+        pending?.resume(returning: "stale result")
+        await settleMainActor()
+        XCTAssertFalse(controller.isConnectionInUse)
+        XCTAssertTrue(h.results.isEmpty)
+        XCTAssertTrue(h.errors.isEmpty)
+        XCTAssertEqual(h.statuses, [.starting, .recording, .analyzing, .idle])
+
+        // 2) Late error after Esc.
+        pending = nil
+        controller.shortcutPressed()
+        await settleMainActor()
+        controller.shortcutReleased()
+        await settleMainActor()
+        XCTAssertTrue(controller.cancel())
+        XCTAssertTrue(controller.isConnectionInUse)
+        pending?.resume(throwing: StubError.lateError)
+        await settleMainActor()
+        XCTAssertFalse(controller.isConnectionInUse)
+        XCTAssertTrue(h.results.isEmpty)
+        XCTAssertTrue(h.errors.isEmpty)
+    }
+
+    func testASupersededAnalysisKeepsTheConnectionInUseUntilItComesBack() async {
+        let h = Harness()
+        var firstPending: CheckedContinuation<String, Error>?
+        var callIndex = 0
+        h.analyzeImpl = { _, _, _ in
+            callIndex += 1
+            if callIndex == 1 {
+                return try await withCheckedThrowingContinuation { continuation in
+                    firstPending = continuation
+                }
+            }
+            return "second result"
+        }
+        let controller = h.makeController(isEnabled: true)
+
+        controller.shortcutPressed(prompt: "first")
+        await settleMainActor()
+        controller.shortcutReleased()
+        await settleMainActor()
+        XCTAssertEqual(controller.status, .analyzing)
+
+        controller.shortcutPressed(prompt: "second")
+        await settleMainActor()
+        controller.shortcutReleased()
+        await settleMainActor()
+        XCTAssertEqual(h.results, ["second result"])
+        XCTAssertEqual(controller.status, .idle)
+        XCTAssertTrue(controller.isConnectionInUse, "the first clip's analysis is still out")
+
+        firstPending?.resume(returning: "first late result")
+        await settleMainActor()
+        XCTAssertFalse(controller.isConnectionInUse)
+        XCTAssertEqual(h.results, ["second result"])
+        XCTAssertTrue(h.errors.isEmpty)
+    }
+
+    func testTheConnectionIsFreeOnceAClipEndsWithoutAnAnalysisOut() async {
+        let h = Harness()
+        let controller = h.makeController(isEnabled: true)
+
+        // A quick tap: released while the capture starts.
+        controller.shortcutPressed()
+        XCTAssertTrue(controller.isConnectionInUse)
+        controller.shortcutReleased()
+        XCTAssertFalse(controller.isConnectionInUse)
+        await settleMainActor()
+        XCTAssertFalse(controller.isConnectionInUse)
+
+        // Esc while recording.
+        controller.shortcutPressed()
+        await settleMainActor()
+        XCTAssertTrue(controller.cancel())
+        XCTAssertFalse(controller.isConnectionInUse)
+        controller.shortcutReleased()
+
+        // Consent withdrawn while recording.
+        controller.shortcutPressed()
+        await settleMainActor()
+        controller.isEnabled = false
+        XCTAssertFalse(controller.isConnectionInUse)
+        controller.shortcutReleased()
+        controller.isEnabled = true
+
+        // The capture fails, then the analysis fails, then one succeeds.
+        h.finishImpl = { throw StubError.finishFailed }
+        controller.shortcutPressed()
+        await settleMainActor()
+        controller.shortcutReleased()
+        await settleMainActor()
+        XCTAssertFalse(controller.isConnectionInUse)
+
+        h.finishImpl = { (frames: [Data([0x09])], audioWAV: Data([0x0A])) }
+        h.analyzeImpl = { _, _, _ in throw StubError.analyzeFailed }
+        controller.shortcutPressed()
+        await settleMainActor()
+        controller.shortcutReleased()
+        await settleMainActor()
+        XCTAssertFalse(controller.isConnectionInUse)
+
+        h.analyzeImpl = { _, _, _ in "fine" }
+        controller.shortcutPressed()
+        await settleMainActor()
+        controller.shortcutReleased()
+        await settleMainActor()
+        XCTAssertFalse(controller.isConnectionInUse)
+        XCTAssertEqual(h.results, ["fine"])
+        XCTAssertEqual(h.errors as? [StubError], [.finishFailed, .analyzeFailed])
+    }
+
+    // MARK: What a clip is bound to at its press
+
+    func testEachClipIsSentWithWhatWasBoundAtItsPress() async {
+        let h = Harness()
+        h.bindImpl = { "account 1" }
+        let controller = h.makeBoundController()
+
+        controller.shortcutPressed()
+        await settleMainActor()
+        XCTAssertEqual(controller.status, .recording)
+        XCTAssertEqual(h.bindCount, 1)
+
+        // The account changes while the key is held: this clip still carries the one of its press.
+        h.bindImpl = { "account 2" }
+        controller.shortcutPressed() // key repeat
+        controller.shortcutReleased()
+        await settleMainActor()
+        XCTAssertEqual(h.bindCount, 1, "bound once per press")
+        XCTAssertEqual(h.analyzedTokens, ["account 1"])
+        XCTAssertEqual(h.results, ["clip summary"])
+
+        controller.shortcutPressed()
+        await settleMainActor()
+        controller.shortcutReleased()
+        await settleMainActor()
+        XCTAssertEqual(h.analyzedTokens, ["account 1", "account 2"])
+        XCTAssertFalse(controller.isConnectionInUse)
+    }
+
+    func testARefusedPressCapturesNothingAndLeavesARunningAnalysisAlone() async {
+        let h = Harness()
+        h.bindImpl = { throw StubError.bindRefused }
+        let controller = h.makeBoundController()
+
+        // Nothing running: refused, nothing captured, nothing shown as started.
+        controller.shortcutPressed()
+        controller.shortcutPressed() // key repeat
+        await settleMainActor()
+        XCTAssertEqual(h.bindCount, 1)
+        XCTAssertEqual(h.errors as? [StubError], [.bindRefused])
+        XCTAssertEqual(h.startCount, 0)
+        XCTAssertTrue(h.statuses.isEmpty)
+        XCTAssertEqual(controller.status, .idle)
+        XCTAssertFalse(controller.isConnectionInUse)
+        controller.shortcutReleased()
+        await settleMainActor()
+        XCTAssertEqual(h.finishCount, 0)
+        XCTAssertTrue(h.analyzeCalls.isEmpty)
+
+        // A clip analyzing when the next press is refused goes on and is delivered.
+        var pending: CheckedContinuation<String, Error>?
+        h.analyzeImpl = { _, _, _ in
+            try await withCheckedThrowingContinuation { continuation in
+                pending = continuation
+            }
+        }
+        h.bindImpl = { "account 1" }
+        controller.shortcutPressed()
+        await settleMainActor()
+        controller.shortcutReleased()
+        await settleMainActor()
+        XCTAssertEqual(controller.status, .analyzing)
+
+        h.bindImpl = { throw StubError.bindRefused }
+        controller.shortcutPressed()
+        await settleMainActor()
+        XCTAssertEqual(h.errors as? [StubError], [.bindRefused, .bindRefused])
+        XCTAssertEqual(h.startCount, 1)
+        XCTAssertEqual(controller.status, .analyzing)
+        XCTAssertTrue(controller.isConnectionInUse)
+        controller.shortcutReleased()
+
+        pending?.resume(returning: "first clip")
+        await settleMainActor()
+        XCTAssertEqual(h.results, ["first clip"])
+        XCTAssertEqual(h.analyzedTokens, ["account 1"])
+        XCTAssertEqual(controller.status, .idle)
+        XCTAssertFalse(controller.isConnectionInUse)
     }
 }

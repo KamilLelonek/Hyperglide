@@ -1,4 +1,5 @@
 import AppKit
+import os
 import SwiftUI
 import XCTest
 import GlideCore
@@ -329,6 +330,138 @@ final class SettingsWindowTests: XCTestCase {
                                "Esc should invoke onDone exactly once at compact=\(compact) lang=\(testCase.lang)")
             }
         }
+    }
+
+    /// 05: in a provider's details the sidebar footer says "Manual save", "Unsaved changes" after an edit, and
+    /// never "Autosave"; outside the details "Autosave" is back. Real controller and window, isolated settings,
+    /// in-memory keys, a local provider with stubbed test and list. The footer is read from the sidebar column
+    /// only: the details body repeats the manual-save words, so a wrong footer can't pass on that copy.
+    func testSidebarFooterShowsManualSaveOnlyInProviderDetails() async throws {
+        APIKeyStore.shared.usesKeychain = false
+        let cases: [(lang: InterfaceLanguage, auto: String, manual: String, unsaved: String, done: String)] = [
+            (.polish, "Autozapis", "Zapis ręczny", "Niezapisane zmiany", "Gotowe"),
+            (.english, "Autosave", "Manual save", "Unsaved changes", "Done"),
+        ]
+        for c in cases {
+            for (compact, size) in [(false, SettingsWindowController.defaultContentSize), (true, NSSize(width: 700, height: 600))] {
+                XCTAssertEqual(size.width < SettingsView.compactWidth, compact)
+                let place = "lang=\(c.lang) compact=\(compact)"
+                let settings = AppSettings(defaults: makeDefaults(), preferredLanguages: ["en-US"])
+                settings.interfaceLanguage = c.lang
+                settings.activateAI(model: "sonnet")
+                settings.setRememberedModel("llama3", for: "ollama")
+                let keys = APIKeyStore(storage: InMemoryAPIKeyStorage(), allowsEnvironment: false, environment: { [:] },
+                                       address: { [weak settings] in settings?.keyAddress(for: $0) })
+                let calls = OSAllocatedUnfairLock(initialState: 0)
+                let providerState = UIProviderSetupState(
+                    testConnection: { _ in
+                        calls.withLock { $0 += 1 }
+                        return ModelConnectionTest(ok: true, firstTokenMs: 1, totalMs: 2, message: "stub")
+                    },
+                    listProviderModels: { _, _ in
+                        calls.withLock { $0 += 1 }
+                        return ["llama3"]
+                    }
+                )
+                let controller = SettingsWindowController(
+                    settings: settings,
+                    claudeStatus: { ClaudeStatus(cliPath: "/usr/local/bin/claude", version: "1.0.0", loggedIn: true) },
+                    permissions: MockSettingsPermissions(),
+                    shortcuts: ShortcutCenter(settings: settings, registrar: MockSettingsRegistrar()),
+                    keys: keys,
+                    codexStatusProvider: { nil },
+                    makeProviderState: { providerState },
+                    autosavesFrame: false
+                )
+                let window = controller.windowForTesting
+                window.alphaValue = 0
+                window.ignoresMouseEvents = true
+                window.setContentSize(size)
+                defer {
+                    controller.forceCloseForTesting()
+                    AccessibleTexts.enable(false)
+                    AppLocalization.shared.resetToSystem()
+                }
+                AccessibleTexts.enable(true)
+
+                func expectFooter(_ expected: String, _ step: String, line: UInt = #line) async throws {
+                    let (all, footer) = try await settledTexts(in: window,
+                                                               sidebarWidth: SettingsSidebarView.width(compact: compact))
+                    let where_ = "\(place) \(step): footer=\(footer)"
+                    XCTAssertTrue(footer.contains(c.done), "sidebar column not found, \(where_)", line: line)
+                    XCTAssertTrue(footer.contains(expected), "expected '\(expected)', \(where_)", line: line)
+                    for other in [c.auto, c.manual, c.unsaved] where other != expected {
+                        XCTAssertFalse(footer.contains(other), "unexpected '\(other)', \(where_)", line: line)
+                    }
+                    if expected != c.auto {
+                        XCTAssertFalse(all.contains(c.auto), "'\(c.auto)' in provider details, \(place) \(step)", line: line)
+                    }
+                }
+
+                // AI hub, no provider open: the general status.
+                XCTAssertNil(controller.inspectedAIProviderID)
+                try await expectFooter(c.auto, "hub")
+
+                controller.navigateToAI(.provider("ollama"))
+                XCTAssertEqual(controller.inspectedAIProviderID, "ollama")
+                XCTAssertFalse(controller.hasUnsavedAIDraft)
+                try await expectFooter(c.manual, "clean details")
+
+                controller.aiCenterForTesting.providerState.customModel = "qwen3.5-custom"
+                XCTAssertTrue(controller.hasUnsavedAIDraft)
+                try await expectFooter(c.unsaved, "edited details")
+
+                // Leaving the details (discarding the edit) brings autosave back.
+                controller.selectSection(.behavior)
+                XCTAssertEqual(controller.pendingAIDiscardAction, .switchSection(.behavior))
+                controller.aiCenterForTesting.confirmDiscard()
+                XCTAssertEqual(controller.selectedSection, .behavior)
+                try await expectFooter(c.auto, "behavior after discard")
+
+                // Nothing saved, tested or listed.
+                XCTAssertEqual(calls.withLock { $0 }, 0, place)
+                XCTAssertEqual(settings.model, "sonnet", place)
+                XCTAssertEqual(settings.lastModel(for: .ollama), "llama3", place)
+                XCTAssertNil(settings.providerBaseURLs["ollama"], place)
+            }
+        }
+    }
+
+    /// Everything VoiceOver reads in the window, and the labels of the elements that lie in the sidebar column
+    /// (left of `sidebarWidth`). Elements without a frame are skipped, so a broken lookup finds no footer at all.
+    private func settledTexts(in window: NSWindow, sidebarWidth: CGFloat) async throws -> (all: [String], sidebar: [String]) {
+        window.contentView?.layoutSubtreeIfNeeded()
+        _ = AccessibleTexts.all(in: window) // The first read makes SwiftUI build the tree.
+        try await Task.sleep(for: .milliseconds(80))
+        window.contentView?.layoutSubtreeIfNeeded()
+        _ = AccessibleTexts.all(in: window)
+        try await Task.sleep(for: .milliseconds(40))
+
+        guard let content = window.contentView else { return ([], []) }
+        var sidebar: [String] = []
+        var seen = Set<ObjectIdentifier>()
+        func visit(_ object: NSObject) {
+            guard seen.insert(ObjectIdentifier(object)).inserted else { return }
+            func read(_ name: String) -> Any? {
+                object.responds(to: NSSelectorFromString(name)) ? object.value(forKey: name) : nil
+            }
+            if let screenFrame = (read("accessibilityFrame") as? NSValue)?.rectValue,
+               screenFrame.width > 0, screenFrame.height > 0 {
+                let frame = window.convertFromScreen(screenFrame)
+                if frame.minX >= -1, frame.maxX <= sidebarWidth + 1 {
+                    for key in ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"] {
+                        let value = read(key)
+                        if let text = value as? String ?? (value as? NSAttributedString)?.string, !text.isEmpty {
+                            sidebar.append(text)
+                        }
+                    }
+                }
+            }
+            (read("accessibilityChildren") as? [Any])?.compactMap { $0 as? NSObject }.forEach(visit)
+            if let view = object as? NSView { view.subviews.forEach(visit) }
+        }
+        visit(content)
+        return (AccessibleTexts.all(in: window), sidebar)
     }
 
     private func findAccessibilityButtons(titled title: String, in window: NSWindow) -> [NSObject] {

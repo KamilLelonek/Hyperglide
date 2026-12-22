@@ -39,18 +39,61 @@ public enum CodexMedia {
         try await analyze(prompt: prompt, frames: frames, audioWAV: audioWAV, effort: effort, launcher: CodexTransport.launcher)
     }
 
+    // MARK: The account a clip belongs to
+
+    /// The Codex account a clip was started under (`accountBinding`): it is sent to that account only, and its
+    /// description is returned only while that account is still the confirmed one. No account data, only the
+    /// tracker's revision.
+    public struct AccountBinding: Sendable, Equatable {
+        public let revision: UInt64
+    }
+
+    /// The account a clip may be bound to under `snapshot`, without any request: nil unless `account/read`
+    /// confirmed a ChatGPT account and Codex said whose it is (the first one read, the same or another known
+    /// one). Not read yet, signed out, another kind of account, an account that ended or one Codex couldn't
+    /// name: nil.
+    public static func accountBinding(_ snapshot: CodexAccountTracker.Snapshot) -> AccountBinding? {
+        guard snapshot.status == .chatGPT, snapshot.accountRevision > 0 else { return nil }
+        switch snapshot.continuity {
+        case .first, .same, .changed: return AccountBinding(revision: snapshot.accountRevision)
+        case .notRead, .uncertain: return nil
+        }
+    }
+
+    /// `accountBinding` for the shared tracker now. Read at the moment a clip starts.
+    public static func currentAccountBinding() -> AccountBinding? {
+        accountBinding(CodexAccountTracker.shared.snapshot)
+    }
+
+    /// As `analyze(prompt:frames:audioWAV:effort:)`, for a clip bound to `account` when it started. Fails with
+    /// `accountChanged` before anything is sent when Codex is (or turns out to be) signed in with another
+    /// account, none, or one it can't confirm; with `accountChangedDuringTurn` when that is learned while
+    /// the clip was out: its description is never returned.
+    public static func analyze(prompt: String, frames: [Data], audioWAV: Data, effort: String,
+                               account: AccountBinding) async throws -> String {
+        try await analyze(prompt: prompt, frames: frames, audioWAV: audioWAV, effort: effort, account: account,
+                          launcher: CodexTransport.launcher)
+    }
+
     static func analyze(prompt: String, frames: [Data], audioWAV: Data, effort: String = defaultEffort,
-                        launcher: CodexLauncher,
+                        account: AccountBinding? = nil,
+                        launcher: CodexLauncher, tracker: CodexAccountTracker = .shared,
                         idleTimeout: Duration = .seconds(90), totalTimeout: Duration = .seconds(300)) async throws -> String {
         let level = effort.trimmingCharacters(in: .whitespacesAndNewlines)
         let request = CodexTurnRequest(model: model, baseInstructions: instructions,
                                        input: try input(prompt: prompt, frames: frames, audioWAV: audioWAV),
                                        effort: level.isEmpty ? defaultEffort : level,
-                                       idleTimeout: idleTimeout, totalTimeout: totalTimeout)
+                                       idleTimeout: idleTimeout, totalTimeout: totalTimeout,
+                                       // Checked by the transport before `thread/start` and again before `turn/start`.
+                                       expectedAccountRevision: account?.revision)
+        // An account that already changed since the clip started gets no process at all.
+        if let account, accountBinding(tracker.snapshot) != account { throw CodexFailure.accountChanged }
         var reply = ""
-        try await CodexTransport.runTurn(request, launcher: launcher) { event in
+        try await CodexTransport.runTurn(request, launcher: launcher, tracker: tracker) { event in
             if case let .text(text) = event { reply += text }
         }
+        // A description that comes back after the account changed, ended or became uncertain belongs to nobody.
+        if let account, accountBinding(tracker.snapshot) != account { throw CodexFailure.accountChangedDuringTurn }
         let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw CodexFailure.emptyReply }
         return trimmed

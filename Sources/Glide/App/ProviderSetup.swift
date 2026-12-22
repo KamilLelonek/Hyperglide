@@ -7,6 +7,12 @@ extension ModelPreset {
     var usesSavedKey: Bool { backend == .anthropicAPI || backend == .openAI }
 }
 
+extension ModelMenuSection {
+    /// Codex without a confirmed ChatGPT session (`AppSettings.modelMenuSections`): no model to pick, the view offers
+    /// "Check account" instead and runs that check itself.
+    var offersCodexAccountCheck: Bool { id == ModelPreset.codex.id && choices.isEmpty }
+}
+
 /// What the user can do right away about a key that keeps the selected provider from working.
 enum APIKeyRepair: Equatable {
     case enterKey
@@ -28,6 +34,22 @@ enum APIKeyRepair: Equatable {
     }
 }
 
+/// What a startup hint about the selected local server stands for (`AppSettings.automaticLocalServerCheck`):
+/// a late answer may set the hint only while this is unchanged. Holds no key, only its revision.
+struct LocalServerCheck: Equatable {
+    let connection: ConnectionIdentity
+    let model: String
+}
+
+/// Why a provider is on the list of connections and in both bars' menus (`AppSettings.connectionEvidence`),
+/// strongest first. `previouslyUsed` says nothing about whether it works.
+enum ProviderEvidence: Equatable {
+    case active
+    case configured
+    case detected
+    case previouslyUsed
+}
+
 /// Provider state shared by Settings, onboarding, the command bar's menu and the setup hint:
 /// which API providers are usable right now, and what the selected one still needs.
 @MainActor
@@ -44,9 +66,10 @@ extension AppSettings {
         return setupProblem(preset, model: ModelChoice.apiModel(for: model), keys: keys, menubarHint: menubarHint)
     }
 
-    /// The step that fixes `apiSetupProblem` when the key is the problem; nil when it isn't.
-    func apiKeyRepair(keys: APIKeyStore) -> APIKeyRepair? {
-        guard let preset = apiPreset, preset.usesSavedKey, !needsBaseURL(preset) else { return nil }
+    /// The step that fixes `apiSetupProblem` when the key is the problem; nil when it isn't. `preset`: another
+    /// service than the active one (a model picked but not ready).
+    func apiKeyRepair(keys: APIKeyStore, for preset: ModelPreset? = nil) -> APIKeyRepair? {
+        guard let preset = preset ?? apiPreset, preset.usesSavedKey, !needsBaseURL(preset) else { return nil }
         switch keys.status(for: preset.id, address: keyAddress(for: preset)) {
         case .unreadable: return .retryRead
         case .otherAddress: return .enterKey
@@ -57,13 +80,25 @@ extension AppSettings {
 
     /// `providerSetupProblem` with the state of the key for the provider's address: one the Keychain won't
     /// give, or saved for another address, stops the provider even when its server takes requests without a key.
-    private func setupProblem(_ preset: ModelPreset, model: String, keys: APIKeyStore, menubarHint: Bool) -> String? {
+    func setupProblem(_ preset: ModelPreset, model: String, keys: APIKeyStore, menubarHint: Bool) -> String? {
         if preset.usesSavedKey, !needsBaseURL(preset),
            let problem = APIKeyAccessError(keys.status(for: preset.id, address: keyAddress(for: preset)),
                                            provider: keyProviderName(preset)) {
             return problem.errorDescription
         }
         let hasKey = requiresAPIKey(preset) && keys.hasKey(for: preset.id, address: keyAddress(for: preset))
+        return providerSetupProblem(preset, model: model, hasKey: hasKey, menubarHint: menubarHint)
+    }
+
+    /// The same check for a draft, with the state its key will have once saved (`UIProviderSetupState.draftKeyStatus`)
+    /// instead of the Keychain's. Only for providers whose requests carry a saved key.
+    func setupProblem(_ preset: ModelPreset, model: String, draftKeyStatus status: APIKeyStatus,
+                      menubarHint: Bool) -> String? {
+        if preset.usesSavedKey, !needsBaseURL(preset),
+           let problem = APIKeyAccessError(status, provider: keyProviderName(preset)) {
+            return problem.errorDescription
+        }
+        let hasKey = requiresAPIKey(preset) && (status == .present || status == .environment)
         return providerSetupProblem(preset, model: model, hasKey: hasKey, menubarHint: menubarHint)
     }
 
@@ -82,6 +117,17 @@ extension AppSettings {
     func requestKey(for preset: ModelPreset, keys: APIKeyStore) throws -> String {
         guard preset.usesSavedKey, let address = keyAddress(for: preset) else { return "" }
         return try keys.requestKey(for: preset.id, address: address, provider: keyProviderName(preset))
+    }
+
+    /// The selected local server (Ollama, LM Studio) Glide may list by itself for the startup hint: only at the
+    /// preset's built-in address. nil for an address the user entered (even another port on this Mac, or the
+    /// built-in one typed in), which is listed only on request, for another provider and while AI isn't active.
+    func automaticLocalServerCheck(keys: APIKeyStore) -> LocalServerCheck? {
+        guard isAIActivated, let preset = apiPreset, preset.isLocal,
+              (providerBaseURLs[preset.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let connection = agentSettings(keys: keys).connection
+        else { return nil }
+        return LocalServerCheck(connection: connection, model: model)
     }
 
     /// The address the provider's key is for: where its requests go. nil until a generic preset has one.
@@ -130,55 +176,91 @@ extension AppSettings {
         return setupProblem(preset, model: ModelChoice.apiModel(for: trimmed), keys: keys, menubarHint: true)
     }
 
-    /// The command bar's model menu: Claude Code's models, then one section per API provider that is
-    /// usable with its suggested models (at most 5), the model last used with it and the selected one.
-    /// Usable = a key is saved, or none is needed and the provider was used before (so an Ollama nobody
-    /// installed doesn't show up). Codex also shows up once its CLI is installed (it needs no key, only the
-    /// ChatGPT sign-in), so it can be picked without a visit to Settings. The selected model always appears,
-    /// even if its provider isn't set up.
+    /// The command bar's model menu (both bars), from the same evidence as the list of connections
+    /// (`connectionEvidence`): Claude Code's models, then one section per API provider with its suggested models
+    /// (at most 5), the model last used with it and the selected one; none (never an empty model id) for a provider
+    /// with no model yet. The active provider always appears; a hidden one doesn't. A provider only remembered from 0.5.1 says so in its title ("Used earlier, unchecked").
     ///
-    /// - Parameter codexInstalled: nil = look for the `codex` binary (files only, never a command).
-    func modelMenuSections(keys: APIKeyStore, codexInstalled: Bool? = nil) -> [ModelMenuSection] {
-        var claude = ModelChoice.claude
-        if isAIActivated, apiPreset == nil, !claude.contains(where: { $0.id == model }) { claude.append(ModelChoice.named(model)) }
-        var sections = [ModelMenuSection(id: Self.claudeProviderID, title: "Claude Code", choices: claude)]
+    /// Codex offers its models only with a confirmed ChatGPT session, whatever its evidence: otherwise its section stays,
+    /// with no choices (`offersCodexAccountCheck`), and an undetermined status says "Account not checked" in the title.
+    ///
+    /// - Parameters:
+    ///   - codexInstalled: nil = `cliInstallCheck` (files only, never a command).
+    ///   - codexStatus: nil = `CodexAccountTracker.shared`'s last status (no request).
+    func modelMenuSections(keys: APIKeyStore, codexInstalled: Bool? = nil,
+                           codexStatus: (() -> CodexAccountStatus?)? = nil) -> [ModelMenuSection] {
+        var sections: [ModelMenuSection] = []
+        if let evidence = connectionEvidence(for: Self.claudeProviderID, keys: keys) {
+            var claude = ModelChoice.claude
+            if usesClaudeCode, !claude.contains(where: { $0.id == model }) { claude.append(ModelChoice.named(model)) }
+            sections.append(ModelMenuSection(id: Self.claudeProviderID, title: Self.menuTitle("Claude Code", evidence),
+                                             choices: claude, evidence: evidence))
+        }
         for preset in ModelPreset.all where preset.backend != .claudeCode {
-            let selected = isAIActivated && apiPreset?.id == preset.id
-            let installed = preset.backend == .codex && !hasUsed(preset) && (codexInstalled ?? Self.codexLooksInstalled())
-            let wanted = requiresAPIKey(preset) || hasUsed(preset) || installed
-            guard selected || (wanted && isProviderUsable(preset, keys: keys)) else { continue }
-            let extra = [ModelChoice.apiID(preset: preset, model: lastModel(for: preset))] + (selected ? [model] : [])
-            let choices = ModelChoice.choices(for: preset, including: extra)
-            guard !choices.isEmpty else { continue }
-            sections.append(ModelMenuSection(id: preset.id, title: preset.localizedTitle, choices: choices))
+            guard let evidence = connectionEvidence(for: preset.id, keys: keys, codexInstalled: codexInstalled) else { continue }
+            let extra = [ModelChoice.apiID(preset: preset, model: lastModel(for: preset))] + (evidence == .active ? [model] : [])
+            // A provider without suggested models (LM Studio, custom servers) keeps its section with no choices
+            // until a model is saved for it: the menu lists the same providers as the list of connections.
+            var choices = ModelChoice.choices(for: preset, including: extra)
+            var title = Self.menuTitle(preset.localizedTitle, evidence)
+            if preset.backend == .codex {
+                let status = (codexStatus ?? { CodexAccountTracker.shared.snapshot.status })()
+                if status != .chatGPT { choices = [] }
+                if status == nil || status == .unavailable, evidence != .previouslyUsed {
+                    title += " · " + L10n.tr("codex.status.not_checked")
+                }
+            }
+            sections.append(ModelMenuSection(id: preset.id, title: title, choices: choices, evidence: evidence))
         }
         return sections
     }
 
-    /// Whether a provider has local evidence (prior use, saved/unreadable/env key, custom URL, or local CLI)
-    /// without probing networks or spawning CLI processes.
-    func hasLocalConnectionEvidence(for providerID: String, keys: APIKeyStore,
-                                    claudeReady: Bool, codexInstalled: Bool) -> Bool {
-        if providerID == Self.claudeProviderID {
-            return providerModels[Self.claudeProviderID] != nil || claudeReady
-        }
-        guard let preset = ModelPreset.preset(id: providerID) else { return false }
-        if hasUsed(preset) { return true }
-        if preset.usesSavedKey, keys.status(for: preset.id, address: keyAddress(for: preset)) != .absent {
-            return true
-        }
-        if preset.allowsCustomBaseURL,
-           !(providerBaseURLs[preset.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return true
-        }
-        if preset.backend == .codex && codexInstalled { return true }
-        return false
+    private static func menuTitle(_ name: String, _ evidence: ProviderEvidence) -> String {
+        evidence == .previouslyUsed ? "\(name) · \(L10n.tr("provider.status.used_unchecked"))" : name
     }
 
-    /// Whether the Codex CLI sits at one of its usual install paths. On the main thread `locate` only checks
-    /// files (it asks a login shell only off the main thread), so building the menu never runs a command.
-    static func codexLooksInstalled() -> Bool {
+    /// Why a provider belongs on the list of connections and in both bars' menus, from local state only (never a
+    /// server, never a CLI process): the strongest of active, configured (saved or activated, a key, an address of
+    /// the user's), detected (its CLI's files, `cliInstallCheck`) and previously used (a
+    /// model remembered from 0.5.1, with no sign it works). nil = no reason, a hidden inactive provider or an
+    /// unknown id. Detection runs only when nothing stronger answers.
+    ///
+    /// - Parameter codexInstalled: nil = `cliInstallCheck`.
+    func connectionEvidence(for providerID: String, keys: APIKeyStore, codexInstalled: Bool? = nil) -> ProviderEvidence? {
+        guard Self.isKnownProvider(providerID) else { return nil }
+        if isActiveProvider(providerID) { return .active }
+        guard !hiddenProviders.contains(providerID) else { return nil }
+        let preset = ModelPreset.preset(id: providerID)
+        if isConfigured(providerID, preset: preset, keys: keys) { return .configured }
+        let detected: Bool
+        switch preset?.backend {
+        case nil: detected = cliInstallCheck(Self.claudeProviderID)
+        case .codex?: detected = codexInstalled ?? cliInstallCheck(providerID)
+        case .openCode?: detected = cliInstallCheck(providerID)
+        default: detected = false
+        }
+        if detected { return .detected }
+        return previouslyUsedProviders.contains(providerID) ? .previouslyUsed : nil
+    }
+
+    /// Saved or activated, a key in any state but absent, or an address (Claude Code: a path) the user entered.
+    private func isConfigured(_ providerID: String, preset: ModelPreset?, keys: APIKeyStore) -> Bool {
+        if savedProviders.contains(providerID) { return true }
+        guard let preset else { return !claudePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if preset.usesSavedKey, keys.status(for: preset.id, address: keyAddress(for: preset)) != .absent { return true }
+        return preset.allowsCustomBaseURL
+            && !(providerBaseURLs[preset.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Whether a provider's CLI sits at one of its usual install paths (`claude`, `codex`, `opencode`). On the
+    /// main thread the locators only check files, so this never runs a command.
+    static func cliLooksInstalled(_ providerID: String) -> Bool {
         dispatchPrecondition(condition: .onQueue(.main))
-        return CodexAppServer.locate() != nil
+        switch providerID {
+        case claudeProviderID: return ClaudeCLI.cachedOrWellKnown(override: "") != nil
+        case ModelPreset.codex.id: return CodexAppServer.locate() != nil
+        case ModelPreset.opencode.id: return OpenCodeCLI.locate() != nil
+        default: return false
+        }
     }
 }

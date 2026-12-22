@@ -109,9 +109,24 @@ public final class AgentController: ActionExecutorDelegate {
     private var needsRestart = false
     /// The settings the current CLI process was launched with (nil if unknown).
     private var launchSettings: AgentSettings?
-    /// The task's instruction, while its first message is the only one sent: if the session refuses that because
-    /// the account changed, the user gets the text back. It is never sent to the new account by itself.
+    /// The user's words in the newest message handed to the session: if it refuses them because the account changed,
+    /// the user gets the text back. They are never sent to the new account by themselves.
     private var returnableInstruction: String?
+    /// The connection there was when the task started, the one its instruction was meant for.
+    private var taskConnection: ConnectionIdentity?
+    /// What the UI still shows of the conversation was said on `connection`; nil once there is nothing. `isForeign`: that
+    /// account is gone, or its process is and nothing proves whose the next one will be, whatever the identity says.
+    private var shown: (connection: ConnectionIdentity?, isForeign: Bool)?
+    /// The last task's instruction, when it ended with an error before that was sent, and the connection it was meant
+    /// for. `isProven`: a later change of account would be noticed. `mayReturn`: they haven't been given back yet and
+    /// weren't seen meant for an account that is gone; they come back to the user at most once (`mayRepeatWhatIsShown`).
+    private var lastUnsent: (text: String, connection: ConnectionIdentity?, isProven: Bool, mayReturn: Bool)?
+    /// How often the session's process ended by itself.
+    private var processLosses = 0
+    /// The executor still holds the last batch's results for "keep going" (the step limit).
+    private var keepsFeedback = false
+    /// The commands of a request that needed no model are running: the model's connection has no part in it.
+    private var runsInstantly = false
 
     /// The connection a running task was started with; its key and address must not change until it ends.
     public var connectionInUse: ConnectionIdentity? { phase.isBusy ? launchSettings?.connection : nil }
@@ -150,6 +165,11 @@ public final class AgentController: ActionExecutorDelegate {
     /// The reasoning level the selected model really runs with, for `perf` (Codex models have their own). nil: the
     /// settings' effort. The app sets it.
     public var effectiveEffort: @MainActor () -> String? = { nil }
+    /// Whether the model may be used now, besides an activated AI; synchronous, no I/O. Asked after local and instant
+    /// commands, again right before a task's first message, and before any process is launched (prewarm, a new
+    /// conversation, a settings change). A running task is not asked again. The app sets it, e.g. while the account of
+    /// a model picked a moment ago is still being checked.
+    public var mayStartAI: @MainActor (AgentSettings) -> Bool = { _ in true }
     /// Times each request. Tests replace it.
     var perf: PerfTrace = .shared
     /// Finds the CLI off the main thread, login shell included, so the session's next launch finds
@@ -169,15 +189,16 @@ public final class AgentController: ActionExecutorDelegate {
         self.settings = settings
         executor.delegate = self
         session.eventHandler = { [weak self] event in self?.handle(event) }
-        session.terminationHandler = { [weak self] stderrTail in self?.sessionTerminated(stderrTail) }
+        session.terminationHandler = { [weak self] _ in self?.sessionTerminated() }
     }
 
     // MARK: Public API
 
     /// Spawns the CLI ahead of the first task (costs no tokens).
     public func prewarm() {
-        guard settings().aiActivated else { return }
-        guard !session.isRunning else { return }
+        guard modelMayStart(settings()) else { return }
+        // Never under a running task: one whose process just died must not go on in a new one.
+        guard !phase.isBusy, !session.isRunning else { return }
         do {
             try startPrewarmed()
         } catch ClaudeSessionError.cliNotFound {
@@ -189,6 +210,7 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     private func startPrewarmed() throws {
+        shown?.isForeign = true // Said to a process that is gone; the new one can't tell any more.
         try session.start()
         resetConversation()
         launchSettings = settings()
@@ -214,6 +236,7 @@ public final class AgentController: ActionExecutorDelegate {
         executor.cancelAll()
         // Results and skip notes of the stopped batch must not reach the next task's first screen.
         _ = executor.takeFeedback()
+        executor.taskEnded()
         executor.isPaused = false
         batchFailure = nil
         clearSteer()
@@ -230,20 +253,27 @@ public final class AgentController: ActionExecutorDelegate {
         perf.finishAgent(.stopped)
     }
 
-    /// Stops and continues with a fresh CLI process (pre-warmed when possible).
+    /// Stops and continues with a fresh CLI process (pre-warmed when possible), or none while the model may not start.
     public func newConversation() {
         stop()
-        do {
-            try session.restart(config: nil)
-            launchSettings = settings()
-        } catch {
+        var restarted = false
+        if modelMayStart(settings()) {
+            do {
+                try session.restart(config: nil)
+                launchSettings = settings()
+                restarted = true
+            } catch {
+                agentLog.info("Restart failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        if !restarted {
             // Never keep the old conversation alive by accident; the next task launches anew.
             session.shutdown()
             launchSettings = nil
-            agentLog.info("Restart failed: \(error.localizedDescription, privacy: .public)")
         }
         resetConversation()
         needsRestart = false
+        shown = nil
     }
 
     /// The user grabbed the mouse/keyboard. Everything queued or still streaming was planned for the
@@ -276,6 +306,10 @@ public final class AgentController: ActionExecutorDelegate {
     public func userResumed() {
         guard phase == .paused else { return }
         executor.isPaused = false
+        guard !runsInstantly else {
+            finishTask() // Its commands were dropped, and the model's conversation is about something else.
+            return
+        }
         guard !taskAwaitsCLI else {
             phase = .starting // The first message goes out once the CLI is found.
             return
@@ -308,6 +342,16 @@ public final class AgentController: ActionExecutorDelegate {
         }
         needsRestart = false
         guard session.isRunning else { return } // The next start() reads the new configuration.
+        // The new conversation can't tell any more that the account changed during this one.
+        if session.accountMayHaveChanged {
+            shown?.isForeign = true
+            lastUnsent?.isProven = false
+            if session.accountHasChanged { lastUnsent?.mayReturn = false } // Seen meant for an account that is gone.
+        }
+        guard modelMayStart(current) else {
+            needsRestart = true // Nothing is launched for a model that may not start; the next task restarts.
+            return
+        }
         do {
             try session.restart(config: nil)
             launchSettings = current
@@ -322,21 +366,33 @@ public final class AgentController: ActionExecutorDelegate {
     // MARK: ActionExecutorDelegate
 
     public func executorWillPerform(_ action: Action, description: String) {
+        // The last moment before the effect, after any wait: unknown effects are always blocked.
+        guard !refuseIfBlocked(action) else { return } // That cancelled the queue, this action included.
+        guard !stopIfConnectionChanged() else { return }
         ui.agentActivity(description)
     }
 
     public func executorDidFail(_ action: Action, error: String) {
+        if ConsentGuard.isConsentStop(error) {
+            instantRunFailed = false
+            stop()
+            ui.agentSaid(error)
+            return
+        }
         instantRunFailed = true
         // The executor drops the rest of the batch; the model hears about it through
         // `executor.takeFeedback()` in the next <screen>, and this turn's `done` doesn't count.
         if BatchDrop.failureDropsRest(action), batchFailure == nil {
             batchFailure = (action.shortDescription, error)
         }
-        let what = action.uiActivityDescription
+        let what = action.uiDescriptionWithoutText
         ui.agentActivity(L10n.format("agent.activity.failed", what.prefix(1).lowercased() + what.dropFirst(), error))
     }
 
     public func executorNeedsConfirmation(_ message: String) async -> Bool {
+        guard phase.isBusy else { return false } // The task ended as the question came up.
+        // Unknown effects are always blocked, before and after waiting for the user's answer.
+        guard !refuseIfBlocked(.confirm(message)) else { return false }
         let gen = generation
         if phase != .confirming { phaseBeforeConfirm = phase }
         phase = .confirming
@@ -350,11 +406,15 @@ public final class AgentController: ActionExecutorDelegate {
             ui.agentSaid(L10n.tr("agent.confirm.stopped"))
             return false
         }
+        guard !refuseIfBlocked(.confirm(message)) else { return false }
+        // The answer was about a step the earlier account's model asked for.
+        guard !stopIfConnectionChanged() else { return false }
         phase = restored
         return true
     }
 
     public func executorDidSay(_ text: String) {
+        guard phase.isBusy else { return } // The task ended just before the reply's turn came.
         saidEarly = false
         ui.agentSaid(text)
         perf.mark(.firstVisibleSay)
@@ -377,23 +437,42 @@ public final class AgentController: ActionExecutorDelegate {
         phaseBeforeConfirm = nil
         executor.isPaused = false
         instantRunFailed = false
-        // Ends any dropping left from a task that ended on a failure, so these commands run.
+        runsInstantly = true
+        // Ends any dropping left from a task that ended on a failure, so these commands run. From here on the
+        // feedback is about this request alone: if a command fails, that is all the model hears of it.
         _ = executor.takeFeedback()
+        keepsFeedback = false
         ui.agentTaskStarted(instruction)
         phase = .acting
+        var openedApp: String?
         for action in actions {
-            if let question = RiskGate.question(for: action, screen: screenForGate, openedApp: nil) {
+            if let question = RiskGate.question(for: action, screen: screenForGate, openedApp: openedApp) {
                 executor.enqueue(.confirm(question))
             }
-            executor.enqueue(action)
+            if case let .open(target) = action {
+                openedApp = target
+            }
+            executor.enqueueInstant(action)
         }
         // "again" repeats a scroll, and nothing else.
         let scrollLines: Int? = actions.allSatisfy({ if case .scroll = $0 { return true } else { return false } })
             ? actions.last.flatMap { if case let .scroll(_, _, dy) = $0 { return dy } else { return nil } } : nil
+        let connection = settings().connection
+        let accountHadChanged = session.accountHasChanged
+        let losses = processLosses
         Task { [weak self, executor] in
             await executor.drain()
             guard let self, gen == self.generation else { return }
-            if self.instantRunFailed {
+            if self.instantRunFailed, actions.contains(where: { $0.effectDecision.isBlocked }) {
+                // Unknown effects never fall back to the model.
+                self.refuseBlockedAction()
+            } else if self.instantRunFailed,
+               !ConnectionIdentity.continues(connection, self.settings().connection)
+                || (self.session.accountHasChanged && !accountHadChanged) || self.processLosses != losses {
+                // The request was made for the connection there was then: the user decides about this one.
+                self.unsentTaskInstruction = instruction
+                self.endTaskAfterConnectionChange()
+            } else if self.instantRunFailed {
                 agentLog.info("Instant command failed; asking the model")
                 // The failure (and anything it made the executor skip) reaches the model as feedback.
                 self.startTask(instruction, allowInstant: false)
@@ -412,20 +491,21 @@ public final class AgentController: ActionExecutorDelegate {
                                                   frontIsSelf: frontmostIsSelf(), lastScroll: lastInstantScroll)
             perf.end(parse)
             if let actions {
+                if actions.contains(where: { $0.effectDecision.isBlocked }) {
+                    // Unknown effects are refused whole, before anything runs, and never handed to the model instead.
+                    ui.agentTaskStarted(instruction)
+                    refuseBlockedAction()
+                    return
+                }
                 runInstant(actions, instruction: instruction)
                 return
             }
         }
         lastInstantScroll = nil // "again" after a model task is not about the old scroll.
+        runsInstantly = false
         let current = settings()
-        guard current.aiActivated else {
-            if phase != .idle {
-                phase = .idle
-                ui.agentActivity(nil)
-            }
-            _ = executor.takeFeedback()
-            ui.agentNeedsAISetup(for: instruction)
-            perf.finishAgent(.refused)
+        guard modelMayStart(current) else {
+            refuseModelRequest(instruction)
             return
         }
         generation += 1
@@ -440,11 +520,17 @@ public final class AgentController: ActionExecutorDelegate {
         executor.isPaused = false
         unsentTaskInstruction = instruction
         returnableInstruction = nil
+        lastUnsent = nil
+        taskConnection = current.connection
+        if shownIsForeign(to: current.connection) {
+            shown = nil
+            ui.agentConnectionChanged(unsent: nil)
+        }
         ui.agentTaskStarted(instruction)
 
         phase = session.isRunning ? .thinking : .starting
         do {
-            try launchForTask(settings())
+            try launchForTask(current)
         } catch ClaudeSessionError.cliNotFound {
             // Not at any of the usual install locations. A login shell may know where it is, but that
             // lookup never runs on the main thread: the first message goes out once it's done.
@@ -471,7 +557,8 @@ public final class AgentController: ActionExecutorDelegate {
         let stale = lastActivity.map { Date().timeIntervalSince($0) > Self.staleConversationInterval } ?? false
         // Unknown launch settings: nothing says the running conversation was held with this connection.
         let launchedDifferently = launchSettings.map { !Self.sameLaunchSettings($0, current) } ?? true
-        if wasRunning && (needsRestart || stale || launchedDifferently || conversationIsTooLong || session.accountMayHaveChanged) {
+        if wasRunning && (needsRestart || stale || launchedDifferently || conversationIsTooLong
+                          || session.accountMayHaveChanged) {
             try session.restart(config: nil)
             resetConversation()
         } else {
@@ -481,6 +568,149 @@ public final class AgentController: ActionExecutorDelegate {
         needsRestart = false
         launchSettings = current
         lastTaskHitStepLimit = false
+        keepsFeedback = false // The same conversation goes on and may hear it; a new one has dropped it.
+    }
+
+    // MARK: Unknown effect safety
+
+    /// Ends the attempt if `action` has a blocked (`.unknown`) effect. Without a task under way, it is cancelled
+    /// without a word.
+    private func refuseIfBlocked(_ action: Action) -> Bool {
+        guard action.effectDecision.isBlocked else { return false }
+        // No command text in the log: it can carry typed text or a URL.
+        agentLog.info("Blocked an action with an unknown effect; ending the attempt")
+        if phase.isBusy { refuseBlockedAction() } else { stop() }
+        return true
+    }
+
+    /// Ends the attempt for a blocked (`.unknown`) action without falling back to the model or replaying anything.
+    private func refuseBlockedAction() {
+        instantRunFailed = false
+        stop()
+        ui.agentSaid(L10n.tr("agent.error.invalid_commands"))
+    }
+
+    // MARK: A model that may not start
+
+    private func modelMayStart(_ current: AgentSettings) -> Bool {
+        current.aiActivated && mayStartAI(current)
+    }
+
+    /// Nothing of a request was sent because the model may not start. `agentNeedsAISetup` comes before the phase leaves a
+    /// request under way, so its end can't read as done; the app keeps the words. What another connection said goes.
+    private func refuseModelRequest(_ instruction: String) {
+        if phase.isBusy {
+            generation += 1
+            cancelLook()
+            dropSayPreview()
+            executor.cancelAll()
+            executor.taskEnded()
+            executor.isPaused = false
+            clearSteer()
+            unsentTaskInstruction = nil
+            returnableInstruction = nil
+            taskAwaitsCLI = false
+            phaseBeforeConfirm = nil
+        }
+        _ = executor.takeFeedback()
+        let connection = settings().connection
+        if shownIsForeign(to: connection) || unsentIsForeign(to: connection) {
+            shown = nil
+            lastUnsent = nil
+            ui.agentConnectionChanged(unsent: nil)
+        }
+        ui.agentNeedsAISetup(for: instruction)
+        if phase != .idle {
+            phase = .idle
+            ui.agentActivity(nil)
+        }
+        perf.finishAgent(.refused)
+    }
+
+    // MARK: A connection that changes
+
+    /// Whether what the UI shows was said on another connection than `connection`, or may have been: without the process
+    /// it was said to, nothing tells.
+    private func shownIsForeign(to connection: ConnectionIdentity?) -> Bool {
+        guard let shown else { return false }
+        return shown.isForeign || !session.isRunning || session.accountMayHaveChanged
+            || !ConnectionIdentity.continues(shown.connection, connection)
+    }
+
+    /// The same for an instruction that was never sent to anyone.
+    private func unsentIsForeign(to connection: ConnectionIdentity?) -> Bool {
+        guard let lastUnsent else { return false }
+        return !lastUnsent.isProven || session.accountMayHaveChanged || !ConnectionIdentity.continues(lastUnsent.connection, connection)
+    }
+
+    /// Whether `now` is an account told apart from `earlier`'s: not the first one read (0 → 1), another service or key.
+    private static func isAnotherAccount(_ earlier: ConnectionIdentity?, _ now: ConnectionIdentity?) -> Bool {
+        guard let earlier, let now, earlier.provider == now.provider else { return false }
+        return earlier.accountRevision > 0 && earlier.accountRevision != now.accountRevision
+    }
+
+    /// Asked before an instruction the UI still shows is sent again as it is ("Try again"). false: it went to, or was
+    /// meant for, a connection that is gone or may be. The UI has then been told to drop the conversation; only words
+    /// that had never been sent come back (`agentInstructionNotSent`), once, for the user to send on their own, and
+    /// never when they were meant for an account known to be another one than there is now. true does not let the
+    /// repeat past anything: it goes through `submit`, local and instant commands, and `mayStartAI` like new words.
+    public func mayRepeatWhatIsShown() -> Bool {
+        let connection = settings().connection
+        guard !phase.isBusy, shownIsForeign(to: connection) || unsentIsForeign(to: connection) else { return true }
+        shown = nil
+        let unsent = lastUnsent.flatMap {
+            $0.mayReturn && !session.accountHasChanged && !Self.isAnotherAccount($0.connection, connection) ? $0.text : nil
+        }
+        lastUnsent = nil
+        ui.agentConnectionChanged(unsent: unsent)
+        if let unsent { ui.agentInstructionNotSent(unsent) }
+        return false
+    }
+
+    /// Whether the running conversation was launched with another connection than there is now. A different service
+    /// picked during a task isn't one: the task keeps its own, and the next one uses the new.
+    ///
+    /// - Parameter beforeSending: something is about to be added to the conversation, which takes more than no sign of
+    ///   a change: without any way to tell the account, nothing may follow the first message.
+    private func connectionHasChanged(beforeSending: Bool) -> Bool {
+        guard !runsInstantly, let launched = launchSettings else { return false }
+        if beforeSending ? session.accountMayHaveChanged : session.accountHasChanged { return true }
+        guard let before = launched.connection, var now = settings().connection else {
+            return launched.connection != settings().connection
+        }
+        guard now.provider == before.provider else { return false }
+        // The session knows better: reading an account that can't be identified raises the revision by itself.
+        now.accountRevision = before.accountRevision
+        return !ConnectionIdentity.continues(before, now)
+    }
+
+    /// Ends the running task if its connection changed. Returns whether it did.
+    private func stopIfConnectionChanged(beforeSending: Bool = false) -> Bool {
+        guard phase.isBusy, connectionHasChanged(beforeSending: beforeSending) else { return false }
+        agentLog.info("The task's connection changed; ending the task")
+        endTaskAfterConnectionChange()
+        return true
+    }
+
+    /// The task can't go on: its conversation belongs to a connection that is gone. Drops everything that came from it
+    /// (the session's history, replies on their way, commands not run yet, what the UI shows) and gives the user back
+    /// the words that were never sent, to send again if they want to.
+    ///
+    /// - Parameter saysSo: `message` tells the user that the connection changed, so that Try again is their decision
+    ///   about the current one. Not when the process just died.
+    private func endTaskAfterConnectionChange(_ message: String = ConnectionIdentity.changedMessage, refused: String? = nil,
+                                              saysSo: Bool = true) {
+        let unsent = unsentTaskInstruction ?? pendingSteer ?? refused
+        session.shutdown()
+        launchSettings = nil
+        needsRestart = false
+        shown = nil
+        ui.agentConnectionChanged(unsent: unsent)
+        endTaskWithError(message)
+        resetConversation()
+        screenForGate = nil
+        lastUnsent = unsent.map { (text: $0, connection: settings().connection, isProven: saysSo, mayReturn: false) }
+        if let unsent { ui.agentInstructionNotSent(unsent) }
     }
 
     /// Checked between tasks, where switching to a fresh (pre-warmed) process costs nothing.
@@ -509,7 +739,7 @@ public final class AgentController: ActionExecutorDelegate {
     private func cliResolved(found: Bool) {
         guard taskAwaitsCLI else {
             // A prewarm: launch now unless something else already did.
-            guard found, !phase.isBusy, !session.isRunning else { return }
+            guard found, !phase.isBusy, !session.isRunning, modelMayStart(settings()) else { return }
             do {
                 try startPrewarmed()
             } catch {
@@ -518,10 +748,19 @@ public final class AgentController: ActionExecutorDelegate {
             return
         }
         taskAwaitsCLI = false
-        guard phase.isBusy, unsentTaskInstruction != nil else { return }
+        guard phase.isBusy, let instruction = unsentTaskInstruction else { return }
+        let current = settings()
+        guard ConnectionIdentity.continues(taskConnection, current.connection) else {
+            endTaskAfterConnectionChange() // Another service was picked while the task waited for this one.
+            return
+        }
+        guard modelMayStart(current) else {
+            refuseModelRequest(instruction) // Nothing is launched for it either.
+            return
+        }
         do {
             guard found else { throw ClaudeSessionError.cliNotFound }
-            try launchForTask(settings())
+            try launchForTask(current)
         } catch {
             fail(with: error)
             return
@@ -585,6 +824,13 @@ public final class AgentController: ActionExecutorDelegate {
         if phase == .paused { executor.isPaused = false }
         phaseBeforeConfirm = nil
         generation += 1
+        if runsInstantly {
+            // There is no model task to steer: whatever conversation is open is an earlier one, maybe with a
+            // connection that isn't used any more. The new words are a request of their own.
+            executor.taskEnded()
+            startTask(instruction)
+            return
+        }
         let gen = generation
         stepCount = 0
         formatRetries = 0
@@ -781,10 +1027,17 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     private func send(_ outgoing: Outgoing, observation: ScreenObservation, perceptionMs: Int, settleMs: Int? = nil) {
+        // Looking at the screen took a while, and this is the last moment before it is shared.
+        guard !stopIfConnectionChanged(beforeSending: true) else { return }
         let text: String
         switch outgoing {
         case .task:
             guard let instruction = unsentTaskInstruction else { return }
+            // Nothing has gone out yet: the model may have stopped being ready while the screen was read.
+            guard modelMayStart(settings()) else {
+                refuseModelRequest(instruction)
+                return
+            }
             lastScreenFingerprint = ScreenFingerprint.of(observation)
             let screen = screenText(observation, feedback: executor.takeFeedback(), forceFull: true)
             text = TurnMessage.task(instruction, observation: screen)
@@ -821,6 +1074,9 @@ public final class AgentController: ActionExecutorDelegate {
 
         do {
             try session.send(text: text, imageJPEG: observation.screenshotJPEG, priority: nil)
+        } catch ClaudeSessionError.accountChanged {
+            endTaskAfterConnectionChange()
+            return
         } catch {
             screenLists.reset() // The model never got this screen.
             fail(with: error)
@@ -835,11 +1091,12 @@ public final class AgentController: ActionExecutorDelegate {
             returnableInstruction = unsentTaskInstruction
             unsentTaskInstruction = nil
         case .steer:
-            returnableInstruction = nil
+            returnableInstruction = pendingSteer
             pendingSteer = nil
         case .continuation, .formatReminder:
             returnableInstruction = nil
         }
+        shown = (launchSettings?.connection, false)
         parser.reset()
         turn = TurnState(sentAt: ContinuousClock.now, perceptionMs: perceptionMs, settleMs: settleMs)
         let running = launchSettings ?? settings()
@@ -918,6 +1175,16 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     private func handle(_ event: ClaudeEvent) {
+        // A reply to what the earlier account was sent: neither its text nor its commands count any more. (A failure
+        // says itself what happened.)
+        switch event {
+        case .textDelta, .messageStop, .assistant(text: _, synthetic: false): // The stop completes the last line.
+            if acceptingStream, stopIfConnectionChanged() { return }
+        case let .result(result) where !result.isError:
+            if acceptingStream, stopIfConnectionChanged() { return }
+        default:
+            break
+        }
         switch event {
         case .messageStart:
             guard acceptingStream else { return }
@@ -1003,6 +1270,8 @@ public final class AgentController: ActionExecutorDelegate {
                 openSay = ("", false) // Complete: the executor says it next.
                 result = parsed
             }
+            // Block unknown effects before anything else (a `done` before it, a failed or refused line, the risk gate).
+            if case let .action(action) = result, refuseIfBlocked(action) { return }
             if let closedBy = turn.closedBy {
                 turn.ignoredAfterEnd += 1
                 agentLog.info("Ignored a line after \(closedBy, privacy: .public)")
@@ -1112,7 +1381,15 @@ public final class AgentController: ActionExecutorDelegate {
             dropOpenSay()
             parser.reset()
         } else {
+            let tailGeneration = generation
             process(parser.finishStream())
+            if generation != tailGeneration {
+                // A blocked action (`refuseBlockedAction`): its stop took this turn for one still running
+                // and counted it as interrupted. This is its result: nothing more of it counts.
+                outstandingTurns -= 1
+                ignoredTurns = max(0, ignoredTurns - 1)
+                return
+            }
         }
         outstandingTurns -= 1
         let finished = turn
@@ -1122,10 +1399,13 @@ public final class AgentController: ActionExecutorDelegate {
         // result isn't flagged as one.
         let onlyCLINotice = !(finished.syntheticText ?? "").isEmpty && !finished.hadValidOutput && finished.invalid.isEmpty
         if result.isError || onlyCLINotice {
-            let unsent = result.terminalReason == TurnResult.connectionChangedReason ? returnableInstruction : nil
-            if result.terminalReason == TurnResult.connectionChangedReason { needsRestart = true }
+            if result.endedWithTheConnection {
+                let refused = result.terminalReason == TurnResult.connectionLostReason ? nil : returnableInstruction
+                endTaskAfterConnectionChange(result.text ?? ConnectionIdentity.changedMessage, refused: refused,
+                                             saysSo: result.terminalReason != TurnResult.connectionUnavailableReason)
+                return
+            }
             failTurn(result, syntheticText: finished.syntheticText)
-            if let unsent { ui.agentInstructionNotSent(unsent) }
             return
         }
 
@@ -1286,6 +1566,8 @@ public final class AgentController: ActionExecutorDelegate {
     /// "keep going" continues the same work).
     private func finishTask(keepFeedback: Bool = false) {
         if !keepFeedback { _ = executor.takeFeedback() }
+        executor.taskEnded()
+        keepsFeedback = keepFeedback
         executor.isPaused = false
         phase = .idle
         ui.agentActivity(nil)
@@ -1298,7 +1580,8 @@ public final class AgentController: ActionExecutorDelegate {
         let synthetic = syntheticText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         // An API model (HTTPModelSession): its message names the provider and what to fix. Provider details
         // in it ("requested 140123 tokens", "authorization") must not turn it into a Claude Code sign-in error.
-        if result.terminalReason == TurnResult.modelAPIErrorReason || result.terminalReason == TurnResult.connectionChangedReason {
+        if result.terminalReason == TurnResult.modelAPIErrorReason
+            || result.terminalReason == TurnResult.dataRetentionRefusalReason {
             let text = (result.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             endTaskWithError(text.isEmpty ? (synthetic.isEmpty ? L10n.tr("agent.error.generic_model") : synthetic) : text)
             return
@@ -1334,8 +1617,12 @@ public final class AgentController: ActionExecutorDelegate {
         dropSayPreview()
         executor.cancelAll()
         _ = executor.takeFeedback()
+        executor.taskEnded()
         executor.isPaused = false
         clearSteer()
+        lastUnsent = unsentTaskInstruction.map {
+            (text: $0, connection: taskConnection, isProven: session.isRunning, mayReturn: true)
+        }
         unsentTaskInstruction = nil
         returnableInstruction = nil
         taskAwaitsCLI = false
@@ -1346,15 +1633,17 @@ public final class AgentController: ActionExecutorDelegate {
         perf.finishAgent(.error)
     }
 
-    private func sessionTerminated(_ stderrTail: String?) {
+    /// The process is gone, and the conversation and the proof of its account with it. What is on show goes when the
+    /// next task starts, or at once with a running one. What the process wrote to stderr isn't shown: it can quote that
+    /// conversation.
+    private func sessionTerminated() {
+        processLosses += 1
         resetConversation()
         launchSettings = nil
-        guard phase.isBusy else { return }
-        var message = L10n.tr("agent.error.claude_exited")
-        if let tail = stderrTail?.trimmingCharacters(in: .whitespacesAndNewlines), !tail.isEmpty {
-            message += " " + String(tail.suffix(400))
-        }
-        endTaskWithError(message)
+        shown?.isForeign = true
+        lastUnsent?.isProven = false
+        guard phase.isBusy, !runsInstantly else { return } // Commands without the model don't need it.
+        endTaskAfterConnectionChange(L10n.tr("agent.error.claude_exited"), saysSo: false)
     }
 
     // MARK: Helpers
@@ -1362,6 +1651,11 @@ public final class AgentController: ActionExecutorDelegate {
     /// Forget the turn counters of the previous CLI process (after a restart or exit). Callers only
     /// do this while no task is mid-flight (it is ending, or a new one is starting).
     private func resetConversation() {
+        if keepsFeedback {
+            // Results of the conversation that ended: a new one must not hear them.
+            _ = executor.takeFeedback()
+            keepsFeedback = false
+        }
         screenLists.reset()
         nextScreenInFull = false
         conversationTurns = 0

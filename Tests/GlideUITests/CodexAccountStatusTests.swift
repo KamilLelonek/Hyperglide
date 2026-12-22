@@ -124,6 +124,56 @@ final class CodexAccountStatusTests: XCTestCase {
         check.answer(.failure(CancellationError()))
     }
 
+    /// Another window or the CLI ended or replaced the account (`CodexAccountTracker.endAccount`, a sign-out):
+    /// "Signed in" goes, and a check that read ChatGPT before the change brings back neither it nor the model
+    /// list, whether the notice arrives before or after the late answer.
+    func testAnEndedAccountClearsTheConfirmationAndAnEarlierCheckDoesNotRestoreIt() async {
+        let check = FakeCheck()
+        var known: CodexAccountStatus? = .chatGPT
+        let model = makeModel(check, known: { known })
+        XCTAssertEqual(model.display, .status(.chatGPT))
+        known = nil
+        NotificationCenter.default.post(name: CodexAccountTracker.didChange, object: nil)
+        await wait("ended while idle") { model.display == .notChecked }
+
+        known = .chatGPT
+        NotificationCenter.default.post(name: CodexAccountTracker.didChange, object: nil)
+        await wait("known again") { model.display == .status(.chatGPT) }
+        model.perform(.check)
+        await wait("check to cancel") { check.pending == 1 }
+        known = nil
+        NotificationCenter.default.post(name: CodexAccountTracker.didChange, object: nil)
+        model.perform(.cancel)
+        await wait("a cancellation goes back to no account") { model.display == .notChecked }
+        check.answer(.failure(CancellationError()))
+
+        // The tracker changes before the late answer; its notice is posted only after it, in any order.
+        let changes: [(CodexAccountStatus?, CodexAccountDisplay)] = [(.signedOut, .status(.signedOut)), (nil, .notChecked)]
+        for (late, shown) in changes {
+            known = .chatGPT
+            NotificationCenter.default.post(name: CodexAccountTracker.didChange, object: nil)
+            await wait("ChatGPT known") { model.display == .status(.chatGPT) }
+            model.perform(.checkAgain)
+            await wait("check read before the change") { check.pending == 1 }
+            known = late
+            check.answer(.success(.chatGPT))
+            NotificationCenter.default.post(name: CodexAccountTracker.didChange, object: nil)
+            await wait("late answer handled") { check.pending == 0 && !model.display.isBusy }
+            XCTAssertEqual(model.display, shown, "\(String(describing: late))")
+            XCTAssertEqual(model.signInsCompleted, 0, "an answer about the account gone loads nothing")
+        }
+
+        model.perform(.check)
+        await wait("check after the change") { check.pending == 1 }
+        // The check's own read confirms the new account in the tracker before it returns.
+        known = .chatGPT
+        check.answer(.success(.chatGPT))
+        NotificationCenter.default.post(name: CodexAccountTracker.didChange, object: nil)
+        await wait("fresh result") { model.display == .status(.chatGPT) }
+        XCTAssertEqual(model.signInsCompleted, 1, "the check's own confirmation still counts")
+        XCTAssertEqual(check.refreshes, [false, true, true, false])
+    }
+
     func testAPanelDrawnInTestsNeverStartsTheRealCheck() {
         let check = FakeCheck()
         let model = CodexAccountStatusModel(check: { try await check.run($0) }, knownStatus: { nil })
@@ -223,6 +273,90 @@ final class CodexAccountStatusTests: XCTestCase {
         await wait("automatic again") { check.pending == 1 }
         XCTAssertEqual(check.refreshes, [false, false, false])
         check.answer(.failure(CancellationError()))
+    }
+
+    // MARK: Loading the model list
+
+    /// `signInsCompleted` is what the view's `models.load()` follows: one more for every check of its own
+    /// that confirms ChatGPT, even when ChatGPT was already shown.
+    func testEveryOwnCheckThatConfirmsChatGPTLoadsTheModelsOnce() async {
+        let check = FakeCheck()
+        let model = makeModel(check, known: { .chatGPT })
+        XCTAssertEqual(model.signInsCompleted, 0, "a status learned elsewhere isn't this panel's check")
+        show(model)
+        await wait("check") { check.pending == 1 }
+        XCTAssertEqual(model.signInsCompleted, 0, "nothing is confirmed yet")
+        check.answer(.success(.chatGPT))
+        await wait("result") { model.display == .status(.chatGPT) }
+        XCTAssertEqual(model.signInsCompleted, 1)
+
+        var expected = 1
+        for action in [CodexAccountAction.checkAgain, .check] {
+            model.perform(action)
+            XCTAssertEqual(model.display, .checking)
+            await wait("\(action)") { check.pending == 1 }
+            check.answer(.success(.chatGPT))
+            await wait("result") { model.display == .status(.chatGPT) }
+            expected += 1
+            XCTAssertEqual(model.signInsCompleted, expected, "\(action)")
+        }
+        model.setWindowOpen(false)
+        model.setWindowOpen(true)
+        await wait("next visit") { check.pending == 1 }
+        check.answer(.success(.chatGPT))
+        await wait("result") { model.display == .status(.chatGPT) }
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(model.signInsCompleted, 4, "exactly once per check")
+        XCTAssertEqual(check.refreshes, [false, true, false, false])
+    }
+
+    func testOtherAccountsForeignStatusesAndCancelledOrLateChecksLoadNothing() async {
+        let check = FakeCheck()
+        var known: CodexAccountStatus?
+        let model = makeModel(check, known: { known })
+        show(model)
+        await wait("check") { check.pending == 1 }
+        check.answer(.success(.signedOut))
+        await wait("result") { model.display == .status(.signedOut) }
+        for status in [CodexAccountStatus.apiKey, .otherAccount(.amazonBedrock), .unavailable] {
+            model.perform(.checkAgain)
+            await wait("check") { check.pending == 1 }
+            check.answer(.success(status))
+            await wait("result") { model.display == .status(status) }
+        }
+        XCTAssertEqual(model.signInsCompleted, 0, "not a ChatGPT account")
+
+        known = .chatGPT
+        NotificationCenter.default.post(name: CodexAccountTracker.didChange, object: nil)
+        await wait("learned elsewhere") { model.display == .status(.chatGPT) }
+        XCTAssertEqual(model.signInsCompleted, 0, "not this panel's check")
+
+        model.perform(.checkAgain)
+        await wait("check") { check.pending == 1 }
+        model.perform(.cancel)
+        check.answer(.success(.chatGPT))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(model.display, .status(.chatGPT))
+        XCTAssertEqual(model.signInsCompleted, 0, "a cancelled check's late answer")
+
+        model.perform(.check)
+        await wait("check") { check.pending == 1 }
+        model.setWindowOpen(false)
+        model.setWindowOpen(true)
+        await wait("newer check") { check.pending == 2 }
+        check.answer(.success(.chatGPT))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(model.display, .checking)
+        XCTAssertEqual(model.signInsCompleted, 0, "an interrupted check's late answer")
+        check.answer(.success(.signedOut))
+        await wait("newer result") { model.display == .status(.signedOut) }
+
+        model.perform(.check)
+        await wait("check") { check.pending == 1 }
+        check.answer(.failure(CancellationError()))
+        await wait("restored") { model.display == .status(.signedOut) }
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(model.signInsCompleted, 0, "a check that ended without a status")
     }
 
     /// Never put on screen: only says whether it is.

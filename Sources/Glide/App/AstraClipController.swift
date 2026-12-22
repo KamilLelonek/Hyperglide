@@ -21,6 +21,10 @@ final class AstraClipController {
     typealias FinishCapture = @MainActor () async throws -> ClipData
     typealias CancelCapture = @MainActor () -> Void
     typealias AnalyzeClip = (_ prompt: String, _ frames: [Data], _ audioWAV: Data) async throws -> String
+    /// Called on every press before anything is captured: the analysis this clip will be sent with, bound to
+    /// what holds at the press (e.g. the account it may go to). Throwing refuses the press: nothing is
+    /// captured or sent, a clip already analyzing goes on, and `onError` reports the error.
+    typealias BindAnalysis = @MainActor () throws -> AnalyzeClip
     typealias StatusHandler = @MainActor (Status) -> Void
     typealias ResultHandler = @MainActor (String) -> Void
     typealias ErrorHandler = @MainActor (Error) -> Void
@@ -70,11 +74,16 @@ final class AstraClipController {
     private(set) var status: Status = .idle
     private(set) var isKeyDown = false
 
+    /// Whether a clip holds the model connection: from the press until the analysis it sent has come back,
+    /// also once that clip was cancelled or superseded and `status` is already `.idle`. While this is true no
+    /// other model may be activated and the session clips use may not be changed.
+    var isConnectionInUse: Bool { phase != .idle || analysesInFlight > 0 }
+
     private let maxRecordingDuration: Duration
     private let startCapture: StartCapture
     private let finishCapture: FinishCapture
     private let cancelCapture: CancelCapture
-    private let analyze: AnalyzeClip
+    private let bindAnalysis: BindAnalysis
     private let onStatus: StatusHandler
     private let onResult: ResultHandler
     private let onError: ErrorHandler
@@ -82,11 +91,16 @@ final class AstraClipController {
     private var phase: Phase = .idle
     private var nextSessionID: UInt64 = 0
     private var activePrompt: String = ""
+    /// The analysis bound at the press of the session being recorded.
+    private var activeAnalyze: AnalyzeClip?
+    /// Calls of an analysis that have not returned yet, cancelled ones included.
+    private var analysesInFlight = 0
     private var startTask: Task<Void, Never>?
     private var maxDurationTask: Task<Void, Never>?
     private var finishAndAnalyzeTask: Task<Void, Never>?
 
-    init(
+    /// Every clip is sent with `analyze`.
+    convenience init(
         isEnabled: Bool = false,
         prompt: String = AstraClipController.defaultPrompt,
         maxRecordingDuration: Duration = AstraClipController.defaultMaxRecordingDuration,
@@ -98,13 +112,31 @@ final class AstraClipController {
         onResult: @escaping ResultHandler = { _ in },
         onError: @escaping ErrorHandler = { _ in }
     ) {
+        self.init(isEnabled: isEnabled, prompt: prompt, maxRecordingDuration: maxRecordingDuration,
+                  startCapture: startCapture, finishCapture: finishCapture, cancelCapture: cancelCapture,
+                  bindAnalysis: { analyze }, onStatus: onStatus, onResult: onResult, onError: onError)
+    }
+
+    /// Each clip is sent with the analysis `bindAnalysis` returns at its press.
+    init(
+        isEnabled: Bool = false,
+        prompt: String = AstraClipController.defaultPrompt,
+        maxRecordingDuration: Duration = AstraClipController.defaultMaxRecordingDuration,
+        startCapture: @escaping StartCapture,
+        finishCapture: @escaping FinishCapture,
+        cancelCapture: @escaping CancelCapture,
+        bindAnalysis: @escaping BindAnalysis,
+        onStatus: @escaping StatusHandler = { _ in },
+        onResult: @escaping ResultHandler = { _ in },
+        onError: @escaping ErrorHandler = { _ in }
+    ) {
         self.isEnabled = isEnabled
         self.prompt = prompt
         self.maxRecordingDuration = maxRecordingDuration
         self.startCapture = startCapture
         self.finishCapture = finishCapture
         self.cancelCapture = cancelCapture
-        self.analyze = analyze
+        self.bindAnalysis = bindAnalysis
         self.onStatus = onStatus
         self.onResult = onResult
         self.onError = onError
@@ -115,6 +147,15 @@ final class AstraClipController {
         guard isEnabled, !isKeyDown else { return }
         isKeyDown = true
 
+        // Bound before anything else: a refused press captures nothing and leaves a running analysis alone.
+        let boundAnalyze: AnalyzeClip
+        do {
+            boundAnalyze = try bindAnalysis()
+        } catch {
+            onError(error)
+            return
+        }
+
         // Supersede any in-flight finishing/analyzing session so its late result is ignored.
         if phase != .idle {
             invalidateSession(cancelCaptureIfNeeded: true)
@@ -122,6 +163,7 @@ final class AstraClipController {
 
         let sessionID = allocateSessionID()
         activePrompt = overridePrompt ?? prompt
+        activeAnalyze = boundAnalyze
         phase = .starting(sessionID: sessionID)
         setStatus(.starting)
 
@@ -219,6 +261,10 @@ final class AstraClipController {
         maxDurationTask?.cancel()
         maxDurationTask = nil
         let promptToUse = activePrompt
+        guard let analyzeToUse = activeAnalyze else {
+            invalidateSession(cancelCaptureIfNeeded: true)
+            return
+        }
 
         phase = .finishing(sessionID: sessionID)
         setStatus(.analyzing)
@@ -234,7 +280,7 @@ final class AstraClipController {
                 }
 
                 self.phase = .analyzing(sessionID: sessionID)
-                let result = try await self.analyze(promptToUse, clip.frames, clip.audioWAV)
+                let result = try await self.runAnalysis(analyzeToUse, promptToUse, clip)
                 guard !Task.isCancelled, self.phase == .analyzing(sessionID: sessionID) else {
                     return
                 }
@@ -252,6 +298,13 @@ final class AstraClipController {
                 self.failSession(error)
             }
         }
+    }
+
+    /// Counts the call as in flight until it returns, however the session ended meanwhile.
+    private func runAnalysis(_ analyze: AnalyzeClip, _ prompt: String, _ clip: ClipData) async throws -> String {
+        analysesInFlight += 1
+        defer { analysesInFlight -= 1 }
+        return try await analyze(prompt, clip.frames, clip.audioWAV)
     }
 
     private func invalidateSession(cancelCaptureIfNeeded: Bool) {
@@ -272,6 +325,7 @@ final class AstraClipController {
     }
 
     private func cancelAllTasks() {
+        activeAnalyze = nil
         startTask?.cancel()
         startTask = nil
         maxDurationTask?.cancel()

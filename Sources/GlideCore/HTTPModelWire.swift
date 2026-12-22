@@ -252,7 +252,7 @@ struct HTTPModelRequestPlan: Sendable {
     /// The model may spend output tokens on reasoning with this request: an OpenAI-compatible request with
     /// a reasoning effort other than "none" (or whose effort the server rejected, so the model reasons at its
     /// default), or an Anthropic-compatible one that leaves thinking on, can only lower the effort
-    /// (Claude Opus 5.5) or whose server rejected the "don't think" setting (Kimi coding models). Local
+    /// (Claude Opus 5.5, Sonnet 5.6, Opus 5.6) or whose server rejected the "don't think" setting (Kimi coding models). Local
     /// servers (Ollama, LM Studio, …) keep their limit: their context windows are small.
     var mayReason: Bool {
         switch config.backend {
@@ -491,12 +491,16 @@ enum HTTPModelWire {
 
     /// How to ask an Anthropic-compatible model not to think. Most models (DeepSeek-Flash, MiniMax, Claude
     /// Haiku 5.5) take `thinking: {type: "disabled"}`; Claude Sonnet 5.5 rejects that and uses
-    /// `between_tools`; Claude Opus 5.5 / Fable / Mythos can't turn thinking off, so the lowest effort is
-    /// requested instead. Unknown models that reject `disabled` are retried without it automatically.
-    /// Dotted ids (OpenRouter's `anthropic/claude-opus-5.5`) match like hyphenated ones.
+    /// `between_tools`; Claude Opus 5.5, Sonnet 5.6, Opus 5.6, Fable and Mythos can't turn thinking off, so
+    /// the lowest effort is requested instead. Unknown models that reject `disabled` are retried without it
+    /// automatically.
+    /// Dotted ids (OpenRouter's `anthropic/claude-opus-5.5`, `anthropic/claude-sonnet-5.6`) match like hyphenated ones.
     static func noThinkingSettings(model: String) -> (thinking: String?, effort: String?) {
         let id = model.lowercased().replacingOccurrences(of: ".", with: "-")
-        if id.contains("opus-5-5") || id.contains("fable") || id.contains("mythos") { return (nil, "low") }
+        if id.contains("opus-5-6") || id.contains("sonnet-5-6")
+            || id.contains("opus-5-5") || id.contains("fable") || id.contains("mythos") {
+            return (nil, "low")
+        }
         if id.contains("sonnet-5-5") { return ("between_tools", nil) }
         return ("disabled", nil)
     }
@@ -574,9 +578,13 @@ enum HTTPModelWire {
     }
 
     /// Model names in a list response: OpenAI / Anthropic `{"data":[{"id"}]}`, Ollama / Gemini
-    /// `{"models":[{"name"|"model"|"id"}]}`, or a bare array of objects or strings. Gemini's `models/` prefix
-    /// is dropped. nil when the body isn't a model list.
-    static func modelNames(inListBody data: Data) -> [String]? {
+    /// `{"models":[{"name"|"model"|"id"}]}`, or a bare array of objects or strings. The `models/` prefix is
+    /// dropped only from a list Gemini's own API (`listURL`) sent; any other server's ids (an Ollama
+    /// `models/coder:7b`, an LM Studio id) stay exactly as the server gave them, since they go back to it.
+    /// nil when the body isn't a model list.
+    static func modelNames(inListBody data: Data, listURL: URL) -> [String]? {
+        let dropsResourcePrefix = HTTPModelConfig.normalizedHost(listURL)
+            == HTTPModelConfig.normalizedHost(ModelPreset.gemini.baseURL)
         guard let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
         let entries: [Any]
         if let object = json as? [String: Any] {
@@ -597,7 +605,7 @@ enum HTTPModelWire {
                 raw = nil
             }
             guard var name = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
-            if name.hasPrefix("models/") { name.removeFirst("models/".count) }
+            if dropsResourcePrefix, name.hasPrefix("models/") { name.removeFirst("models/".count) }
             return name.isEmpty ? nil : name
         }
     }
@@ -1004,9 +1012,18 @@ enum HTTPModelTransport {
     /// allows, but only while no visible text has been emitted: after that a line may already have run. Nor
     /// once the reply was reported finished: the session has already ended the turn (an empty reply), and
     /// a failure reading the last bytes after that must not send a second, billed request.
-    /// - Parameter sleep: Waits before a retry (tests record the waits instead).
+    /// - Parameters:
+    ///   - sleep: Waits before a retry (tests record the waits instead).
+    ///   - beforeSending: Called right before the request goes out, every time; an error keeps it from going out.
+    ///   - isExactReply: For a caller that accepts one exact reply and lets nothing go out unasked. The content is reported
+    ///     as it came, `<think>` markup included, and no redirect is followed (it would repeat the request without
+    ///     `beforeSending`). A second choice or reply, anything unreadable after the end and a reply over `replyLimit`
+    ///     are errors. The agent's turns never set it.
+    ///   - replyLimit: The most bytes read of a reply in one JSON body, and with `isExactReply` of any reply.
     static func run(_ initialPlan: HTTPModelRequestPlan, session: URLSession, retry: HTTPRetryPolicy = .standard,
                     sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+                    beforeSending: @Sendable () async throws -> Void = {},
+                    isExactReply: Bool = false, replyLimit: Int = HTTPModelTransport.replyLimit,
                     emit: (HTTPStreamEvent) -> Void) async throws {
         // Codex is a local process, not an HTTP API: same plan, same events, its own transport.
         if initialPlan.config.backend == .codex {
@@ -1026,12 +1043,14 @@ enum HTTPModelTransport {
             emit(event)
         }
         while true {
+            try await beforeSending()
             try Task.checkCancellation()
             let request = try HTTPModelWire.chatRequest(for: plan)
             var retryAfter: Duration?
             do {
                 do {
-                    try await send(request, plan: plan, session: session, retryAfter: &retryAfter, emit: forward)
+                    try await send(request, plan: plan, session: session, isExactReply: isExactReply, replyLimit: replyLimit,
+                                   retryAfter: &retryAfter, emit: forward)
                     return
                 } catch let error as URLError {
                     if error.code == .cancelled || Task.isCancelled { throw CancellationError() }
@@ -1065,8 +1084,9 @@ enum HTTPModelTransport {
     /// One attempt: sends `request` and reads the reply. A non-2xx answer is thrown as a failure (with its
     /// `Retry-After` in `retryAfter`).
     private static func send(_ request: URLRequest, plan: HTTPModelRequestPlan, session: URLSession,
-                             retryAfter: inout Duration?, emit: (HTTPStreamEvent) -> Void) async throws {
-        let (bytes, response) = try await session.bytes(for: request, delegate: HTTPRedirectGuard.shared)
+                             isExactReply: Bool, replyLimit: Int, retryAfter: inout Duration?, emit: (HTTPStreamEvent) -> Void) async throws {
+        let delegate: URLSessionTaskDelegate = isExactReply ? HTTPRedirectRefusal.shared : HTTPRedirectGuard.shared
+        let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
         guard let http = response as? HTTPURLResponse else { throw HTTPModelFailure.invalidResponse }
         if let failure = HTTPRedirectGuard.failure(for: http, request: request) { throw failure }
         guard (200..<300).contains(http.statusCode) else {
@@ -1075,57 +1095,94 @@ enum HTTPModelTransport {
             throw HTTPModelErrors.failure(status: http.statusCode, body: body)
         }
         let isJSON = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased().contains("json")
+        let exactLimit = isExactReply ? replyLimit : nil
         if plan.config.backend == .ollama {
-            try await readOllama(bytes, emit: emit)
+            try await readOllama(bytes, exactLimit: exactLimit, emit: emit)
         } else if plan.config.backend == .openAI {
             if isJSON {
-                try await readOpenAIJSON(bytes, emit: emit)
+                try await readOpenAIJSON(bytes, isExactReply: isExactReply, replyLimit: replyLimit, emit: emit)
             } else {
                 let holds = ThinkTagFilter.mayOpenUntagged(model: plan.config.model)
-                try await readOpenAISSE(bytes, thinkFilter: ThinkTagFilter(holdsUntaggedStart: holds), emit: emit)
+                let filter = isExactReply ? nil : ThinkTagFilter(holdsUntaggedStart: holds)
+                try await readOpenAISSE(bytes, thinkFilter: filter, exactLimit: exactLimit, emit: emit)
             }
         } else if isJSON {
-            try await readAnthropicJSON(bytes, emit: emit)
+            try await readAnthropicJSON(bytes, isExactReply: isExactReply, replyLimit: replyLimit, emit: emit)
         } else {
-            try await readAnthropicSSE(bytes, emit: emit)
+            try await readAnthropicSSE(bytes, exactLimit: exactLimit, emit: emit)
         }
     }
 
-    static func readBody(_ bytes: URLSession.AsyncBytes, limit: Int) async throws -> String {
+    /// The most bytes read of a reply in one JSON body.
+    static let replyLimit = 8 * 1024 * 1024
+
+    /// At most `limit` bytes. With `isExactReply` a longer body is an error, never a prefix.
+    static func readBody(_ bytes: URLSession.AsyncBytes, limit: Int, isExactReply: Bool = false) async throws -> String {
         var data = Data()
         for try await byte in bytes {
             data.append(byte)
-            if data.count >= limit { break }
+            if isExactReply {
+                guard data.count <= limit else { throw HTTPModelFailure.invalidResponse }
+            } else if data.count >= limit {
+                break
+            }
         }
         return String(decoding: data, as: UTF8.self)
     }
 
-    private static func readAnthropicSSE(_ bytes: URLSession.AsyncBytes, emit: (HTTPStreamEvent) -> Void) async throws {
+    /// The bytes of a streamed exact reply, counted; `limit` is nil for the agent's turns.
+    private struct ReplyBudget {
+        let limit: Int?
+        private var count = 0
+
+        init(limit: Int?) { self.limit = limit }
+
+        mutating func take() throws {
+            guard let limit else { return }
+            count += 1
+            guard count <= limit else { throw HTTPModelFailure.invalidResponse }
+        }
+    }
+
+    /// A line of an event stream that `SSEParser` would skip without a word: neither blank, a comment nor a known field.
+    private static func isOutsideSSE(_ line: String) -> Bool {
+        guard !line.allSatisfy(\.isWhitespace), !line.hasPrefix(":") else { return false }
+        return !["event", "data", "id", "retry"].contains(line.prefix { $0 != ":" })
+    }
+
+    private static func readAnthropicSSE(_ bytes: URLSession.AsyncBytes, exactLimit: Int?, emit: (HTTPStreamEvent) -> Void) async throws {
         var splitter = HTTPLineSplitter()
         var parser = SSEParser()
+        var budget = ReplyBudget(limit: exactLimit)
         var finished = false
+        var sawStopReason = false
         var strayJSON = ""
+        func deliver(_ message: SSEParser.Message) throws {
+            let isOver = finished || sawStopReason
+            let events = try AnthropicStreamDecoder.decode(message)
+            if exactLimit != nil, isOver, events.isEmpty, !message.data.isEmpty,
+               jsonObject(message.data)?["type"] as? String != "ping" { throw HTTPModelFailure.invalidResponse }
+            for event in events {
+                if event == .finished { finished = true }
+                if case .stopReason = event { sawStopReason = true }
+                emit(event)
+            }
+        }
         func handle(_ line: String) throws {
+            if exactLimit != nil, finished || sawStopReason, isOutsideSSE(line) { throw HTTPModelFailure.invalidResponse }
             if let message = parser.feed(line: line) {
-                for event in try AnthropicStreamDecoder.decode(message) {
-                    if event == .finished { finished = true }
-                    emit(event)
-                }
+                try deliver(message)
             } else if line.hasPrefix("{"), strayJSON.utf8.count < 64 * 1024 {
                 // Not SSE: some gateways answer a streaming request with a plain JSON error body.
                 strayJSON += line
             }
         }
         for try await byte in bytes {
+            try budget.take()
             if let line = splitter.push(byte) { try handle(line) }
         }
         if let line = splitter.finish() { try handle(line) }
-        if let message = parser.finish() {
-            for event in try AnthropicStreamDecoder.decode(message) {
-                if event == .finished { finished = true }
-                emit(event)
-            }
-        }
+        if let message = parser.finish() { try deliver(message) }
         if !finished {
             if let object = jsonObject(strayJSON), let failure = HTTPModelErrors.failure(json: object, status: nil) {
                 throw failure
@@ -1136,8 +1193,9 @@ enum HTTPModelTransport {
 
     /// A non-streaming JSON answer: an error body (sometimes sent with status 200) or a complete message
     /// from a server that ignored `stream: true`.
-    private static func readAnthropicJSON(_ bytes: URLSession.AsyncBytes, emit: (HTTPStreamEvent) -> Void) async throws {
-        let body = try await readBody(bytes, limit: 8 * 1024 * 1024)
+    private static func readAnthropicJSON(_ bytes: URLSession.AsyncBytes, isExactReply: Bool, replyLimit: Int,
+                                          emit: (HTTPStreamEvent) -> Void) async throws {
+        let body = try await readBody(bytes, limit: replyLimit, isExactReply: isExactReply)
         guard let object = jsonObject(body) else { throw HTTPModelFailure.invalidResponse }
         if let failure = HTTPModelErrors.failure(json: object, status: nil) { throw failure }
         guard let content = object["content"] as? [[String: Any]] else { throw HTTPModelFailure.invalidResponse }
@@ -1151,25 +1209,38 @@ enum HTTPModelTransport {
 
     /// OpenAI SSE: text from `choices[0].delta.content` until `data: [DONE]`. A stream that ends without
     /// `[DONE]` still counts as complete once a finish reason arrived (some servers omit it). Inline
-    /// `<think>` reasoning is removed by `thinkFilter`.
-    private static func readOpenAISSE(_ bytes: URLSession.AsyncBytes, thinkFilter: ThinkTagFilter,
+    /// `<think>` reasoning is removed by `thinkFilter`; without one the content stays as it came. What follows `[DONE]` is
+    /// ignored, but contradicts an exact reply (`exactLimit`).
+    private static func readOpenAISSE(_ bytes: URLSession.AsyncBytes, thinkFilter: ThinkTagFilter?, exactLimit: Int?,
                                       emit: (HTTPStreamEvent) -> Void) async throws {
         var splitter = HTTPLineSplitter()
         var parser = SSEParser()
         var filter = thinkFilter
+        var budget = ReplyBudget(limit: exactLimit)
         var finished = false
         var sawStopReason = false
         var strayJSON = ""
         func flushFilter() {
-            let rest = filter.finish()
+            let rest = filter?.finish() ?? ""
             if !rest.isEmpty { emit(.text(rest)) }
         }
         func deliver(_ message: SSEParser.Message) throws {
-            guard !finished else { return }
+            guard !finished else {
+                if exactLimit != nil { throw HTTPModelFailure.invalidResponse }
+                return
+            }
+            if exactLimit != nil {
+                let data = message.data.trimmingCharacters(in: .whitespaces)
+                if let object = jsonObject(data) {
+                    try requireOneChoice(in: object)
+                } else if sawStopReason, !data.isEmpty, data != "[DONE]" {
+                    throw HTTPModelFailure.invalidResponse
+                }
+            }
             for event in try OpenAIStreamDecoder.decode(message) {
                 switch event {
                 case let .text(text):
-                    let visible = filter.feed(text)
+                    let visible = filter?.feed(text) ?? text
                     if !visible.isEmpty { emit(.text(visible)) }
                     continue
                 case .finished:
@@ -1182,6 +1253,7 @@ enum HTTPModelTransport {
             }
         }
         func handle(_ line: String) throws {
+            if exactLimit != nil, finished || sawStopReason, isOutsideSSE(line) { throw HTTPModelFailure.invalidResponse }
             if let message = parser.feed(line: line) {
                 try deliver(message)
             } else if line.hasPrefix("{") || line.hasPrefix("["), strayJSON.utf8.count < 64 * 1024 {
@@ -1190,6 +1262,7 @@ enum HTTPModelTransport {
             }
         }
         for try await byte in bytes {
+            try budget.take()
             if let line = splitter.push(byte) { try handle(line) }
         }
         if let line = splitter.finish() { try handle(line) }
@@ -1202,13 +1275,24 @@ enum HTTPModelTransport {
         emit(.finished)
     }
 
+    /// An exact reply is the only choice. A stream may bring another one in an event of its own, told by its index.
+    /// Statistics come with no choice at all.
+    private static func requireOneChoice(in object: [String: Any]) throws {
+        guard let choices = object["choices"] as? [Any] else { return }
+        let index = (choices.first as? [String: Any]).flatMap { jsonInt($0["index"]) } ?? 0
+        guard choices.count <= 1, index == 0 else { throw HTTPModelFailure.invalidResponse }
+    }
+
     /// A non-streaming JSON answer: an error body (sometimes sent with status 200) or a complete
     /// `chat.completion` from a server that ignored `stream: true`.
-    private static func readOpenAIJSON(_ bytes: URLSession.AsyncBytes, emit: (HTTPStreamEvent) -> Void) async throws {
-        let body = try await readBody(bytes, limit: 8 * 1024 * 1024)
-        guard let object = jsonObject(body) ?? HTTPModelErrors.firstJSONObjectInArray(body) else {
+    private static func readOpenAIJSON(_ bytes: URLSession.AsyncBytes, isExactReply: Bool, replyLimit: Int,
+                                       emit: (HTTPStreamEvent) -> Void) async throws {
+        let body = try await readBody(bytes, limit: replyLimit, isExactReply: isExactReply)
+        // Gemini wraps an error in an array. As an exact reply an array is none, whatever it holds.
+        guard let object = jsonObject(body) ?? (isExactReply ? nil : HTTPModelErrors.firstJSONObjectInArray(body)) else {
             throw HTTPModelFailure.invalidResponse
         }
+        if isExactReply { try requireOneChoice(in: object) }
         if let failure = HTTPModelErrors.failure(json: object, status: nil) { throw failure }
         guard object["choices"] is [[String: Any]] else { throw HTTPModelFailure.invalidResponse }
         let events = try OpenAIStreamDecoder.decode(chunk: object)
@@ -1216,7 +1300,7 @@ enum HTTPModelTransport {
         // The whole reply is here: reasoning without its opening tag can be removed too.
         var filter = ThinkTagFilter(holdsUntaggedStart: true)
         for event in events {
-            guard case let .text(text) = event else {
+            guard !isExactReply, case let .text(text) = event else {
                 emit(event)
                 continue
             }
@@ -1226,12 +1310,17 @@ enum HTTPModelTransport {
         emit(.finished)
     }
 
-    private static func readOllama(_ bytes: URLSession.AsyncBytes, emit: (HTTPStreamEvent) -> Void) async throws {
+    private static func readOllama(_ bytes: URLSession.AsyncBytes, exactLimit: Int?,
+                                   emit: (HTTPStreamEvent) -> Void) async throws {
         var splitter = HTTPLineSplitter()
+        var budget = ReplyBudget(limit: exactLimit)
         var started = false
         var finished = false
         func handle(_ line: String) throws {
             let events = try OllamaStreamDecoder.decode(line: line)
+            if exactLimit != nil, finished, events.isEmpty, !line.allSatisfy(\.isWhitespace) {
+                throw HTTPModelFailure.invalidResponse // Unreadable, or nothing that belongs after the end.
+            }
             guard !events.isEmpty || line.contains("\"message\"") else { return }
             if !started {
                 started = true
@@ -1243,10 +1332,21 @@ enum HTTPModelTransport {
             }
         }
         for try await byte in bytes {
+            try budget.take()
             if let line = splitter.push(byte) { try handle(line) }
         }
         if let line = splitter.finish() { try handle(line) }
         if !finished { throw HTTPModelFailure.truncated }
+    }
+}
+
+/// Refuses every redirect, also within the same origin. The refused one reaches the caller as the 3xx response itself.
+final class HTTPRedirectRefusal: NSObject, URLSessionTaskDelegate, Sendable {
+    static let shared = HTTPRedirectRefusal()
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }
 

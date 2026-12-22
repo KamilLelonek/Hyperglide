@@ -118,6 +118,42 @@ final class InstantCommandsTests: XCTestCase {
         }
     }
 
+    /// A spoken file name must never become `https://<name>` (B05/B19): it goes to the model instead.
+    func testFileNamesAreNotWebAddresses() {
+        for text in ["Otwórz raport.pub", "Otwórz raport.pdf", "Otwórz README.md", "Otwórz main.swift", "otwórz zdjęcie.PNG",
+                     "otwórz notatki.txt", "otwórz dane.json", "otwórz umowa.docx", "open budget.xlsx",
+                     "przejdź do README.md", "wejdź na install.sh", "go to main.py", "open clip.mov", "otwórz paczka.zip"] {
+            XCTAssertNil(InstantCommands.actions(for: text, frontmostBundleID: "com.apple.Safari"), text)
+        }
+        let kept: [(String, [Action])] = [
+            ("przejdź do github.com", [.open("github.com")]),
+            ("otwórz https://readme.md", [.open("https://readme.md")]),
+            ("wejdź na wp.pl", [.open("wp.pl")]),
+            ("otwórz claude.ai", [.open("claude.ai")]),
+            ("otwórz zoom.us", [.open("zoom.us")]),
+            ("open Slack.app", [.open("Slack.app")]),
+            ("otwórz /tmp/raport.pdf", [.open("/tmp/raport.pdf")]),
+            ("otwórz ~/Documents/Raport.pdf", [.open("~/Documents/Raport.pdf")]),
+        ]
+        for (text, expected) in kept {
+            XCTAssertEqual(InstantCommands.actions(for: text), expected, text)
+        }
+        XCTAssertTrue(FileNameCheck.looksLikeFileName("README.md"))
+        XCTAssertFalse(FileNameCheck.looksLikeFileName("github.com/x/README.md"), "a file in a URL path")
+        XCTAssertFalse(FileNameCheck.looksLikeFileName("https://readme.md"))
+        XCTAssertFalse(FileNameCheck.looksLikeFileName("readme.md:8080"))
+        XCTAssertFalse(FileNameCheck.looksLikeFileName(".md"))
+    }
+
+    /// "Otwórz nie Safari" is no plain request to open Safari: the model hears it whole.
+    func testNegatedOpenNeedsTheModel() {
+        for text in ["Otwórz nie Safari", "otwórz Safari nie Chrome", "uruchom nigdy Slack", "przełącz na nie Slack",
+                     "otwórz zamiast Safari", "open not Safari", "launch never Slack", "open Safari instead"] {
+            XCTAssertNil(InstantCommands.actions(for: text, frontmostBundleID: "com.apple.Safari"), text)
+        }
+        XCTAssertEqual(InstantCommands.actions(for: "Otwórz Safari"), [.open("Safari")])
+    }
+
     func testPolishGlobalShortcutsAndSelfGuard() {
         let cmd = { (mods: [KeyModifier], key: String) -> [Action] in
             [.key([KeyCombo(modifiers: mods, key: key)])]

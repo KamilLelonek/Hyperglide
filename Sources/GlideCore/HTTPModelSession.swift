@@ -21,6 +21,9 @@ public final class HTTPModelSession: ClaudeSessioning {
     public var eventHandler: ((ClaudeEvent) -> Void)?
     /// Never called: there is no process that could exit.
     public var terminationHandler: ((String?) -> Void)?
+    /// Called when the built-in Anthropic preset rejects Opus 5.6 for lacking 30-day data retention.
+    /// Returns a replacement user-facing message (e.g. confirming the switch to Opus 5.5), or nil to keep the default.
+    public var onDataRetentionRefusal: (@MainActor (HTTPModelConfig) -> String?)?
     public private(set) var isRunning = false
 
     private let configProvider: @MainActor () throws -> HTTPModelConfig?
@@ -73,6 +76,8 @@ public final class HTTPModelSession: ClaudeSessioning {
 
     private struct QueuedTurn {
         let id: UInt64
+        /// What it was meant for when it was handed over; nil when nothing could be sent then.
+        let connection: Connection?
         let blocks: [HTTPChatMessage.Block]
     }
 
@@ -82,6 +87,10 @@ public final class HTTPModelSession: ClaudeSessioning {
         let startedAt = ContinuousClock.now
         var consumer: Task<Void, Never>?
         var producer: Task<Void, Never>?
+        /// A request of the turn was sent (not tracked for Codex, whose failures say so).
+        var wentOut = false
+        /// false: the last check before a request (`confirmConnection`) didn't find the connection usable.
+        var isConfirmed = true
         var messageStarted = false
         var finished = false
         var text = ""
@@ -169,7 +178,7 @@ public final class HTTPModelSession: ClaudeSessioning {
         var blocks: [HTTPChatMessage.Block] = []
         if let imageJPEG { blocks.append(.jpeg(imageJPEG)) }
         blocks.append(.text(text))
-        queue.append(QueuedTurn(id: nextTurnID, blocks: blocks))
+        queue.append(QueuedTurn(id: nextTurnID, connection: (try? validConfig()).map { Connection($0) }, blocks: blocks))
         if priority == .now, active != nil {
             interrupt() // Also starts the next queued turn.
         } else {
@@ -216,6 +225,18 @@ public final class HTTPModelSession: ClaudeSessioning {
         isRunning = false
     }
 
+    /// Codex accounts only: the server and key of the other providers are part of the agent's `ConnectionIdentity`.
+    /// A request checks the account again before it goes out.
+    public var accountHasChanged: Bool {
+        historyConnection?.backend == .codex && historyAccount?.hasChanged(codexAccounts.snapshot) == true
+    }
+
+    /// Also true once something went to a Codex account that can't be identified, even while its reply arrives: the
+    /// first reply still counts (`accountHasChanged`), but nothing may follow it, and "Try again" doesn't repeat it.
+    public var accountMayHaveChanged: Bool {
+        historyConnection?.backend == .codex && historyAccount?.mayHaveChanged(codexAccounts.snapshot) == true
+    }
+
     // MARK: Warm-up
 
     /// Opens (or keeps open) the connection to the configured server so the next turn doesn't pay for DNS,
@@ -246,6 +267,9 @@ public final class HTTPModelSession: ClaudeSessioning {
         }
         var probe = config
         probe.systemPrompt = "You are a connection test. Reply with exactly one word."
+        // A neutral probe: no example exchange (`agentConfig` adds Glide's, a sample task with a screen).
+        probe.exampleUser = ""
+        probe.exampleReply = ""
         // Reasoning models spend output tokens on reasoning before the first visible one; the request plan
         // raises the limit further whenever reasoning may be on (also after a rejected "don't think" setting).
         probe.maxTokens = config.backend == .openAI ? 512 : 64
@@ -269,7 +293,8 @@ public final class HTTPModelSession: ClaudeSessioning {
         } catch {
             return ModelConnectionTest(ok: false, firstTokenMs: firstTokenMs,
                                        totalMs: milliseconds(started.duration(to: clock.now)),
-                                       message: HTTPModelErrors.message(for: error, config: config))
+                                       message: HTTPModelErrors.message(for: error, config: config),
+                                       reason: HTTPModelErrors.reason(for: error, config: config))
         }
         let totalMs = milliseconds(started.duration(to: clock.now))
         var message = L10n.format("http.test.connected", config.providerName, config.model)
@@ -337,9 +362,10 @@ public final class HTTPModelSession: ClaudeSessioning {
         let body = String(decoding: data, as: UTF8.self)
         guard (200..<300).contains(http.statusCode) else {
             throw ModelListingError(message: HTTPModelErrors.listingMessage(status: http.statusCode, body: body,
-                                                                            url: request.url, config: config))
+                                                                            url: request.url, config: config),
+                                    reason: ModelListingError.reason(forStatus: http.statusCode))
         }
-        guard let names = HTTPModelWire.modelNames(inListBody: data) else {
+        guard let names = HTTPModelWire.modelNames(inListBody: data, listURL: request.url ?? config.baseURL) else {
             throw ModelListingError(message: L10n.format("http.error.list_unreadable", config.providerName))
         }
         return Array(Set(names)).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
@@ -394,10 +420,13 @@ public final class HTTPModelSession: ClaudeSessioning {
             let config: HTTPModelConfig
             do {
                 config = try validConfig()
+            } catch HTTPModelSessionError.connectionChanged {
+                connectionChanged(HTTPModelSessionError.connectionChanged, wasSent: false, durationMs: 0, usage: HTTPUsage())
+                return
             } catch {
                 // The provider changed under us (key removed…): this turn fails, the next one may still run.
+                // Its text isn't kept either: nothing says which connection it would be sent on later.
                 let message = (error as? LocalizedError)?.errorDescription ?? L10n.tr("http.error.check_model_settings")
-                history = HTTPModelHistory.appendingUser(next.blocks, to: history, compactOlderScreens: false)
                 deliverLater(failureEvents(message: message, durationMs: 0, usage: HTTPUsage()))
                 continue
             }
@@ -406,8 +435,13 @@ public final class HTTPModelSession: ClaudeSessioning {
     }
 
     private func begin(_ next: QueuedTurn, config original: HTTPModelConfig) {
-        // `AgentController` starts a new conversation when the connection changes; whatever it misses stops here.
         let connection = Connection(original)
+        // It waited behind another turn, and the connection changed meanwhile: it stays with the one it was meant for.
+        guard next.connection == connection else {
+            connectionChanged(HTTPModelSessionError.connectionChanged, wasSent: false, durationMs: 0, usage: HTTPUsage())
+            return
+        }
+        // `AgentController` starts a new conversation when the connection changes; whatever it misses stops here.
         if historyConnection != connection { forgetConversation() }
         historyConnection = connection
 
@@ -421,7 +455,7 @@ public final class HTTPModelSession: ClaudeSessioning {
             case let .expect(revision):
                 expectedAccount = revision
             case .changed:
-                accountChanged(durationMs: 0, usage: HTTPUsage())
+                connectionChanged(CodexFailure.accountChanged, wasSent: false, durationMs: 0, usage: HTTPUsage())
                 return
             }
             account = owner
@@ -446,6 +480,10 @@ public final class HTTPModelSession: ClaudeSessioning {
         let lease = self.lease
         let retry = retryPolicy
         let sleep = retrySleep
+        let confirmConnection: @Sendable () async throws -> Void = { [weak self] in
+            guard let self else { throw CancellationError() }
+            try await self.confirmConnection(connection, turnID: next.id)
+        }
         let producer = Task.detached(priority: .userInitiated) {
             do {
                 if let codexAccount {
@@ -459,7 +497,8 @@ public final class HTTPModelSession: ClaudeSessioning {
                     return
                 }
                 try await lease.withSession { session in
-                    try await HTTPModelTransport.run(plan, session: session, retry: retry, sleep: sleep) {
+                    try await HTTPModelTransport.run(plan, session: session, retry: retry, sleep: sleep,
+                                                     beforeSending: confirmConnection) {
                         continuation.yield($0)
                     }
                 }
@@ -564,32 +603,60 @@ public final class HTTPModelSession: ClaudeSessioning {
         turn.finished = true
         active = nil
         cancelTasks(of: turn)
-        let message = HTTPModelErrors.message(for: error, config: turn.effectiveConfig)
-        if error as? CodexFailure == .accountChanged {
-            modelLog.info("Codex account changed: nothing was sent")
-            accountChanged(durationMs: turn.durationMs, usage: turn.usage)
+        let effective = turn.effectiveConfig
+        var message = HTTPModelErrors.message(for: error, config: effective)
+        let codexFailure = error as? CodexFailure
+        if codexFailure == .accountChanged || codexFailure == .accountChangedDuringTurn
+            || error as? HTTPModelSessionError == .connectionChanged {
+            let wasSent = turn.wentOut || codexFailure == .accountChangedDuringTurn
+            modelLog.info("The connection changed (turn sent: \(wasSent, privacy: .public)): nothing more is sent")
+            connectionChanged(error, wasSent: wasSent, durationMs: turn.durationMs, usage: turn.usage)
             return
+        }
+        let reason: String
+        if HTTPModelErrors.reason(for: error, config: effective) == .dataRetentionRequired {
+            reason = TurnResult.dataRetentionRefusalReason
+            if let overrideMessage = onDataRetentionRefusal?(effective) {
+                message = overrideMessage
+            }
+        } else {
+            reason = TurnResult.modelAPIErrorReason
         }
         modelLog.error("Turn failed (\(turn.config.providerName, privacy: .public), \(turn.config.model, privacy: .public)): \(Self.logDescription(error), privacy: .public)")
         // Keep roles alternating: partial output stays as the assistant's reply; with none, the next user
         // message merges into this one.
         if !turn.text.isEmpty { history.append(.assistant(turn.text)) }
+        // The key or the configuration is gone: nothing says which connection the conversation would go on with.
+        if !turn.isConfirmed { forgetConversation() }
         dropHistoryOfUnknownAccount()
-        outbox.append(contentsOf: failureEvents(message: message, durationMs: turn.durationMs, usage: turn.usage))
+        outbox.append(contentsOf: failureEvents(message: message, durationMs: turn.durationMs, usage: turn.usage,
+                                                reason: reason))
         startNextTurnIfIdle()
     }
 
-    /// The conversation may belong to another account: drops it and fails the turn, and every queued one, unsent.
-    private func accountChanged(durationMs: Int, usage: HTTPUsage) {
-        let message = CodexFailure.accountChanged.errorDescription ?? L10n.tr("http.error.check_settings")
-        let unsent = 1 + queue.count
+    /// The conversation may belong to another account: drops it and fails the turn, and every queued one, which are
+    /// never sent. `wasSent`: the turn itself had gone out already.
+    private func connectionChanged(_ error: Error, wasSent: Bool, durationMs: Int, usage: HTTPUsage) {
+        let message = (error as? LocalizedError)?.errorDescription ?? L10n.tr("http.error.check_settings")
+        let unsent = queue.count
         queue.removeAll()
         forgetConversation()
         historyAccount = .refusing() // Until the next `start()`: the user's next task.
-        for _ in 0..<unsent {
-            deliverLater(failureEvents(message: message, durationMs: durationMs, usage: usage,
-                                       reason: TurnResult.connectionChangedReason))
+        let reasons = [wasSent ? TurnResult.connectionLostReason : TurnResult.connectionChangedReason]
+            + Array(repeating: TurnResult.connectionChangedReason, count: unsent)
+        for reason in reasons {
+            deliverLater(failureEvents(message: message, durationMs: durationMs, usage: usage, reason: reason))
         }
+    }
+
+    /// Called before every request of a turn, the first included: throws unless it still goes out on `connection`, the
+    /// one the turn was begun with.
+    private func confirmConnection(_ connection: Connection, turnID: UInt64) throws {
+        guard let turn = liveTurn(turnID) else { throw CancellationError() }
+        turn.isConfirmed = false
+        guard Connection(try validConfig()) == connection else { throw HTTPModelSessionError.connectionChanged }
+        turn.isConfirmed = true
+        turn.wentOut = true
     }
 
     private func forgetConversation() {
@@ -600,11 +667,12 @@ public final class HTTPModelSession: ClaudeSessioning {
     private func adoptKnownAccount() { historyAccount = CodexConversationAccount(launchedWith: codexAccounts.snapshot) }
 
     /// A Codex turn ended before any answer while no account was known: nothing says whom its text was for, or
-    /// whether the first account read from now on is the same one.
+    /// whether the first account read from now on is the same one. When that read couldn't identify the account, the
+    /// turn may have gone to it: the conversation then counts as one with an unidentified account.
     private func dropHistoryOfUnknownAccount() {
         guard historyConnection?.backend == .codex, historyAccount?.isUndetermined == true else { return }
         history.removeAll()
-        historyAccount = CodexConversationAccount()
+        historyAccount = CodexConversationAccount.afterUnansweredTurn(codexAccounts.snapshot)
     }
 
     private func failureEvents(message: String, durationMs: Int, usage: HTTPUsage,
@@ -690,10 +758,30 @@ public final class HTTPModelSession: ClaudeSessioning {
 
 /// Why `HTTPModelSession.listModels` failed, as a message for the user.
 public struct ModelListingError: Error, LocalizedError, Equatable, Sendable {
-    public var message: String
+    /// What the server said, as far as it matters for the next step. Never derived from the key.
+    public enum Reason: Sendable, Equatable {
+        /// The list address answered 404: the server may still take a model id typed by hand.
+        case notFound
+        /// 401 or 403: the key or account may not list (or use) models. Typing an id doesn't get around that.
+        case accessDenied
+        case other
+    }
 
-    public init(message: String) {
+    public var message: String
+    public var reason: Reason
+
+    public init(message: String, reason: Reason = .other) {
         self.message = message
+        self.reason = reason
+    }
+
+    /// The reason a failed list request with this HTTP status has.
+    public static func reason(forStatus status: Int) -> Reason {
+        switch status {
+        case 404: return .notFound
+        case 401, 403: return .accessDenied
+        default: return .other
+        }
     }
 
     public var errorDescription: String? { message }

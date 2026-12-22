@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import GlideCore
 
@@ -28,6 +29,7 @@ struct SettingsVoiceSectionView: View {
 
     var body: some View {
         Form {
+            appleSpeechConsentSection
             recognitionSection
             inputSection
             talkSection
@@ -123,13 +125,127 @@ struct SettingsVoiceSectionView: View {
                 VoiceModelChoiceRow(settings: settings, store: voiceModel, kind: kind)
             }
             if settings.voiceAccuracy != .appleOnly {
-                Toggle(l10n.tr("settings.voice.local_ptt_toggle"), isOn: $settings.localPushToTalk)
-                    .disabled(voiceModel.capturing)
+                Toggle(isOn: localPushToTalkBinding) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(l10n.tr("settings.voice.local_ptt_toggle"))
+                        Text(l10n.tr(localPushToTalkDetailKey))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .disabled(voiceModel.capturing)
             }
         } header: {
             Text(l10n.tr("settings.voice.model_header"))
         } footer: {
             SettingsFooterText(SettingsVoiceCopy.privacyDescription(for: settings.voiceAccuracy))
+        }
+    }
+
+    private var appleSpeechConsentSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(l10n.tr("settings.voice.apple_consent.recipient"))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    SettingsBadgePill(text: appleConsentStatusText, tone: appleConsentBadgeTone)
+                }
+                Text(l10n.tr("settings.voice.apple_consent.detail"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    switch settings.appleSpeechConsent {
+                    case .granted:
+                        Button(l10n.tr("settings.voice.apple_consent.revoke"), role: .destructive) {
+                            settings.setAppleSpeechConsent(.denied)
+                        }
+                        .accessibilityHint(l10n.tr("settings.voice.apple_consent.revoke_hint"))
+                    case .undecided:
+                        Button(l10n.tr("settings.voice.apple_consent.allow"), action: allowAppleSpeechFromButton)
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color.uiAccent)
+                        .accessibilityHint(l10n.tr("settings.voice.apple_consent.allow_hint"))
+                        Button(l10n.tr("settings.voice.apple_consent.decline")) {
+                            settings.setAppleSpeechConsent(.denied)
+                        }
+                        .accessibilityHint(l10n.tr("settings.voice.apple_consent.decline_hint"))
+                    case .denied:
+                        Button(l10n.tr("settings.voice.apple_consent.allow"), action: allowAppleSpeechFromButton)
+                        .accessibilityHint(l10n.tr("settings.voice.apple_consent.allow_hint"))
+                    }
+                }
+                .padding(.top, 2)
+            }
+            .padding(.vertical, 2)
+        } header: {
+            Text(l10n.tr("settings.voice.apple_consent.header"))
+        } footer: {
+            SettingsFooterText(l10n.tr("settings.voice.apple_consent.footer"))
+        }
+    }
+
+    private static let consentMinimumAge: TimeInterval = 0.4
+
+    private func allowAppleSpeechFromButton() {
+        Self.allowAppleSpeech(
+            in: settings,
+            input: NSApp?.currentEvent.map(DeliberateDecisionInput.init(event:)),
+            now: ProcessInfo.processInfo.systemUptime,
+            voiceOver: NSWorkspace.shared.isVoiceOverEnabled
+        )
+    }
+
+    @MainActor
+    @discardableResult
+    static func allowAppleSpeech(
+        in settings: AppSettings,
+        input: DeliberateDecisionInput?,
+        now: TimeInterval,
+        voiceOver: Bool
+    ) -> Bool {
+        guard DeliberateDecisionInput.admits(
+            input,
+            shownAt: nil,
+            now: now,
+            voiceOver: voiceOver,
+            minimumAge: consentMinimumAge
+        ) else {
+            return false
+        }
+        settings.setAppleSpeechConsent(.granted)
+        return settings.appleSpeechConsent == .granted
+    }
+
+    private var localPushToTalkBinding: Binding<Bool> {
+        Binding(
+            get: { settings.localPushToTalkWasChosen && settings.localPushToTalk },
+            set: { settings.localPushToTalk = $0 }
+        )
+    }
+
+    private var localPushToTalkDetailKey: String {
+        guard settings.localPushToTalkWasChosen else { return "settings.voice.local_ptt_default_detail" }
+        return settings.localPushToTalk ? "settings.voice.local_ptt_chosen_detail" : "settings.voice.local_ptt_off_detail"
+    }
+
+    private var appleConsentStatusText: String {
+        switch settings.appleSpeechConsent {
+        case .undecided: return l10n.tr("settings.voice.apple_consent.status.undecided")
+        case .granted: return l10n.tr("settings.voice.apple_consent.status.granted")
+        case .denied: return l10n.tr("settings.voice.apple_consent.status.denied")
+        }
+    }
+
+    private var appleConsentBadgeTone: SettingsBadgeTone {
+        switch settings.appleSpeechConsent {
+        case .undecided: return .neutral
+        case .granted: return .positive
+        case .denied: return .warning
         }
     }
 

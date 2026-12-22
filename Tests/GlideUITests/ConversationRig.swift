@@ -53,6 +53,9 @@ enum Spoken {
 
 /// A real `SpeechListener` in a ⌘D conversation: a microphone fed from buffers, Apple's recognizer played with its
 /// lag, and a stand-in for the local model that hears only what is in the audio it was given. Times are virtual.
+///
+/// The Apple stand-in is a recipient of the voice (R6): the rig answers for it explicitly, in its own preferences,
+/// unless a test asks for a profile that never answered (`appleSpeech: .undecided`).
 @MainActor
 final class ConversationRig {
     struct Sent { let text: String; let at: TimeInterval }
@@ -65,6 +68,14 @@ final class ConversationRig {
     private(set) var speech: SpeechListener!
     private(set) var sent: [Sent] = []
     private(set) var errors: [String] = []
+    /// Every live text the listener showed, in order ("" when it cleared them).
+    private(set) var partials: [String] = []
+    /// What starts asked for: the two system prompts and Apple engines.
+    private(set) var speechPermissionRequests = 0
+    private(set) var microphonePermissionRequests = 0
+    private(set) var recognizersMade = 0
+    /// While true, every Apple engine's setup waits for `resumeSetup(at:)`, as for a model being downloaded.
+    var holdsRecognizerSetup = false
     /// Everything said so far, and when.
     private(set) var words: [Word] = []
     /// End of the last sound, on the clock.
@@ -78,7 +89,10 @@ final class ConversationRig {
     private let folder: URL
     private let perf: PerfTrace
     private let opened = ConversationMicrophone.Box()
-    private let recognizer = LaggingRecognizer()
+    /// The newest Apple engine; one is made for every session, as the app does.
+    private var recognizer = LaggingRecognizer()
+    private var engines: [LaggingRecognizer] = []
+    private var setups: [CheckedContinuation<Void, Never>] = []
     private let model = Model()
     private var audioTime: TimeInterval
     private var pendingSamples: [Float] = []
@@ -100,18 +114,20 @@ final class ConversationRig {
         var latency: TimeInterval { get { lock.withLock { _latency } } set { lock.withLock { _latency = newValue } } }
     }
 
-    init(mode: VoiceCommitMode? = nil, pause: Double = 1.5, modelReady: Bool = true) throws {
+    init(mode: VoiceCommitMode? = nil, pause: Double = 1.5, modelReady: Bool = true,
+         appleSpeech: AppleSpeechConsent = .granted) throws {
         suite = "app.glide.tests.conversation-\(UUID())"
         folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         settings = AppSettings(defaults: UserDefaults(suiteName: suite)!)
+        if appleSpeech != .undecided { settings.setAppleSpeechConsent(appleSpeech) }
         settings.voiceLocale = "pl-PL"
         settings.voiceAccuracy = .parakeetV3
         settings.voiceCommitPause = pause
         if let mode { settings.voiceCommitMode = mode }
         perf = PerfTrace(file: folder.appendingPathComponent("perf.jsonl"), isEnabled: { true })
         audioTime = clock.now
-        let model = self.model, clock = self.clock, opened = self.opened, recognizer = self.recognizer
+        let model = self.model, clock = self.clock, opened = self.opened
         let decoder: VoiceModelStore.Decoder = { samples, _ in
             let text = Self.words(in: samples, vocabulary: model.vocabulary)
             model.heard.append(text)
@@ -122,9 +138,20 @@ final class ConversationRig {
         store = VoiceModelStore(selection: .parakeetV3, root: folder, decoder: modelReady ? decoder : nil,
                                 observeMemoryPressure: false)
         var environment = SpeechEnvironment(
-            requestSpeechRecognition: { .authorized }, requestMicrophone: { .authorized }, microphoneAllowed: { true },
+            requestSpeechRecognition: { [weak self] in
+                self?.speechPermissionRequests += 1
+                return .authorized
+            },
+            requestMicrophone: { [weak self] in
+                self?.microphonePermissionRequests += 1
+                return .authorized
+            },
+            microphoneAllowed: { true },
             openMicrophone: { _, sink, _ in opened.open(sink) },
-            makeRecognizer: { _ in recognizer },
+            makeRecognizer: { [weak self] _ in
+                guard let self else { throw CancellationError() }
+                return await self.makeEngine()
+            },
             makeRecorder: { UtteranceRecorder() },
             perf: perf)
         environment.now = clock.read
@@ -132,6 +159,7 @@ final class ConversationRig {
         speech = SpeechListener(settings: settings, voiceModel: store, environment: environment)
         recognizer.now = clock.read
         speech.onError = { [weak self] in self?.errors.append($0) }
+        speech.onPartial = { [weak self] in self?.partials.append($0) }
         speech.onUtterance = { [weak self] text in
             guard let self else { return }
             self.sent.append(Sent(text: text, at: self.clock.now))
@@ -147,6 +175,63 @@ final class ConversationRig {
     var modelLatency: TimeInterval { get { model.latency } set { model.latency = newValue } }
     var modelReply: (@Sendable ([Float]) async -> ModelTranscriptOutcome)? { get { model.reply } set { model.reply = newValue } }
 
+    // MARK: Apple engines
+
+    var pendingSetups: Int { setups.count }
+
+    /// Waits, at most `timeout` of real time, until `count` setups wait. Otherwise lets every setup go on and
+    /// throws, so no start is left hanging.
+    func waitForSetups(_ count: Int, timeout: Duration = .seconds(5)) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while setups.count < count {
+            guard ContinuousClock.now < deadline else {
+                let waiting = setups.count
+                releaseSetups()
+                throw ConversationRigError.setupsNotReached(expected: count, waiting: waiting)
+            }
+            await Task.yield()
+        }
+    }
+
+    /// Lets the setup at `index` (oldest first) go on. Without one there, lets every setup go on and throws.
+    func resumeSetup(at index: Int) throws {
+        guard setups.indices.contains(index) else {
+            let waiting = setups.count
+            releaseSetups()
+            throw ConversationRigError.noSetup(index: index, waiting: waiting)
+        }
+        setups.remove(at: index).resume()
+    }
+
+    /// Every setup goes on, and later ones no longer wait.
+    func releaseSetups() {
+        holdsRecognizerSetup = false
+        let waiting = setups
+        setups = []
+        for setup in waiting { setup.resume() }
+    }
+
+    var microphonesOpened: Int { opened.count }
+    /// The callbacks the current Apple engine holds. Kept by a test, they are what that engine calls later, whatever
+    /// is connected afterwards.
+    var appleCallbacks: (onText: ((String) -> Void)?, onFailure: ((String) -> Void)?) {
+        (recognizer.onText, recognizer.onFailure)
+    }
+    /// How many times Apple engines were ended, and whether the current one was.
+    var appleEngineEnds: Int { engines.reduce(0) { $0 + $1.ends } }
+    var currentEngineEnded: Bool { recognizer.ends > 0 }
+
+    /// A new engine that nothing heard before carries over to. It is the current one at once.
+    private func makeEngine() async -> LiveSpeechEngine {
+        recognizersMade += 1
+        let engine = LaggingRecognizer()
+        engine.now = clock.read
+        engines.append(engine)
+        recognizer = engine
+        if holdsRecognizerSetup { await withCheckedContinuation { setups.append($0) } }
+        return engine
+    }
+
     func start(_ mode: SpeechListeningMode = .continuous) async throws {
         try await speech.start(mode: mode)
         XCTAssertTrue(speech.isListening)
@@ -155,6 +240,7 @@ final class ConversationRig {
     }
 
     func cleanUp() async {
+        releaseSetups()
         speech.stop()
         clock.finish()
         await drain()
@@ -279,12 +365,19 @@ final class ConversationRig {
     }
 }
 
+/// A held Apple setup the test expected was not there; every setup was let go before this was thrown.
+enum ConversationRigError: Error {
+    case setupsNotReached(expected: Int, waiting: Int)
+    case noSetup(index: Int, waiting: Int)
+}
+
 /// Apple's recognizer: the words since the current task began, each `appleLag` late. A replaced task never delivers.
 @MainActor
 private final class LaggingRecognizer: LiveSpeechEngine {
     var onText: ((String) -> Void)?
     var onFailure: ((String) -> Void)?
     var now: () -> TimeInterval = { 0 }
+    private(set) var ends = 0
     private var coming: [(text: String, spoken: TimeInterval, due: TimeInterval)] = []
     private var text: [String] = []
 
@@ -304,5 +397,5 @@ private final class LaggingRecognizer: LiveSpeechEngine {
         text = []
         coming.removeAll { $0.spoken <= now() }
     }
-    func end() {}
+    func end() { ends += 1 }
 }

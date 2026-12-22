@@ -4,15 +4,11 @@
 
 ## Instalacja
 
-**[Pobierz Hyperglide 0.6.0 Preview 4 (DMG)](https://drive.google.com/uc?id=1OVC8oh-VhNqM9kkwpHwy0VkDAfvKEsA1&export=download)** · build 18 · Apple Silicon · macOS 14 lub nowszy
+**[Pobierz Hyperglide 0.6.0 Preview 6 (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.6/Hyperglide-0.6.0-preview.6-arm64.dmg)** · build 27 · Apple Silicon · macOS 14 lub nowszy
 
-To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 4, build 18).
+To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 6, build 27). Suma SHA-256 instalatora wynosi `1be5efd6d99741b86faf934b9592b0bb5b02de82e58a401637249945b65a5d69`.
 
-Preview 4 dodaje logowanie do Codexa przez ChatGPT w przeglądarce i nową listę dostawców w **Ustawienia → AI**. Codex CLI nadal jest wymagane. Przed stabilną wersją 0.6.0 trzeba jeszcze ręcznie sprawdzić nowe logowanie na oddzielnym profilu. Pełny proces ustawiania kluczy API jest nadal rozwijany.
-
-Dysk Google może wyświetlić informację, że nie może przeskanować pliku. Suma SHA-256 instalatora wynosi `6bbcc19da7d46014c0973f73b6764cd6874af0a94cc302ebab55ad2fd7665a1e`.
-
-1. Pobierz DMG z linku powyżej i zamknij działającą kopię Hyperglide. Jeśli [budujesz Preview 4 ze źródeł](../README.md#build-and-open), pomiń krok 2.
+1. Pobierz DMG z linku powyżej i zamknij działającą kopię Hyperglide.
 2. Otwórz obraz DMG i przeciągnij `Hyperglide.app` na skrót folderu `Applications`. Jeśli masz uruchomione starsze `Glide.app`, zamknij je wcześniej; przy pierwszym starcie Hyperglide przeniesie automatycznie Twoje ustawienia, klucze z Pęku kluczy, notatki i pobrane modele mowy (bez usuwania starych ustawień Glide).
 3. Pierwsze uruchomienie: otwórz **Hyperglide** z folderu Aplikacje. Aplikacja nie ma ikony w Docku - na pasku menu pojawi się ikona fali, a pasek poleceń otworzysz domyślnym skrótem **⌃⌥Space** (Control + Option + spacja).
 4. Uprawnienia macOS: przy pierwszym starcie Hyperglide i system macOS poproszą o nadanie uprawnień w **Ustawienia systemowe → Prywatność i ochrona**:
@@ -21,19 +17,10 @@ Dysk Google może wyświetlić informację, że nie może przeskanować pliku. S
    - **Mikrofon** i **Rozpoznawanie mowy** - przy pierwszym użyciu poleceń głosowych lub trybu rozmowy.
    Po przejściu z `Glide.app` trzeba nadać powyższe uprawnienia ponownie oraz ponownie włączyć **Uruchamiaj przy starcie systemu**, jeśli z niego korzystasz.
 
-### Pasek i schowek w nagraniach i transmisjach (od Preview 3)
-
-W sekcji **Ustawienia → Zachowanie → Nagrywanie i transmisje** znajdziesz dwie niezależne opcje.
-
-- **Pokaż pasek Hyperglide w nagraniach i transmisjach** pozwala widzom zobaczyć polecenia, transkrypcję i odpowiedzi.
-- **Pokaż schowek z notatkami w nagraniach i transmisjach** pozwala pokazać zapisany tekst i zrzuty ekranu. Jeśli okno jest już otwarte, zmiana działa od razu. Aby je otworzyć, powiedz „Pokaż notatki” lub kliknij zakładkę obok mikrofonu.
-
-Po zamknięciu aplikacji obie zgody wygasają. Przed transmisją sprawdź podgląd na przykładowej notatce. Nawet przy wyłączonej opcji macOS może pokazać okno w nagraniu.
-
 ## Pierwsze 30 sekund
 
-1. Przytrzymaj **⌃⌥Space** (Control + Option + spacja). Gdy zobaczysz falę, powiedz „Zapisz notatkę. Przygotować pomysły do odcinka”. Puść skrót. W czasie trzymania pauzy nie wysyłają części zdania.
-2. Przytrzymaj skrót jeszcze raz i powiedz „Pokaż notatki”. Możesz też kliknąć zakładkę przy mikrofonie albo wybrać **Schowek z notatkami** w menu.
+1. Przytrzymaj **⌃⌥Space** (Control + Option + spacja). Gdy zobaczysz falę, powiedz „Zapisz na półce. Przygotować pomysły do odcinka”. Puść skrót. W czasie trzymania pauzy nie wysyłają części zdania.
+2. Przytrzymaj skrót jeszcze raz i powiedz „Pokaż półkę”. Możesz też kliknąć zakładkę przy mikrofonie albo wybrać **Półka Hyperglide** w menu.
 3. Naciśnij **⌃⌥Space** krótko. Wpisz polecenie albo wybierz **Rozmowa ⌘D**. Po pauzie Hyperglide wysyła wypowiedź i słucha dalej. Długość pauzy zmienisz w **Voice**.
 
 **Esc** anuluje nagrywanie podczas trzymania skrótu. Dwa naciśnięcia **Esc** w ciągu sekundy zatrzymują działające zadanie agenta. W **Settings → Shortcuts** można zmienić globalne skróty. W **Settings → Voice** wybierasz mikrofon tylko dla Hyperglide. Wyłączenie **Push-to-Talk Sounds** w menu wycisza sygnały początku i końca.
@@ -57,6 +44,17 @@ Wybierz **ikona fali w menu macOS → Wygląd paska** albo **⌘, → Behavior �
 1. **Hybrydowy** zostawia ostatnią odpowiedź nad polem rozmowy. Kliknij **Historia**, żeby przejrzeć starsze pytania. Kliknięcie starszego pytania zwija lub rozwija jego odpowiedź. **Zwiń** wraca do ostatniej odpowiedzi. Przytrzymanie skrótu pokazuje samą falę. Podczas rozmowy przez **⌘D** pod odpowiedzią pojawiają się Twoje słowa i licznik mikrofonu. W czasie pracy bez aktywnego mikrofonu albo szkicu mały wskaźnik z przyciskiem Stop zajmuje prawy górny róg. Odpowiedź i prośby o zgodę wracają na miejsce paska. To domyślny widok w nowych instalacjach.
 2. **Klasyczny** przywraca układ z wersji 0.3.0. Odpowiedź pojawia się pod dyktowanym tekstem. Po otwarciu pola do pisania widać historię z podpisami **Ty** i **Hyperglide**.
 
+### Nagrywanie i transmisje
+
+Domyślnie pasek Hyperglide oraz okno **Półki Hyperglide** proszą system macOS o pominięcie ich podczas przechwytywania ekranu (niezależnie od wyglądu paska i **Trybu prezentacji**). Jeśli chcesz pokazać je na nagraniu lub transmisji, możesz włączyć osobne przełączniki w **Ustawienia → Zachowanie → Nagrywanie i transmisje**:
+
+- **Pokaż pasek Hyperglide w nagraniach i transmisjach** (ang. **Show Hyperglide bar in recordings & streams**) — udostępnia wpisywanie promptów, mówienie, transkrypcję na żywo oraz odpowiedzi.
+- **Pokaż Półkę Hyperglide w nagraniach i transmisjach** (ang. **Show Hyperglide Shelf in recordings & streams**) — udostępnia okno Półki wraz z zapisanym tekstem i zrzutami ekranu (zmiana działa od razu dla otwartego okna i nie otwiera go automatycznie).
+- Każda z tych zgód jest **niezależna** i **tymczasowa dla bieżącego uruchomienia aplikacji** — wygasa po zamknięciu Hyperglide (zamknięcie samego okna Ustawień ani okna notatek jej nie resetuje).
+- Gdy zgoda na pasek jest włączona, polecenie głosowe `„Rozpocznij nagrywanie”` nie chowa automatycznie otwartego paska. Ręczne ukrywanie („Ukryj pasek”, przycisk zamknięcia, skrót) działa bez zmian.
+- Podczas nagrywania i transmisji zalecamy przechwytywanie **ekranu lub obszaru**, a nie pojedynczego okna aplikacji.
+- **Ograniczenia:** przy wyłączonym przełączniku wykluczenie okna z capture działa na zasadzie prośby do systemu macOS (*best effort*) — macOS i programy do nagrywania nie gwarantują pełnego ukrycia okna w każdej konfiguracji. Zawsze sprawdź podgląd w nagrywarce przed startem nagrania lub transmisji, a przed włączeniem zgody pamiętaj, że wpisane polecenia, transkrypcja, odpowiedzi lub zapisany tekst i zrzuty na Półce będą widoczne dla odbiorców.
+
 ## Mikrofon i model transkrypcji
 
 1. W pasku kliknij koło zębate lub naciśnij **⌘,** i otwórz **Voice**. Model mowy wybierasz niezależnie od modelu, który odpowiada na Twoje pytania.
@@ -68,11 +66,25 @@ Gdy model lokalny jest gotowy, przytrzymanie skrótu korzysta tylko z niego: w t
 
 ## Własne komendy
 
-1. W **Commands** kliknij **Dodaj komendę** albo plus przy wbudowanej komendzie.
-2. Wpisz np. „myśl mocniej” i wybierz **Ustaw poziom rozumowania na wysoki**. Możesz także wybrać **Własne polecenie dla asystenta** i wpisać stałą instrukcję. Po użyciu tej frazy instrukcja zostanie przekazana do modelu tak jak zwykłe polecenie.
-3. Zapisz i wpisz frazę w polu **Sprawdź frazę bez uruchamiania…**. Do polecenia oznaczonego wielokropkiem dopowiedz tekst, np. treść notatki. Ołówek edytuje własną komendę, a kosz ją usuwa. Wbudowane polecenia są nadal dostępne.
+W **Ustawienia → Komendy** możesz zmienić frazę startową albo dodać drugi sposób wywołania tej samej czynności.
+
+- **Ołówek przy wbudowanej komendzie** zmienia jej brzmienie. Przy „Wklej screen 4 do T3 Code” wpisz np. „Czwarty kadr”. Zapisz i sprawdź nową oraz starą frazę w polu **Sprawdź frazę bez uruchamiania…**. Stara fraza wyświetli lokalną wskazówkę. Inne rozpoznawane sformułowania i dodatkowe skróty nadal działają. Przywrócisz domyślną frazę strzałką lub przez **Przywróć oryginał**.
+- **Plus** dodaje skrót obok obecnej frazy. Przy poleceniu z wielokropkiem dopowiedz tekst, np. treść wpisu. W swoich komendach ołówkiem zmienisz skrót, a koszem go usuniesz.
+- **Dodaj komendę** pozwala też wybrać **Własne polecenie dla asystenta**. Taka instrukcja trafi po wywołaniu do modelu.
 
 Własne frazy i instrukcje są zapisane lokalnie w ustawieniach aplikacji. Nie umieszczaj w nich haseł ani kluczy. Działania zachowują standardowe potwierdzenia, również przed startem nagrywania.
+
+## Potwierdzanie czynności
+
+Od Preview 5.1 nie trzeba wybierać między „Pokaż mi” i „Zrób za mnie”. Jeśli wcześniej wybrano „Pokaż mi”, przy pierwszej aktualizacji Hyperglide włączy pytanie przed każdą zmianą zewnętrzną. Po aktualizacji możesz samodzielnie zmienić to ustawienie.
+
+Przed zatwierdzeniem wysyłki, publikacji, płatności lub usunięcia sprawdź, co ma się stać i w której aplikacji. Przy wiadomości sprawdź odbiorcę i treść, przy płatności także kwotę. Jeśli brakuje istotnych informacji, anuluj. Po zmianie formularza lub celu sprawdź go ponownie przed wydaniem kolejnego polecenia.
+
+W **Ustawienia → Zachowanie → Potwierdzanie działań** możesz włączyć **Pytaj przed każdą zmianą zewnętrzną**. Po 60 sekundach bez odpowiedzi pytanie wygasa. Na przykład przy przenoszeniu wpisu z Półki do T3 sprawdź jego numer oraz to, czy wybrano otwarte pole, czy nowy szkic. Własne skróty podlegają tym samym regułom. Esc odrzuca pytanie. Stop przerywa kolejne działania, ale nie cofa już wykonanych.
+
+W tym trybie otwarcie T3 i wstawienie treści mają osobne pytania. Gdy pole jest zajęte, Hyperglide nie zastąpi zawartości schowka szkicem. Jeśli Screen Studio nie udostępnia identyfikatora trwającego nagrania, pauza, wznowienie, dodanie znacznika i zakończenie przez komendę są w tym trybie niedostępne. Użyj przycisków Screen Studio.
+
+Gdy nazwa strony przypomina plik, np. „readme.md”, podaj pełny adres z `https://`, aby wskazać stronę internetową.
 
 ## Wskazówki na ekranie
 
@@ -82,21 +94,25 @@ Przy dwóch lub więcej równocześnie oznaczonych celach Hyperglide pokazuje nu
 
 Domyślnie ruch myszy o ponad 6 punktów usuwa wszystkie wskazówki. Pozostawione w bezruchu znikają 8 sekund po zakończeniu zadania. **Settings → Behavior → Screen drawings** pozwala wyłączyć każdą opcję oddzielnie. Aby zachować podpisy do nagrania, wyłącz obie i powiedz „Wyczyść adnotacje” po ujęciu. Rozpoczęcie kolejnego zadania także usuwa poprzednie oznaczenia.
 
-## Schowek z notatkami
+## Półka Hyperglide
+
+Powiedz „Pokaż mi półkę”, „Otwórz moją półkę” albo „Pokaż półkę w Hyperglide”. Możesz też wybrać **Półka Hyperglide** pod ikoną fali na pasku macOS. Wklejanie do T3 działa także przy zamkniętym oknie Półki.
+
+Wpisy trafiają na ten Mac. Po zapisie zobaczysz „Zapisano na Półce Hyperglide”. Jeśli powiesz samo „Zapisz notatkę…”, Hyperglide poprosi o wskazanie miejsca. Aby użyć aplikacji Apple, powiedz wyraźnie „Otwórz Notatki Apple” lub „Zapisz w Notatkach Apple…”. Takie polecenie obsługuje asystent i może je przesłać wybranemu dostawcy AI.
 
 | Powiedz albo wpisz | Co zapisuje lub otwiera Hyperglide |
 | --- | --- |
-| „Zapisz notatkę. Lepszy początek filmu” | Podyktowany tekst |
-| „Zapisz to” | Jeden zrzut całego ekranu pod kursorem w chwili wykonania komendy |
-| „Zapisz to z notatką. Podoba mi się animacja na dole” | Zrzut z własnym opisem |
-| „Zapisz zaznaczenie” | Tekst zaznaczony w aktywnym polu aplikacji, jeśli macOS go udostępnia |
-| „Zapisz schowek” | Skopiowany tekst lub obraz |
-| „Pokaż notatki” | Wyszukiwarkę, podgląd, edycję i kopiowanie |
-| „Skopiuj ostatnią notatkę” | Najnowszy obraz albo tekst w schowku macOS, gotowy do wklejenia |
+| „Zapisz na półce. Lepszy początek filmu” lub „Dodaj do półki: Lepszy początek filmu” | Podyktowany tekst |
+| „Zapisz ekran na półce” | Jeden zrzut całego ekranu pod kursorem w chwili wykonania komendy |
+| „Zapisz ekran na półce z opisem. Podoba mi się animacja na dole” | Zrzut z własnym opisem |
+| „Zapisz zaznaczenie na półce” | Tekst zaznaczony w aktywnym polu aplikacji, jeśli macOS go udostępnia |
+| „Zapisz schowek na półce” | Skopiowany tekst lub obraz |
+| „Pokaż półkę” | Wyszukiwarkę, podgląd, edycję i kopiowanie |
+| „Skopiuj ostatni wpis z półki” | Najnowszy obraz albo tekst w schowku macOS, gotowy do wklejenia |
 
-Hyperglide odczytuje schowek do notatki wyłącznie na polecenie. Pomija pliki i treść oznaczoną jako poufna lub tymczasowa. Gdy aplikacja nie udostępnia zaznaczenia, użyj **⌘C** i powiedz „Zapisz schowek”. W **Settings → Behavior** ustawienie **Screenshots → Never** blokuje zapis nowych zrzutów.
+Hyperglide odczytuje schowek macOS wyłącznie na polecenie. Pomija pliki i treść oznaczoną jako poufna lub tymczasowa. Gdy aplikacja nie udostępnia zaznaczenia, użyj **⌘C** i powiedz „Zapisz schowek na półce”. W **Settings → Behavior** ustawienie **Screenshots → Never** blokuje zapis nowych zrzutów.
 
-Materiały są w `~/Library/Application Support/Hyperglide/Notes/`. Każdy folder zawiera `note.json` i opcjonalnie `image.jpg`. Pliki są lokalne i nie mają osobnego szyfrowania. Wyszukiwanie obejmuje treść, opis i nazwę aplikacji, bez OCR zdjęć. W oknie schowka **⌘N** tworzy wpis. Kliknięcie kosza wymaga potwierdzenia i przenosi cały folder notatki do Kosza macOS.
+Materiały są w `~/Library/Application Support/Hyperglide/Notes/`. Każdy folder zawiera `note.json` i opcjonalnie `image.jpg`. Pliki są lokalne i nie mają osobnego szyfrowania. Wyszukiwanie obejmuje treść, opis i nazwę aplikacji, bez OCR zdjęć. W oknie Półki **⌘N** tworzy wpis. Kliknięcie kosza wymaga potwierdzenia i przenosi cały folder wpisu do Kosza macOS. Domyślnie okno Półki prosi system macOS o pominięcie podczas przechwytywania ekranu; aby pokazać je na nagraniu lub transmisji, włącz **Ustawienia → Zachowanie → Nagrywanie i transmisje → Pokaż Półkę Hyperglide w nagraniach i transmisjach**.
 
 ## Model, effort i Astra
 
@@ -105,28 +121,19 @@ W pasku kliknij nazwę modelu, aby go zmienić. Kliknij poziom obok, aby odsłon
 - „Przełącz na Astrę” wybiera **Codex · GPT-6.3 Astra**.
 - „Ustaw effort na wysoki” zmienia poziom na **High**. Dostępne wartości zależą od modelu.
 - „Wróć do Sonneta” przywraca Claude Code.
-
-### Wybór dostawcy AI
-
-1. Otwórz **Ustawienia → AI** i rozwiń **Dodaj dostawcę**. Możesz też wybrać **+ Dodaj dostawcę…** w menu modelu na pasku. Przeglądanie listy nie zmienia aktywnego modelu.
-2. Wybierz grupę **Konto**, **OpenCode**, **Lokalnie**, **Klucz API** lub **Własny serwer**. Kliknij **Konfiguruj**.
-3. Jeśli używasz własnego serwera, najpierw sprawdź jego adres. Jeśli dostawca wymaga klucza API, wklej go i kliknij **Zapisz** obok pola klucza. Wybierz model i kliknij **Testuj połączenie**, aby wysłać krótkie zapytanie testowe.
-4. Kliknij **Użyj modelu**, aby przełączyć się na tego dostawcę. **Zapisz** zachowuje konfigurację bez przełączania. Przy aktywnym dostawcy przycisk nazywa się **Zapisz i używaj**.
-
-### Logowanie do Codexa przez ChatGPT
-
-1. Zainstaluj [Codex CLI](https://developers.openai.com/codex/cli/). Hyperglide go nie zawiera. Potrzebujesz też konta ChatGPT z dostępem do Codexa.
-2. W **Ustawienia → AI → Dodaj dostawcę** znajdź **Codex (logowanie ChatGPT)** w grupie **Konto** i kliknij **Konfiguruj**.
-3. Kliknij **Zaloguj przez ChatGPT** i dokończ logowanie w przeglądarce. Masz na to 5 minut. Jeśli widzisz już **Zalogowano przez ChatGPT**, pomiń ten krok.
-4. Wybierz model i kliknij **Użyj modelu**. **Odśwież modele** pobiera listę modeli z konta.
-
-Hyperglide i Codex CLI na tym Macu korzystają ze wspólnej sesji. Jeśli Codex używa klucza API lub innego konta, Hyperglide zapyta przed zmianą sesji. Aby zalogować się ręcznie, uruchom `codex login` w Terminalu, a potem kliknij **Sprawdź ponownie** w Hyperglide.
-
-Dostawca **OpenAI** w grupie **Klucz API** korzysta z klucza i osobnego rozliczenia.
-
-### Astra Clips
+- Wybierz **Ustawienia → AI → Dodaj dostawcę → Codex (logowanie ChatGPT)**. Jeśli masz już aktywną sesję w Codex CLI, Hyperglide pobierze listę modeli. W przeciwnym razie wybierz **Zaloguj przez ChatGPT** i dokończ logowanie w przeglądarce. Zmiana konta dotyczy również Codex CLI. OpenAI rozlicza dostęp przez API osobno.
 
 **Astra Clips** wymaga osobnej zgody w ustawieniach, wybranej Astry, dostępnego skrótu, dozwolonych zrzutów, wejścia obrazu i uprawnienia do nagrywania ekranu. Włącz klipy, odtwórz materiał i trzymaj **⌃⌥V**. Po zwolnieniu skrótu lub po 10 sekundach Hyperglide przesyła do OpenAI do 20 klatek z ekranu pod kursorem i dźwięk systemowy. Mogą być widoczne i słyszalne inne aplikacje. Klip nie zawiera mikrofonu. W czasie nagrywania **Esc** odrzuca materiał. Po wysłaniu zatrzymanie analizy nie cofa transmisji. Wynik jest opisem do czytania, bez wykonywania poleceń.
+
+### Jak zapisać połączenie API
+
+W **Ustawieniach → AI** wybierz dostawcę lub własny serwer. Adres bazowy może zawierać port i ścieżkę, np. `https://gateway.example/v1`. Klucz wpisz w polu **Klucz API**. Hyperglide zapisze go w Pęku kluczy dopiero przy zapisie konfiguracji.
+
+- **Zapisz** zachowuje konfigurację nieaktywnej usługi. Nadal korzystasz z dotychczasowego modelu.
+- **Użyj modelu** zapisuje konfigurację i przełącza model. Przy edycji aktywnego połączenia wybierz **Zapisz i używaj**.
+- **Usuń klucz** wymaga potwierdzenia. Do czasu zapisania zmian możesz cofnąć usunięcie.
+
+**Odśwież modele** i **Testuj połączenie** mogą wysłać klucz z formularza jeszcze przed zapisem. Najpierw sprawdź adres odbiorcy. Test wysyła krótkie pytanie bez zrzutu ekranu i historii rozmowy. Dostawca może naliczyć opłatę. Jeśli lista modeli zwróci błąd 404, wpisz znany identyfikator w polu **Własny model**. Przy odmowie dostępu sprawdź klucz i uprawnienia konta.
 
 ## Screen Studio
 
@@ -142,11 +149,42 @@ W Screen Studio włącz lokalny serwer MCP. Wybierz wcześniej właściwy mikrof
 | „Status nagrywania” | Sprawdzenie stanu, czasu i liczby markerów oraz synchronizacja trybu prezentacji |
 | „Wyczyść adnotacje” | Usunięcie rysunków Hyperglide |
 
-Do nagrywania strzałek i podpisów wybierz **ekran albo obszar**. Przy pojedynczym oknie osobna nakładka Hyperglide może nie trafić do filmu. W **Behavior → Screen drawings** włącz **Presentation Mode · Screen Studio** przed ręcznym startem. Jeśli chcesz pokazać kroki bez znikania po ruchu myszą, wyłącz oba przełączniki usuwania. Powiedz np. „Pokaż mi po kolei, gdzie wybrać model, poziom rozumowania i przycisk wysyłania”. Po ujęciu powiedz „Wyczyść adnotacje” i wyłącz ręczny tryb prezentacji.
+Do nagrywania strzałek i podpisów wybierz **ekran albo obszar**. Przy pojedynczym oknie osobna nakładka Hyperglide może nie trafić do filmu. W **Zachowanie → Rysunki na ekranie → Tryb prezentacji** (ang. **Behavior → Screen drawings → Presentation Mode**) włącz tryb prezentacji przed ręcznym startem. Jeśli chcesz pokazać kroki bez znikania po ruchu myszą, wyłącz oba przełączniki usuwania. Powiedz np. „Pokaż mi po kolei, gdzie wybrać model, poziom rozumowania i przycisk wysyłania”. Po ujęciu powiedz „Wyczyść adnotacje” i wyłącz ręczny tryb prezentacji.
 
-Tryb **Presentation Mode** udostępnia adnotacje nagrywarce i wyłącza sygnały PTT, czytanie odpowiedzi, poświatę i przyciski usuwania. Hyperglide włącza go przy rozpoczęciu nagrania z własnego paska. Jeśli nagrywasz ręcznie, użyj przełącznika w menu lub sprawdź status. Mikrofon Screen Studio może zarejestrować Twoje komendy. Po błędzie lub przekroczeniu czasu sprawdź status przed kolejną próbą.
+**Tryb prezentacji** (**Presentation Mode**) udostępnia adnotacje nagrywarce i wyłącza sygnały PTT, czytanie odpowiedzi, poświatę i przyciski usuwania. Hyperglide włącza go przy rozpoczęciu nagrania z własnego paska (jeśli zgoda **Pokaż pasek Hyperglide w nagraniach i transmisjach** jest wyłączona, pasek chowa się przy starcie nagrania). Jeśli nagrywasz ręcznie, użyj przełącznika w menu lub sprawdź status. Mikrofon Screen Studio może zarejestrować Twoje komendy. Po błędzie lub przekroczeniu czasu sprawdź status przed kolejną próbą.
 
 ## T3 Code
+
+**Z Półki do T3**. „Wklej z półki do nowego wątku w T3” otwiera nowy szkic w bieżącym kontekście T3 Code. Możesz też powiedzieć „Skopiuj ostatni wpis z półki i wklej go do nowego wątku w T3 bez wysyłania”. Jeśli masz już otwarte puste pole wiadomości, użyj „Wklej z półki do T3” lub „Półka do T3”. Obie komendy rozpoznają również wymowę „te trzy”.
+
+**Jak liczyć wpisy.** Półka numeruje od najnowszego. „Wpis” liczy całą listę, „screen” liczy obrazy, a „tekst” wpisy bez obrazu. Obraz ze schowka też ma numer screena. Filtry **Wszystkie**, **Screeny** i **Teksty** oraz wyszukiwanie zachowują oba numery. Po dodaniu lub usunięciu wpisu numery mogą się zmienić.
+
+Załóżmy, że na Półce masz od góry obraz A, tekst, obraz B z opisem „Poprawić przycisk”, obraz C i obraz D. Gdy T3 jest na pierwszym planie i masz otwarte puste pole wiadomości, możesz użyć krótkiej komendy.
+
+| Powiedz | W szkicu T3 |
+|---|---|
+| „Wklej drugi wpis” | Tekst z pozycji 2 |
+| „Wklej pierwszy tekst” | Ten sam tekst |
+| „Wklej drugi screen” | Sam obraz B z pozycji 3 |
+| „Wklej drugi screen z opisem” | Obraz B z pozycji 3 i „Poprawić przycisk” |
+| „Wklej drugi wpis z opisem” | W tym przykładzie próba zatrzyma się, bo wpis 2 jest tekstem |
+| „Wklej screen 4 do T3 Code” | Obraz D z pozycji 5, bez opisu |
+
+**Dwa monitory.** Hyperglide pobiera materiał z lokalnego archiwum. Możesz zostawić Półkę na innym ekranie albo ją zamknąć. Przy krótkiej komendzie, także „Wklej screen 4 do T3 Code”, najpierw ustaw kursor w pustym szkicu T3. Jeśli widzisz pole odpowiedzi na pytanie, wróć do pola nowej wiadomości. W razie odmowy sprawdź treść szkicu i powtórz komendę z tym samym numerem.
+
+**Pełne komendy.** Powiedz „Wklej drugi wpis z półki do T3” lub „Wklej drugi screen z opisem z półki do nowego wątku w T3 Code”. Działają też przy zamkniętym oknie Półki. Jeśli powiesz „Wklej drugi screen z półki do obecnego wątku w T3”, Hyperglide użyje wyłącznie pustego pola, które było aktywne w T3 w chwili przyjęcia komendy. Zmiana wątku przerwie próbę. Bez numeru Hyperglide używa zaznaczonego wpisu na otwartej Półce lub najnowszego wpisu po jej zamknięciu. „Wklej screen z półki do nowego wątku w T3 Code” i przycisk **Do T3** dołączają tylko obraz.
+
+**Opis obrazu.** Przy obrazie wybierz **Dodaj opis** lub **Edytuj opis**, wpisz tekst i zapisz. „Z opisem” dołącza opis tego konkretnego obrazu. Jeśli brakuje opisu, Hyperglide zatrzyma próbę. Aby wkleić sam obraz, powtórz tę samą komendę z tym samym numerem, pomijając „z opisem”. Gdy w szkicu pojawi się tylko obraz, sprawdź pole wiadomości przed kolejną próbą.
+
+Hyperglide otwiera szkic i sprawdza puste pole. Tekst wstawia bezpośrednio. Dla obrazu używa na chwilę schowka macOS i przywraca poprzednią zawartość, o ile w międzyczasie nikt nie skopiował czegoś nowego. Menedżer schowka może zachować kopię. Hyperglide nie naciska Entera. T3 może zapisywać szkice zgodnie z własnymi ustawieniami.
+
+**Własnymi słowami.** Przy modelu podłączonym przez API albo przez Claude Code możesz też powiedzieć „Weź, proszę, wklej screen jeden z półki” albo „Chciałbym skopiować ostatni tekst z półki”. Zdanie musi nazywać półkę i wpis oraz prosić o jedną czynność: wklej, skopiuj albo pokaż. Model wskazuje wpis, a Hyperglide sprawdza, czy odpowiedź zgadza się z Twoim zdaniem, i dopiero wtedy wykonuje komendę. Jeśli nie podasz numeru, a pasuje kilka wpisów, przed wklejeniem albo skopiowaniem zobaczysz pytanie z numerem i opisem wpisu wybranego przez model. Gdy coś się nie zgadza, zobaczysz dotychczasową podpowiedź i nic się nie wykona. Co dostaje model, opisuje sekcja [Prywatność](#prywatność).
+
+**Własna fraza.** W **Ustawienia → Komendy → Półka Hyperglide** kliknij plus przy wariancie z opisem lub bez niego. Wybierz, czy wklejasz do otwartego pola, czy do nowego wątku. Wpisz np. „Materiał do kodu”, zapisz i sprawdź frazę w podglądzie. W swoich komendach ołówkiem zmienisz frazę lub akcję, a koszem usuniesz skrót. Wpis na Półce pozostanie bez zmian.
+
+Jeśli nie widzisz miniatury, sprawdź bieżący szkic przed ponowieniem. Możesz użyć **Kopiuj obraz** i ręcznie wkleić załącznik przez **⌘V**.
+
+**Z dyktowania do T3**
 
 „Otwórz T3 Code” uruchamia aplikację lub przenosi ją na pierwszy plan. „Wpisz w T3 Code. Przygotuj testy do tej zmiany” przygotowuje szkic. Hyperglide wkleja go tylko po wykryciu pustego pola wiadomości. W innych przypadkach zastępuje zawartość schowka szkicem i informuje o **⌘V**. Wysyłka, wybór projektu, wątku i agenta pozostają po Twojej stronie.
 
@@ -185,6 +223,10 @@ Gdy pytam „jak” albo „gdzie” coś zrobić w aplikacji, wskaż elementy n
 ## Prywatność
 
 Polecenia rozpoznane lokalnie obsługuje aplikacja. Swobodny tekst trafia do wybranego modelu wraz z kontekstem ekranu zgodnie z ustawieniami. Błąd rozpoznania mowy może sprawić, że fraza zostanie potraktowana jako swobodny tekst. Do poufnych zapisków używaj **⌘N** w schowku. Rozpoznawanie na żywo używa mechanizmów Apple, które mogą skorzystać z serwerów Apple. W zwykłym trybie gotowy model lokalny przygotowuje ostateczny tekst. Jeśli nie zdąży lub zwróci nieprawdopodobny zapis, Hyperglide korzysta z transkrypcji Apple. W trybie przytrzymania bez Apple nie ma tego przełączenia. Codex może dołączać globalne instrukcje z `~/.codex/AGENTS.md`. Konto ChatGPT ma własne limity.
+
+**Półka i model.** Gdy poprosisz o wpis z Półki słowami, których Hyperglide nie zna („Weź, proszę, wklej screen jeden z półki”), a aktywny jest model podłączony przez API albo Claude Code, wybrany model dostaje osobne, jednorazowe zapytanie. Zawiera ono Twoje zdanie, spis najwyżej 50 najnowszych wpisów (numer, rodzaj, aplikacja, zaznaczony wiersz) i **opisy screenów**, skrócone do 120 znaków. Obrazy oraz treść tekstów, zaznaczeń i wpisów ze schowka nie wychodzą z Maca. Spis nie trafia do zwykłych zadań asystenta. Zanim pójdzie pierwszy raz, Hyperglide raz o tym poinformuje. Wyłączysz to przełącznikiem **Ustawienia → Komendy → Model rozpoznaje komendy, których nie znam**; wtedy spis nie jest wysyłany nigdy. Przy Claude Code spis trafia do osobnego, jednorazowego procesu bez narzędzi. Codex i OpenCode na razie nie dostają spisu.
+
+Wpis wklejony do aplikacji jest od tej chwili na ekranie. Może trafić do modelu w kolejnym zadaniu, tak jak po ręcznym wklejeniu.
 
 Przed zrzutem usuń z ekranu poufne treści. Hyperglide pomija wartości zabezpieczonych pól w drzewie dostępności. Widoczne informacje mogą jednak zostać uwiecznione na obrazie.
 

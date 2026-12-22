@@ -37,6 +37,19 @@ enum ActuationAX {
         var element: AXUIElement?
         var role: String?
         var security: FieldSecurity
+        /// The field's title, description and placeholder and the text of the element that labels it, as far
+        /// as it has them; its help text only when it has none of those.
+        var labels: [String] = []
+
+        /// A password field, by its kind or by its label (a password shown as plain text is an
+        /// ordinary text field, a table cell or a custom editor). The label doesn't count on something
+        /// that clearly takes no text, so a "Forgot password?" button or a "Passwords" window is not one.
+        /// A label that was read counts even when the rest of the reading failed (`.unknown`).
+        var isPassword: Bool {
+            if security == .secure { return true }
+            if let role, SetFocusCheck.neverTakesText(role: role) { return false }
+            return labels.contains(where: ConsentGuard.isPasswordLabel)
+        }
 
         /// Both readings name the same (known) element.
         func isSameElement(as other: FocusedField) -> Bool {
@@ -50,6 +63,15 @@ enum ActuationAX {
         var length: Int?
         var selectionLocation: Int?
         var selectionLength: Int?
+
+        /// Whether exactly `count` units were inserted since `before`. Both the length and the caret must
+        /// be known in both readings and agree.
+        func shows(inserted count: Int, since before: TextState) -> Bool {
+            guard let length, let oldLength = before.length,
+                  let selectionLocation, let oldLocation = before.selectionLocation else { return false }
+            return length == oldLength - (before.selectionLength ?? 0) + count
+                && selectionLocation == oldLocation + count && (selectionLength ?? 0) == 0
+        }
     }
 
     /// The focused text element and its state just before a paste.
@@ -102,6 +124,26 @@ enum ActuationAX {
     static func focusedField() async -> FocusedField {
         let context = FocusContext.current()
         return await Task.detached(priority: .userInitiated) { readFocusedField(context) }.value
+    }
+
+    /// Reads any element the way `focusedField` reads the focused one, off the main thread.
+    static func describeField(_ element: AXUIElement) async -> FocusedField {
+        let box = ElementBox(element: element)
+        return await Task.detached(priority: .userInitiated) { () -> FocusedField in
+            var partial: FocusedField?
+            for timeout in [queryTimeout, retryTimeout] {
+                guard let field = describe(box.element, using: .live(timeout: timeout)) else { continue }
+                if field.security != .unknown || field.isPassword { return field }
+                partial = field
+            }
+            return partial ?? FocusedField(element: box.element, role: nil, security: .unknown)
+        }.value
+    }
+
+    /// The length and selection of `element`; nil when it reports neither.
+    static func textState(of element: AXUIElement) async -> TextState? {
+        let box = ElementBox(element: element)
+        return await Task.detached(priority: .userInitiated) { readTextState(box.element) }.value
     }
 
     /// The focused text element and its current length and selection, to notice when a paste
@@ -206,10 +248,15 @@ enum ActuationAX {
     }
 
     private static func readFocusedField(_ context: FocusContext) -> FocusedField {
+        var partial: FocusedField?
         for timeout in [queryTimeout, retryTimeout] {
             switch lookUpFocus(context, timeout: timeout) {
             case .element(let element):
-                if let field = describe(element, timeout: timeout) { return field }
+                // A partial answer gets the second try too, before the kind counts as unknown. A password
+                // label in it is enough.
+                guard let field = describe(element, using: .live(timeout: timeout)) else { continue }
+                if field.security != .unknown || field.isPassword { return field }
+                partial = field
             case .ownProcess, .nothing:
                 return FocusedField(element: nil, role: nil, security: .notSecure)
             case .timedOut:
@@ -218,29 +265,115 @@ enum ActuationAX {
                 return FocusedField(element: nil, role: nil, security: .unknown)
             }
         }
-        return FocusedField(element: nil, role: nil, security: .unknown)
+        return partial ?? FocusedField(element: nil, role: nil, security: .unknown)
     }
 
-    /// Role and secure-ness of the focused element; nil when it didn't answer in time or went
-    /// away mid-read (focus moved), so the caller tries again.
-    private static func describe(_ element: AXUIElement, timeout: Float) -> FocusedField? {
-        AXUIElementSetMessagingTimeout(element, timeout)
-        let attributes = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
-        var values: CFArray?
-        switch AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) {
-        case .success:
-            break
-        case .cannotComplete, .invalidUIElement:
-            return nil
-        default:
-            return FocusedField(element: element, role: nil, security: .unknown)
+    /// The two kinds of accessibility reads `describe` makes; tests answer them.
+    struct FieldReader {
+        var values: (_ element: AXUIElement, _ attributes: [String]) -> (status: AXError, values: [AnyObject])
+        var value: (_ element: AXUIElement, _ attribute: String) -> (status: AXError, value: AnyObject?)
+        /// The app that the element belongs to.
+        var bundleID: (_ element: AXUIElement) -> String? = { _ in nil }
+
+        static func live(timeout: Float) -> FieldReader {
+            FieldReader(values: { element, attributes in
+                AXUIElementSetMessagingTimeout(element, timeout)
+                var values: CFArray?
+                let status = AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray,
+                                                                    AXCopyMultipleAttributeOptions(), &values)
+                return (status, values as? [AnyObject] ?? [])
+            }, value: { element, attribute in
+                AXUIElementSetMessagingTimeout(element, timeout)
+                var value: CFTypeRef?
+                let status = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+                return (status, value)
+            }, bundleID: { element in
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(element, &pid) == .success else { return nil }
+                return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+            })
         }
-        guard let list = values as? [AnyObject], list.count == 2 else {
-            return FocusedField(element: element, role: nil, security: .unknown)
+    }
+
+    /// A read that says for sure what the attribute is, or that there is none.
+    private static func isSettled(_ status: AXError) -> Bool {
+        status == .success || status == .noValue || status == .attributeUnsupported
+    }
+
+    /// Role, secure-ness and labels of an element; nil when it didn't answer in time or went away
+    /// mid-read (focus moved), so the caller tries again. Every label that could be read is kept; when
+    /// any read failed, the kind of an otherwise ordinary field is unknown.
+    static func describe(_ element: AXUIElement, using read: FieldReader) -> FocusedField? {
+        let basic = read.values(element, [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                                          kAXPlaceholderValueAttribute])
+        var field: FocusedField
+        switch basic.status {
+        case .success: field = focusedField(element, values: basic.values, bundleID: { read.bundleID(element) })
+        case .cannotComplete, .invalidUIElement: return nil
+        default: field = FocusedField(element: element, role: nil, security: .unknown)
         }
+        // More labels can't change a protected field, or something that takes no text.
+        if field.security == .secure { return field }
+        if let role = field.role, SetFocusCheck.neverTakesText(role: role) { return field }
+
+        var allSettled = true
+        func text(_ element: AXUIElement, _ attribute: String) -> String? {
+            let answer = read.value(element, attribute)
+            if !isSettled(answer.status) || (answer.status == .success && !(answer.value is String)) { allSettled = false }
+            return answer.status == .success ? answer.value as? String : nil
+        }
+        var linked: [String] = []
+        let link = read.value(element, kAXTitleUIElementAttribute)
+        if link.status == .success, let title = axElement(link.value) {
+            // The separate label beside the field. Its value is read only when it is static text.
+            let answer = read.values(title, [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute])
+            if answer.status == .success, answer.values.count == 3 {
+                if answer.values.contains(where: isUnsettledAXError) { allSettled = false }
+                linked = answer.values.dropFirst().compactMap { $0 as? String }
+                if answer.values[0] as? String == kAXStaticTextRole, let value = text(title, kAXValueAttribute) { linked.append(value) }
+            } else {
+                allSettled = false
+            }
+        } else if link.status == .success || !isSettled(link.status) {
+            allSettled = false
+        }
+        field = adding(linked: linked, help: text(element, kAXHelpAttribute), to: field)
+        if !allSettled { field.security = .unknown }
+        return field
+    }
+
+    /// Adds the labels that take further reads. Help is often a sentence about the whole form ("Enter your
+    /// e-mail and password"), so it counts only for a field without any other label, as in the element list.
+    static func adding(linked: [String], help: @autoclosure () -> String?, to field: FocusedField) -> FocusedField {
+        var result = field
+        result.labels += linked
+        if result.labels.allSatisfy({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }), let help = help() {
+            result.labels.append(help)
+        }
+        return result
+    }
+
+    /// Builds the reading from role, subrole, title, description and placeholder, in that order. An
+    /// attribute the field doesn't have is fine; one that failed to read leaves the kind unknown.
+    static func focusedField(_ element: AXUIElement, values: [AnyObject],
+                             bundleID: () -> String? = { nil }) -> FocusedField {
+        guard values.count == 5 else { return FocusedField(element: element, role: nil, security: .unknown) }
         let secure = kAXSecureTextFieldSubrole as String
-        let isSecure = list.contains { ($0 as? String) == secure }
-        return FocusedField(element: element, role: list[0] as? String, security: isSecure ? .secure : .notSecure)
+        let security: FieldSecurity
+        if values.prefix(2).contains(where: { ($0 as? String) == secure }) {
+            security = .secure
+        } else {
+            // Apple Notes always fails on the description of a note's text area. Only that app, role, attribute and
+            // error are let through; everything else that failed to read leaves the kind unknown.
+            let isUnknown = values.enumerated().contains { index, value in
+                guard isUnsettledAXError(value) else { return false }
+                return !(index == 3 && axError(value) == .failure && values[0] as? String == kAXTextAreaRole
+                         && bundleID() == "com.apple.Notes")
+            }
+            security = isUnknown ? .unknown : .notSecure
+        }
+        return FocusedField(element: element, role: values[0] as? String, security: security,
+                            labels: values.dropFirst(2).compactMap { $0 as? String })
     }
 
     /// Length and selection of a text element; nil if it reports neither.
@@ -308,7 +441,8 @@ extension ActuationAX {
         let attributes = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXEnabledAttribute] as CFArray
         var values: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
-              let list = values as? [AnyObject], list.count == 4 else { return nil }
+              let list = values as? [AnyObject], list.count == 4,
+              !list.contains(where: isFatalAXError) else { return nil }
         func string(_ object: AnyObject) -> String? { object as? String }
         return Identity(role: string(list[0]), title: string(list[1]), description: string(list[2]),
                         enabled: boolValue(list[3]))
@@ -398,14 +532,11 @@ extension ActuationAX {
 // MARK: - What Return or Space would press
 
 extension ActuationAX {
-    /// Children of a window looked at for an open sheet.
-    private static let maxSheetSearchChildren = 16
     /// Elements visited, and texts kept, while reading a sheet's or window's text.
     private static let maxTextVisits = 60
     private static let maxTexts = 40
     /// Total time the key check may spend reading. Each read is capped by `queryTimeout`, but the
-    /// sheet search and the text walk make up to 80 of them; past this the check stops reading and
-    /// judges what it has (an app that slow gets no question from here, the risk gate's check stands).
+    /// sheet search and text walk share this limit. An incomplete read stops the key.
     private static let keyTargetBudget: UInt64 = 400_000_000
 
     /// A deadline for the key check's reads.
@@ -419,9 +550,8 @@ extension ActuationAX {
 
     /// The focused element and the default button of the sheet or window the keys go to, read live
     /// off the main thread with the short query timeout. The container's text is read only when it
-    /// could change the answer (`LiveKeyCheck.needsContainerText`). Nil when the focus couldn't be
-    /// read (the app didn't answer, AX failed, or Glide itself has focus): the caller then relies
-    /// on the risk gate's check from when the batch was sent.
+    /// could change the answer (`LiveKeyCheck.needsContainerText`). Nil stops the key when focus
+    /// or the default action could not be verified.
     @MainActor
     static func keyTarget(for key: String) async -> LiveKeyCheck.Target? {
         let context = FocusContext.current()
@@ -452,18 +582,40 @@ extension ActuationAX {
         if container == nil, !budget.isSpent, let app = focusedApplication(frontmostPID: context.frontmostPID) {
             container = attributeElement(app, kAXFocusedWindowAttribute)
         }
-        guard var container, !budget.isSpent else { return LiveKeyCheck.Target(focused: focused, defaultButton: nil) }
-        // A sheet takes the keys of its window.
-        if stringAttribute(container, kAXRoleAttribute) == kAXWindowRole, let sheet = openSheet(of: container, budget: budget) {
-            container = sheet
+        guard let container, let active = activeContainer(container, budget: budget) else { return nil }
+        var target = LiveKeyCheck.Target(focused: focused, defaultButton: nil)
+        if wantsDefault {
+            switch defaultButton(in: active) {
+            case .unreadable: return nil
+            case .absent: break
+            case .found(_, let info): target.defaultButton = info
+            }
         }
-        guard !budget.isSpent else { return LiveKeyCheck.Target(focused: focused, defaultButton: nil) }
-        let defaultButton = wantsDefault ? attributeElement(container, kAXDefaultButtonAttribute).flatMap(buttonInfo) : nil
-        var target = LiveKeyCheck.Target(focused: focused, defaultButton: defaultButton)
-        if !budget.isSpent, LiveKeyCheck.needsContainerText(key: key, focused: focused, defaultButton: defaultButton) {
-            target.containerText = containerText(container, budget: budget)
+        guard !budget.isSpent else { return nil }
+        if LiveKeyCheck.needsContainerText(key: key, focused: focused, defaultButton: target.defaultButton) {
+            target.containerText = containerText(active, budget: budget)
         }
-        return target
+        return budget.isSpent ? nil : target
+    }
+
+    enum DefaultButtonRead {
+        case absent
+        case found(AXUIElement, UIElementInfo)
+        case unreadable
+    }
+
+    static func defaultButtonRead(status: AXError, value: CFTypeRef?) -> DefaultButtonRead {
+        if status == .noValue { return .absent }
+        guard status == .success, let element = axElement(value), let info = buttonInfo(element),
+              !info.label.isEmpty else { return .unreadable }
+        return .found(element, info)
+    }
+
+    private static func defaultButton(in container: AXUIElement) -> DefaultButtonRead {
+        AXUIElementSetMessagingTimeout(container, queryTimeout)
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(container, kAXDefaultButtonAttribute as CFString, &value)
+        return defaultButtonRead(status: status, value: value)
     }
 
     /// The focused element as the key check sees it, and its top-level element (window or sheet).
@@ -473,7 +625,8 @@ extension ActuationAX {
                           kAXEnabledAttribute, kAXTopLevelUIElementAttribute] as CFArray
         var values: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
-              let list = values as? [AnyObject], list.count == 6 else { return nil }
+              let list = values as? [AnyObject], list.count == 6, list[0] is String,
+              !list.contains(where: isFatalAXError) else { return nil }
         let identity = Identity(role: list[0] as? String, title: list[2] as? String, description: list[3] as? String,
                                 enabled: boolValue(list[4]))
         let info = UIElementInfo(id: 0, role: identity.role ?? "", subrole: list[1] as? String, label: identity.label ?? "",
@@ -487,19 +640,20 @@ extension ActuationAX {
         return UIElementInfo(id: 0, role: role, label: identity.label ?? "", frame: .zero, enabled: identity.enabled ?? true)
     }
 
-    /// The sheet open on `window`, if any (sheets usually come last among its children).
-    private static func openSheet(of window: AXUIElement, budget: ReadBudget) -> AXUIElement? {
-        AXUIElementSetMessagingTimeout(window, queryTimeout)
+    /// Return the sheet that would receive the key, or the window when the search found no sheet.
+    private static func activeContainer(_ window: AXUIElement, budget: ReadBudget) -> AXUIElement? {
+        guard !budget.isSpent, let role = stringAttribute(window, kAXRoleAttribute) else { return nil }
+        guard role == kAXWindowRole else { return window }
         var array: CFArray?
-        guard AXUIElementCopyAttributeValues(window, kAXChildrenAttribute as CFString, 0, maxSheetSearchChildren,
+        guard AXUIElementCopyAttributeValues(window, kAXChildrenAttribute as CFString, 0, maxConsentVisits + 1,
                                              &array) == .success,
-              let children = array as? [AnyObject] else { return nil }
+              let children = array as? [AnyObject], children.count <= maxConsentVisits else { return nil }
         for child in children.reversed() {
-            guard !budget.isSpent else { return nil }
-            guard let element = axElement(child) else { continue }
-            if stringAttribute(element, kAXRoleAttribute) == kAXSheetRole { return element }
+            guard !budget.isSpent, let element = axElement(child),
+                  let role = stringAttribute(element, kAXRoleAttribute) else { return nil }
+            if role == kAXSheetRole { return element }
         }
-        return nil
+        return budget.isSpent ? nil : window
     }
 
     /// The title and first texts of a sheet or window (`ElementLayers.dialogText`), from a bounded
@@ -612,5 +766,509 @@ extension ActuationAX {
         guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
               let list = values as? [AnyObject], list.count == 2 else { return nil }
         return (role: list[0] as? String, parent: axElement(list[1]))
+    }
+}
+
+// MARK: - Live consent snapshots
+
+extension ActuationAX {
+    private static let axIdentifierAttribute = "AXIdentifier"
+    private static let maxConsentVisits = 120
+    private static let consentBudget: UInt64 = 600_000_000
+    private static let formControlRoles: Set<String> = [
+        "AXTextField", "AXTextArea", "AXSecureTextField", "AXComboBox", "AXPopUpButton",
+        "AXCheckBox", "AXRadioButton", "AXSwitch", "AXDateField", "AXSlider",
+    ]
+    private static let fatalAXErrors: Set<AXError> = [
+        .cannotComplete, .failure, .apiDisabled, .invalidUIElement, .notEnoughPrecision,
+    ]
+
+    /// Hit-tested element info for coordinate clicks and drops.
+    struct HitElement: @unchecked Sendable {
+        var element: AXUIElement
+        var pid: pid_t
+        var info: UIElementInfo
+        var dialog: String?
+        /// Its kind and all its labels (`info` has only the first one).
+        var field: FocusedField?
+    }
+
+    /// Hit-tests `point` (Quartz global) off the main thread and describes the hit element.
+    /// Returns `nil` when nothing outside Glide is hit or the element cannot be read.
+    @MainActor
+    static func hitElement(at point: CGPoint) async -> HitElement? {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        return await Task.detached(priority: .userInitiated) { () -> HitElement? in
+            let systemWide = AXUIElementCreateSystemWide()
+            AXUIElementSetMessagingTimeout(systemWide, queryTimeout)
+            var hitRef: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hitRef) == .success,
+                  let hit = hitRef else { return nil }
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(hit, &pid) == .success, pid != ownPID else { return nil }
+            guard let described = readElementDetails(hit) else { return nil }
+            let budget = ReadBudget(nanoseconds: keyTargetBudget)
+            let dialog: String?
+            if let top = attributeElement(hit, kAXTopLevelUIElementAttribute),
+               let role = stringAttribute(top, kAXRoleAttribute),
+               role == kAXSheetRole || role == "AXDialog" || role == "AXPopover" {
+                dialog = containerText(top, budget: budget)
+            } else {
+                dialog = nil
+            }
+            let info = UIElementInfo(id: 0, role: described.role ?? "", subrole: described.subrole,
+                                     label: described.label ?? "", frame: .zero,
+                                     enabled: described.enabled ?? true, dialog: dialog)
+            let field = describe(hit, using: .live(timeout: queryTimeout)) ?? FocusedField(element: hit, role: nil, security: .unknown)
+            return HitElement(element: hit, pid: pid, info: info, dialog: dialog, field: field)
+        }.value
+    }
+
+    /// Captures a live `ConsentSnapshot` describing the exact operation, target app/window/element
+    /// identity, active dialog warning text, and significant form fields (recipient, amount, subject,
+    /// content, etc.). Sensitive values are redacted and only stored as salted SHA-256 digests.
+    @MainActor
+    static func captureConsentSnapshot(
+        operation: ConsentOperation,
+        operationDetail: String?,
+        rawOperationPayload: String,
+        isRisky: Bool,
+        salt: Data,
+        elementID: Int?,
+        axElement: AXUIElement?,
+        point: CGPoint?,
+        typedText: String?,
+        typedTextIsSensitive: Bool,
+        expectedApp: (pid: Int32, name: String, bundleID: String?)? = nil,
+        isKeyAction: Bool = false,
+        keyName: String? = nil,
+        allowMissingWindow: Bool = false
+    ) async -> ConsentReadResult {
+        let context = FocusContext.current()
+        let frontApp = expectedApp ?? NSWorkspace.shared.frontmostApplication.map {
+            (pid: $0.processIdentifier, name: $0.localizedName ?? L10n.tr("risk.app_fallback"), bundleID: $0.bundleIdentifier)
+        }
+        let targetBox = axElement.map(ElementBox.init)
+        return await Task.detached(priority: .userInitiated) { () -> ConsentReadResult in
+            readConsentSnapshot(
+                context: context,
+                frontApp: frontApp,
+                operation: operation,
+                operationDetail: operationDetail,
+                rawOperationPayload: rawOperationPayload,
+                isRisky: isRisky,
+                salt: salt,
+                elementID: elementID,
+                targetElement: targetBox?.element,
+                point: point,
+                typedText: typedText,
+                typedTextIsSensitive: typedTextIsSensitive,
+                isKeyAction: isKeyAction,
+                keyName: keyName,
+                allowMissingWindow: allowMissingWindow
+            )
+        }.value
+    }
+
+    /// Recheck the actual click point, including an icon or title inside its button.
+    static func hits(_ target: AXUIElement, at point: CGPoint) -> Bool {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, queryTimeout)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success else { return false }
+        for _ in 0..<8 {
+            guard let element = hit else { break }
+            if CFEqual(element, target) { return true }
+            hit = attributeElement(element, kAXParentAttribute)
+        }
+        return false
+    }
+
+    /// Reads the text of the sheet, dialog or popover containing `element`, if any.
+    @MainActor
+    static func dialogText(of element: AXUIElement) async -> String? {
+        let box = ElementBox(element: element)
+        return await Task.detached(priority: .userInitiated) { () -> String? in
+            guard let top = attributeElement(box.element, kAXTopLevelUIElementAttribute),
+                  let role = stringAttribute(top, kAXRoleAttribute),
+                  role == kAXSheetRole || role == "AXDialog" || role == "AXPopover" else { return nil }
+            let budget = ReadBudget(nanoseconds: keyTargetBudget)
+            return containerText(top, budget: budget)
+        }.value
+    }
+
+    private struct ElementDetails {
+        var role: String?
+        var subrole: String?
+        var title: String?
+        var description: String?
+        var placeholder: String?
+        var help: String?
+        var enabled: Bool?
+        var identifier: String?
+        var topLevel: AXUIElement?
+        var window: AXUIElement?
+
+        var label: String? {
+            for candidate in [title, description, placeholder, help] {
+                if let text = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                    return text
+                }
+            }
+            return nil
+        }
+    }
+
+    private static func readElementDetails(_ element: AXUIElement) -> ElementDetails? {
+        AXUIElementSetMessagingTimeout(element, queryTimeout)
+        let attributes = [
+            kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+            kAXPlaceholderValueAttribute, kAXHelpAttribute, kAXEnabledAttribute,
+            axIdentifierAttribute, kAXTopLevelUIElementAttribute, kAXWindowAttribute,
+        ] as CFArray
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
+              let list = values as? [AnyObject], list.count == 10 else { return nil }
+        if isFatalAXError(list[0]) { return nil }
+        return ElementDetails(
+            role: list[0] as? String,
+            subrole: list[1] as? String,
+            title: list[2] as? String,
+            description: list[3] as? String,
+            placeholder: list[4] as? String,
+            help: list[5] as? String,
+            enabled: boolValue(list[6]),
+            identifier: list[7] as? String,
+            topLevel: axElement(list[8]),
+            window: axElement(list[9])
+        )
+    }
+
+    private static func readConsentSnapshot(
+        context: FocusContext,
+        frontApp: (pid: Int32, name: String, bundleID: String?)?,
+        operation: ConsentOperation,
+        operationDetail: String?,
+        rawOperationPayload: String,
+        isRisky: Bool,
+        salt: Data,
+        elementID: Int?,
+        targetElement: AXUIElement?,
+        point: CGPoint?,
+        typedText: String?,
+        typedTextIsSensitive: Bool,
+        isKeyAction: Bool,
+        keyName: String?,
+        allowMissingWindow: Bool
+    ) -> ConsentReadResult {
+        guard let frontApp, frontApp.pid > 0, frontApp.pid != context.ownPID else {
+            return .unverifiable(.unverifiable)
+        }
+        let budget = ReadBudget(nanoseconds: consentBudget)
+        var effectiveElement = targetElement
+        var effectivePID = frontApp.pid
+        var effectiveAppName = frontApp.name
+        var effectiveBundleID = frontApp.bundleID
+
+        if effectiveElement == nil, let point {
+            let systemWide = AXUIElementCreateSystemWide()
+            AXUIElementSetMessagingTimeout(systemWide, queryTimeout)
+            var hitRef: AXUIElement?
+            if AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hitRef) == .success,
+               let hit = hitRef {
+                var hitPID: pid_t = 0
+                if AXUIElementGetPid(hit, &hitPID) == .success, hitPID != context.ownPID {
+                    effectiveElement = hit
+                    effectivePID = hitPID
+                    if hitPID != frontApp.pid, let hitApp = NSRunningApplication(processIdentifier: hitPID) {
+                        effectiveAppName = hitApp.localizedName ?? effectiveAppName
+                        effectiveBundleID = hitApp.bundleIdentifier
+                    }
+                }
+            }
+            guard effectiveElement != nil else { return .unverifiable(.unverifiable) }
+        }
+
+        if isKeyAction {
+            switch lookUpFocus(context, timeout: queryTimeout) {
+            case .element(let focused):
+                if let effectiveElement, !CFEqual(focused, effectiveElement) { return .unverifiable(.changed) }
+                effectiveElement = focused
+            case .nothing, .ownProcess, .timedOut, .failed:
+                return .unverifiable(.unverifiable)
+            }
+        }
+
+        var elementDetails: ElementDetails?
+        if let effectiveElement {
+            guard let details = readElementDetails(effectiveElement) else {
+                return .unverifiable(.unverifiable)
+            }
+            guard let pid = pid(of: effectiveElement), pid != context.ownPID else { return .unverifiable(.unverifiable) }
+            guard pid == frontApp.pid else { return .unverifiable(.changed) }
+            effectivePID = pid
+            elementDetails = details
+        }
+
+        // Determine active container (prefer sheet/dialog/popover, else window of element, else focused window).
+        var container: AXUIElement?
+        if let details = elementDetails {
+            if let top = details.topLevel,
+               let topRole = stringAttribute(top, kAXRoleAttribute),
+               topRole == kAXSheetRole || topRole == "AXDialog" || topRole == "AXPopover" {
+                container = top
+            } else {
+                container = details.window ?? details.topLevel
+            }
+        }
+        if container == nil, !budget.isSpent {
+            if let app = focusedApplication(frontmostPID: effectivePID) {
+                container = attributeElement(app, kAXFocusedWindowAttribute)
+            }
+        }
+        if let window = container {
+            guard let active = activeContainer(window, budget: budget) else { return .unverifiable(.unverifiable) }
+            container = active
+        }
+
+        if container == nil, !allowMissingWindow {
+            return .unverifiable(.unverifiable)
+        }
+
+        let windowTitle = container.flatMap { stringAttribute($0, kAXTitleAttribute) }
+        let windowIdentity = container.map { win in
+            let id = stringAttribute(win, axIdentifierAttribute) ?? ""
+            return "\(effectivePID):\(CFHash(win)):\(id)"
+        }
+        let elementIdentityKey = effectiveElement.map { el in
+            let id = elementDetails?.identifier ?? ""
+            return "\(effectivePID):\(CFHash(el)):\(id)"
+        }
+
+        let targetIdentity = ConsentTargetIdentity(
+            appName: effectiveAppName,
+            bundleID: effectiveBundleID,
+            pid: effectivePID,
+            windowTitle: windowTitle,
+            windowIdentity: windowIdentity,
+            elementRole: elementDetails?.role,
+            elementID: elementID,
+            elementLabel: elementDetails?.label,
+            elementIdentifier: elementDetails?.identifier,
+            elementIdentityKey: elementIdentityKey
+        )
+
+        var fields: [ConsentField] = []
+        var staticTexts: [String] = []
+        var isComplete = true
+
+        if let container {
+            let walk = walkConsentContainer(container, salt: salt, budget: budget)
+            fields.append(contentsOf: walk.fields)
+            staticTexts.append(contentsOf: walk.staticTexts)
+            if !walk.isComplete { isComplete = false }
+        }
+
+        if operation == .delete, isKeyAction, keyName == "delete", effectiveBundleID?.lowercased() == "com.apple.finder" {
+            // Empty Trash acts on the entire bin, so current Finder selection cannot authorize it.
+            guard !rawOperationPayload.contains("shift"), let focused = effectiveElement,
+                  let files = selectedFiles(in: focused, budget: budget) else {
+                return .unverifiable(.unverifiable)
+            }
+            for file in files {
+                fields.append(ConsentField.make(kind: .file, label: "", rawValue: file.path,
+                                                isSensitive: false, isReadable: true, salt: salt))
+            }
+        }
+
+        // For Return / KeypadEnter, also bind the active default button identity so swapping it invalidates consent.
+        if isKeyAction, let keyName, LiveKeyCheck.defaultButtonCounts(key: keyName, focused: elementDetails.map {
+            UIElementInfo(id: 0, role: $0.role ?? "", subrole: $0.subrole, label: $0.label ?? "", frame: .zero, focused: true)
+        }), let container, !budget.isSpent {
+            switch defaultButton(in: container) {
+            case .unreadable: return .unverifiable(.unverifiable)
+            case .absent: break
+            case .found(let defaultBtn, let info):
+                fields.append(ConsentField.make(
+                    kind: .other,
+                    label: "default-button",
+                    rawValue: "\(info.role)|\(info.label)|\(info.enabled)|\(CFHash(defaultBtn))",
+                    isSensitive: false,
+                    isReadable: true,
+                    salt: salt
+                ))
+            }
+        }
+
+        let staticFields = ConsentGuard.extractStaticFields(from: staticTexts, salt: salt)
+        fields.append(contentsOf: staticFields)
+
+        if let typedText {
+            fields.append(ConsentField.make(
+                kind: .content,
+                label: "",
+                rawValue: typedText,
+                isSensitive: typedTextIsSensitive,
+                isReadable: true,
+                salt: salt
+            ))
+        }
+
+        let dialogRaw = ([windowTitle ?? ""] + staticTexts).map { "\($0.utf8.count):\($0)" }.joined()
+        let dialogWarning = ElementLayers.dialogText(title: windowTitle, texts: staticTexts).flatMap { RiskGate.warning(in: $0) }
+        if budget.isSpent { isComplete = false }
+
+        let snapshot = ConsentSnapshot(
+            operation: operation,
+            operationDetail: operationDetail,
+            rawOperationPayload: rawOperationPayload,
+            target: targetIdentity,
+            fields: fields,
+            dialogWarning: dialogWarning,
+            rawDialogWarning: dialogRaw,
+            salt: salt,
+            isComplete: isComplete,
+            isRisky: isRisky
+        )
+        return .verified(snapshot)
+    }
+
+    /// The focused list may keep its AX identity when its selected rows change.
+    private static func selectedFiles(in focused: AXUIElement, budget: ReadBudget) -> [URL]? {
+        for key in [kAXSelectedRowsAttribute, kAXSelectedChildrenAttribute] {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(focused, key as CFString, &value) == .success,
+                  let rows = value as? [AXUIElement], !rows.isEmpty else { continue }
+            guard rows.count <= maxConsentVisits else { return nil }
+            var urls: [URL] = []
+            for row in rows {
+                guard !budget.isSpent else { return nil }
+                AXUIElementSetMessagingTimeout(row, queryTimeout)
+                var ref: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(row, kAXURLAttribute as CFString, &ref) == .success,
+                      let url = (ref as? URL) ?? (ref as? String).flatMap({ URL(string: $0) }),
+                      url.isFileURL, !url.path.isEmpty else { return nil }
+                urls.append(url)
+            }
+            return urls
+        }
+        return nil
+    }
+
+    private struct ContainerWalk {
+        var fields: [ConsentField]
+        var staticTexts: [String]
+        var isComplete: Bool
+    }
+
+    private static func walkConsentContainer(_ container: AXUIElement, salt: Data, budget: ReadBudget) -> ContainerWalk {
+        let attributes = [
+            kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+            kAXPlaceholderValueAttribute, kAXHelpAttribute, kAXChildrenAttribute,
+        ] as CFArray
+        var fields: [ConsentField] = []
+        var staticTexts: [String] = []
+        var queue = [container]
+        var head = 0
+        var complete = true
+
+        while head < queue.count {
+            if head >= maxConsentVisits || budget.isSpent {
+                complete = false
+                break
+            }
+            let element = queue[head]
+            head += 1
+            AXUIElementSetMessagingTimeout(element, queryTimeout)
+            var values: CFArray?
+            let status = AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values)
+            if status == .cannotComplete || status == .failure || status == .apiDisabled {
+                complete = false
+                continue
+            }
+            guard status == .success, let list = values as? [AnyObject], list.count == 7,
+                  list[0] is String, !list.contains(where: isFatalAXError) else {
+                complete = false
+                break
+            }
+            let role = list[0] as? String ?? ""
+            let subrole = list[1] as? String
+            let label = [list[2] as? String, list[3] as? String, list[4] as? String, list[5] as? String]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? ""
+
+            if formControlRoles.contains(role) || subrole == "AXSearchField" || subrole == "AXSecureTextField" {
+                let classification = ConsentGuard.classifyField(label: label, role: role, subrole: subrole)
+                if classification.isSensitive || role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+                    // Neither length nor presence can verify the exact contents of a protected field.
+                    fields.append(ConsentField.make(kind: classification.kind, label: label, rawValue: nil,
+                                                    isSensitive: true, isReadable: false, salt: salt))
+                } else {
+                    var valueRef: CFTypeRef?
+                    AXUIElementSetMessagingTimeout(element, queryTimeout)
+                    let valStatus = AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef)
+                    if valStatus == .success {
+                        let rawValue: String
+                        if let str = valueRef as? String {
+                            rawValue = str
+                        } else if let num = valueRef as? NSNumber {
+                            rawValue = num.stringValue
+                        } else {
+                            rawValue = valueRef.map { String(describing: $0) } ?? ""
+                        }
+                        if !rawValue.isEmpty || classification.kind != .other {
+                            fields.append(ConsentField.make(kind: classification.kind, label: label,
+                                                            rawValue: rawValue, isSensitive: false,
+                                                            isReadable: true, salt: salt))
+                        }
+                    } else {
+                        fields.append(ConsentField.make(kind: classification.kind, label: label,
+                                                        rawValue: nil, isSensitive: false,
+                                                        isReadable: false, salt: salt))
+                    }
+                }
+            } else if role == kAXStaticTextRole || role == "AXHeading" {
+                guard staticTexts.count < maxTexts else { complete = false; break }
+                var textValue: String?
+                if !label.isEmpty {
+                    textValue = label
+                }
+                var valRef: CFTypeRef?
+                AXUIElementSetMessagingTimeout(element, queryTimeout)
+                if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valRef) == .success,
+                   let str = valRef as? String, !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    textValue = str
+                }
+                if let textValue { staticTexts.append(textValue) }
+            }
+
+            if let children = list[6] as? [AnyObject] {
+                let room = maxConsentVisits - queue.count
+                guard children.count <= room else { complete = false; break }
+                let nodes = children.compactMap(axElement)
+                guard nodes.count == children.count else { complete = false; break }
+                queue.append(contentsOf: nodes)
+            }
+        }
+        return ContainerWalk(fields: fields, staticTexts: staticTexts, isComplete: complete)
+    }
+
+    /// Any error in a batched read except "it has no such attribute or value".
+    private static func isUnsettledAXError(_ object: AnyObject) -> Bool {
+        axError(object).map { !isSettled($0) } ?? false
+    }
+
+    /// The error that stands in a list of values for an attribute that couldn't be read.
+    private static func axError(_ object: AnyObject) -> AXError? {
+        guard CFGetTypeID(object) == AXValueGetTypeID() else { return nil }
+        var error = AXError.success
+        return AXValueGetValue((object as! AXValue), .axError, &error) ? error : nil
+    }
+
+    private static func isFatalAXError(_ object: AnyObject) -> Bool {
+        guard CFGetTypeID(object) == AXValueGetTypeID() else { return false }
+        var error = AXError.success
+        guard AXValueGetValue((object as! AXValue), .axError, &error) else { return false }
+        return fatalAXErrors.contains(error)
     }
 }

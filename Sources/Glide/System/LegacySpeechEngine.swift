@@ -9,6 +9,10 @@ import Speech
 /// Each `SFSpeechAudioBufferRecognitionRequest` is fed by the listener's audio tap. Recognition
 /// tasks are replaced transparently (keeping the words heard so far) when a task ends on its own,
 /// fails with a recoverable error, or nears the ~1 minute per-task limit.
+///
+/// Whether recognition must stay on this Mac is decided once, when the engine is made: required when the recognizer
+/// can do it, else left to the recognizer, which may then use Apple's servers. Restarts, a new microphone, rotations,
+/// the next utterance and failures never lift the requirement.
 @MainActor
 final class LegacySpeechEngine: LiveSpeechEngine {
     var onText: ((String) -> Void)?
@@ -23,8 +27,6 @@ final class LegacySpeechEngine: LiveSpeechEngine {
         static let rapidFailureWindow: TimeInterval = 1.0
         /// After this many rapid failures in a row, give up and report the error.
         static let maxRapidFailures = 4
-        /// After this many rapid failures with on-device recognition, retry with server recognition.
-        static let onDeviceFallbackFailures = 2
         /// Speech energy this recent means the user is mid-word.
         static let voiceHoldWindow: TimeInterval = 0.25
     }
@@ -39,8 +41,9 @@ final class LegacySpeechEngine: LiveSpeechEngine {
     /// Identifies the current recognition task. Bumped whenever a task is replaced or recognition
     /// ends, so late callbacks from abandoned tasks are ignored.
     private var generation = 0
-    /// Cleared if on-device recognition keeps failing (e.g. the language model isn't downloaded).
-    private var preferOnDevice = true
+    /// Every request of this engine requires recognition on this Mac. When false, none does and the recognizer may use
+    /// Apple's servers. Fixed at creation: no failure lifts the requirement.
+    private let onDeviceOnly: Bool
     private var taskStartedAt: TimeInterval = 0
     private var taskHasResult = false
     private var rapidFailures = 0
@@ -57,6 +60,7 @@ final class LegacySpeechEngine: LiveSpeechEngine {
     init(recognizer: SFSpeechRecognizer, carriedText: String = "") {
         self.recognizer = recognizer
         self.carriedText = carriedText
+        onDeviceOnly = recognizer.supportsOnDeviceRecognition
     }
 
     deinit {
@@ -93,6 +97,8 @@ final class LegacySpeechEngine: LiveSpeechEngine {
         beginRecognitionTask()
     }
 
+    /// Abandons the utterance: no further audio, and the task is cancelled rather than told the audio ended
+    /// (`endAudio`), which would have it finish recognizing what it has, possibly on Apple's servers, for nobody.
     func end() {
         running = false
         generation &+= 1
@@ -101,7 +107,6 @@ final class LegacySpeechEngine: LiveSpeechEngine {
         rotationTimer = nil
         restartTimer = nil
         sink?.setConsumer(nil)
-        request?.endAudio()
         task?.cancel()
         request = nil
         task = nil
@@ -116,14 +121,23 @@ final class LegacySpeechEngine: LiveSpeechEngine {
         rotationTimer?.cancel()
         rotationTimer = nil
         guard running else { return }
+        // Apple honours `requiresOnDeviceRecognition` only while the recognizer supports it: checked before every
+        // task (start, rotation, retry, next utterance, new microphone), before any audio is pointed at it.
+        guard Self.mayBeginTask(onDeviceOnly: onDeviceOnly,
+                                supportsOnDevice: recognizer.supportsOnDeviceRecognition) else {
+            stopWithoutOnDeviceSupport()
+            return
+        }
 
         generation &+= 1
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        request.requiresOnDeviceRecognition = preferOnDevice && recognizer.supportsOnDeviceRecognition
+        request.requiresOnDeviceRecognition = onDeviceOnly
         request.addsPunctuation = true
         request.taskHint = .dictation
-        request.contextualStrings = [Brand.name, "Glide", "T3 Code", "Screen Studio", "Sonnet", "Astra", "effort",
+        request.contextualStrings = [Brand.name, "Glide", "Pokaż półkę", "Półka Hyperglide", "Wklej z półki",
+                                     "Wklej pierwszy tekst", "Wklej drugi wpis", "Wklej screen", "z opisem", "do T3 Code",
+                                     "T3 Code", "Screen Studio", "Sonnet", "Astra", "effort",
                                      "effort na high", "effort na medium", "effort na low", "poziom rozumowania"]
 
         let previousRequest = self.request
@@ -140,6 +154,26 @@ final class LegacySpeechEngine: LiveSpeechEngine {
         taskStartedAt = ProcessInfo.processInfo.systemUptime
         taskHasResult = false
         scheduleRotation()
+    }
+
+    /// Whether a new task may begin. Recognition that had to stay on this Mac never goes on once the recognizer no
+    /// longer supports that: the request's requirement would then be ignored and the audio could reach Apple's servers.
+    nonisolated static func mayBeginTask(onDeviceOnly: Bool, supportsOnDevice: Bool) -> Bool {
+        !onDeviceOnly || supportsOnDevice
+    }
+
+    /// Ends recognition with an error, no new task and no other target: the current task gets no more audio and is
+    /// cancelled, not finished (`endAudio`).
+    private func stopWithoutOnDeviceSupport() {
+        running = false
+        generation &+= 1
+        sink?.setConsumer(nil)
+        task?.cancel()
+        request = nil
+        task = nil
+        let language = Locale.current.localizedString(forIdentifier: recognizer.locale.identifier)
+            ?? recognizer.locale.identifier
+        onFailure?(SpeechListenerError.recognizerUnavailable(language: language).localizedDescription)
     }
 
     /// Starts a new task without committing: what was heard so far is kept and prefixed to the
@@ -180,15 +214,9 @@ final class LegacySpeechEngine: LiveSpeechEngine {
             rapidFailures = 0
         }
 
-        let onDevice = request?.requiresOnDeviceRecognition == true
-        if onDevice && (failure.isOnDeviceModelProblem || rapidFailures >= Tuning.onDeviceFallbackFailures) {
-            // Give server recognition a full set of attempts of its own.
-            preferOnDevice = false
-            rapidFailures = 0
-        } else if failure.isFatal
-                    || rapidFailures >= Tuning.maxRapidFailures
-                    || SFSpeechRecognizer.authorizationStatus() != .authorized
-                    || !recognizer.isAvailable {
+        guard Self.shouldRestart(after: failure, onDeviceOnly: onDeviceOnly, rapidFailures: rapidFailures,
+                                 authorized: SFSpeechRecognizer.authorizationStatus() == .authorized,
+                                 recognizerAvailable: recognizer.isAvailable) else {
             onFailure?(L10n.format("speech.error.stopped", failure.message))
             return
         }
@@ -209,6 +237,17 @@ final class LegacySpeechEngine: LiveSpeechEngine {
             guard !Task.isCancelled else { return }
             self?.beginRecognitionTask()
         }
+    }
+
+    /// Whether a failed task is followed by a new one with the same `onDeviceOnly`, keeping the words heard so far;
+    /// false ends recognition with the error. When this Mac's model is missing or broken, recognition that must stay
+    /// on this Mac ends: it is never retried without that requirement.
+    nonisolated static func shouldRestart(after failure: SpeechTaskFailure, onDeviceOnly: Bool, rapidFailures: Int,
+                                          authorized: Bool, recognizerAvailable: Bool) -> Bool {
+        if failure.isFatal || rapidFailures >= Tuning.maxRapidFailures || !authorized || !recognizerAvailable {
+            return false
+        }
+        return !(onDeviceOnly && failure.isOnDeviceModelProblem)
     }
 
     // MARK: - Rotation
@@ -269,7 +308,7 @@ final class LegacySpeechEngine: LiveSpeechEngine {
 }
 
 /// A recognition error reduced to plain values that can cross threads.
-private struct SpeechTaskFailure: Sendable {
+struct SpeechTaskFailure: Sendable {
     let domain: String
     let code: Int
     let message: String

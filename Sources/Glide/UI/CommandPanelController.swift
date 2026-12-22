@@ -16,6 +16,8 @@ final class CommandPanelController: PanelPresenting {
     private let settings: AppSettings
     private let studioMode: GlideStudioMode
     private let keys: APIKeyStore
+    /// Codex's account as the menu and the connection read it (local state only: never a request).
+    private let codexAccounts: CodexAccountTracker
     private let meter = CommandPanelVoiceMeter()
     private let pointer = CommandBarPointer()
     private let panel: CommandPanelWindow
@@ -40,7 +42,8 @@ final class CommandPanelController: PanelPresenting {
     private var confirmContinuation: CheckedContinuation<Bool, Never>?
     private var confirmToken: UUID?
     private var wasKeyBeforeConfirm = false
-    private var confirmShownUptime: TimeInterval = 0
+    private var confirmShownUptime: TimeInterval?
+    private var confirmTimeoutTask: Task<Void, Never>?
     private var escapeArming = CommandBarEscapeArming()
     private var escapeDisarmTask: Task<Void, Never>?
     /// Ends the click-through that lets the agent's clicks reach the app under the panel.
@@ -57,9 +60,43 @@ final class CommandPanelController: PanelPresenting {
     /// Set when a submitted prompt is blocked and preserved while opening AI setup, so `handleReturn`
     /// does not immediately yield focus back to the previous app.
     private var skipNextReturnResign = false
+    /// Words put back into an empty field because a connection that is gone never got them (`instructionNotSent`),
+    /// until the user edits the field: they belong to that connection, so the next change of connection takes them
+    /// away again. Words kept for AI setup (`preserveDraftIfEmpty`) and the user's own drafts never are.
+    private var restoredForPreviousConnection: String?
+    /// The connection (provider, server, key and account revisions; never a secret) those words were put back under: if
+    /// it changes again before they are edited, Return doesn't send them to it.
+    private var restoredConnection: ConnectionIdentity?
 
-    /// A Return this soon after the confirm card appears was already on its way: it doesn't approve.
-    private static let confirmReturnDelay: TimeInterval = 0.4
+    /// When the card asking about Apple Speech came up (`uptime`), while it is up.
+    private var appleSpeechShownUptime: TimeInterval?
+    /// "Użyj tylko modelu na Macu" on the Apple Speech card, after `.denied` was saved. The app sets up the on-Mac
+    /// push-to-talk or opens the voice settings; it never downloads by itself, listens or runs anything again.
+    var onUseLocalSpeech: () -> Void = {}
+    /// The bar is about to take the keyboard from the app in front (the shortcut, a click in the visible bar): the last
+    /// moment to see where the user worked. Not called while the bar already has it.
+    var onWillTakeKeyboard: () -> Void = {}
+    /// The keyboard went back to the app in front, or a click in the bar didn't take it after all.
+    var onLostKeyboard: () -> Void = {}
+    /// `onWillTakeKeyboard` was called for the keyboard the bar has or is about to get.
+    private var toldAboutKeyboard = false
+    private var keyboardCheck: Task<Void, Never>?
+    /// The event that pressed a decision control (action confirmation or Apple Speech consent). Tests replace it.
+    var currentInputEvent: @MainActor () -> NSEvent? = { NSApp?.currentEvent }
+    var isVoiceOverRunning: @MainActor () -> Bool = { NSWorkspace.shared.isVoiceOverEnabled }
+    /// Seconds since boot, the clock of `NSEvent.timestamp`. Tests replace it.
+    var uptime: @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+
+    /// A Return or click this soon after a decision card appears was already on its way: it doesn't approve.
+    static let confirmReturnDelay: TimeInterval = 0.4
+    /// How long a confirmation card stays open for the user to read before expiring as declined (issue 11).
+    static let confirmTimeout: TimeInterval = 60
+    /// Per-controller confirmation timeout; tests may adjust.
+    var confirmationTimeout: TimeInterval = CommandPanelController.confirmTimeout
+    /// Sleeps for the confirmation timeout; tests replace this to trigger expiry deterministically without waiting.
+    var sleepForConfirmationTimeout: @MainActor (TimeInterval) async throws -> Void = { seconds in
+        try await Task.sleep(for: .seconds(seconds))
+    }
     /// How long the panel stays click-through after the agent's pointer arrives under it.
     private static let clickThroughSlack: TimeInterval = 0.6
 
@@ -67,8 +104,9 @@ final class CommandPanelController: PanelPresenting {
 
     init(settings: AppSettings, offscreen: Bool = CommandLine.arguments.contains("--panel-snapshot"),
          voiceModel: VoiceModelStore? = nil, keys: APIKeyStore? = nil,
-         studioMode: GlideStudioMode? = nil) {
+         studioMode: GlideStudioMode? = nil, codexAccounts: CodexAccountTracker = .shared) {
         isSnapshotMode = offscreen
+        self.codexAccounts = codexAccounts
         self.settings = settings
         let resolvedStudio = studioMode ?? .shared
         self.studioMode = resolvedStudio
@@ -153,22 +191,49 @@ final class CommandPanelController: PanelPresenting {
             }
             .store(in: &subscriptions)
 
-        // The model menu lists the providers that are usable: rebuild it when the model, a key or a
-        // base URL changes. @Published fires before the value is stored, so read it on the next tick.
-        model.modelSections = settings.modelMenuSections(keys: resolvedKeys)
+        resolvedStudio.isActivePublisher
+            .sink { [weak self] active in
+                self?.updateConfirmationCaptureIndicator(studioActive: active)
+            }
+            .store(in: &subscriptions)
+
+        // The model menu lists what the list of connections lists: rebuild it when the model, its activation, a
+        // key, a base URL, a provider's visibility or saved state, a remembered model or the interface language
+        // changes. @Published fires before the value is stored, so read it on the next tick. A CLI installed meanwhile
+        // has no publisher: the bar looks again when it is shown and when the app becomes active (`refreshModelSections`).
+        refreshModelSections()
         Publishers.MergeMany(
             settings.$model.map { _ in () }.eraseToAnyPublisher(),
             settings.$aiActivationState.map { _ in () }.eraseToAnyPublisher(),
+            settings.$checkingModelID.map { _ in () }.eraseToAnyPublisher(),
             settings.$providerBaseURLs.map { _ in () }.eraseToAnyPublisher(),
-            resolvedKeys.$revision.map { _ in () }.eraseToAnyPublisher()
+            resolvedKeys.$revision.map { _ in () }.eraseToAnyPublisher(),
+            settings.providerListChanges,
+            AppLocalization.shared.$revision.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            // A Codex account checked, signed out or ended without any saved setting changing (posted from any thread).
+            NotificationCenter.default.publisher(for: CodexAccountTracker.didChange, object: codexAccounts)
+                .map { _ in () }.eraseToAnyPublisher()
         )
         .receive(on: DispatchQueue.main)
-        .sink { [weak self, weak settings] in
-            guard let self, let settings else { return }
-            let sections = settings.modelMenuSections(keys: self.keys)
-            if self.model.modelSections != sections { self.model.modelSections = sections }
-        }
+        .sink { [weak self] in self?.refreshModelSections() }
         .store(in: &subscriptions)
+
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    // Hidden, the bar looks again when shown.
+                    guard let self, self.isVisible else { return }
+                    self.refreshModelSections()
+                }
+            }
+            .store(in: &subscriptions)
+
+        // A model picked from either bar, Settings or a command is being checked: synchronously, so a Return in the
+        // same turn as the pick already waits (`isCheckingModel` also reads the settings themselves).
+        settings.$checkingModelID
+            .removeDuplicates()
+            .sink { [weak self] id in self?.modelCheckChanged(id) }
+            .store(in: &subscriptions)
 
         // The level pill follows the model and the level, wherever they change (the bar, Settings).
         refreshEffort()
@@ -179,13 +244,26 @@ final class CommandPanelController: PanelPresenting {
         // The layout pass reads the latest surface and its measured height.
         model.$surface
             .removeDuplicates()
-            .sink { [weak self] _ in self?.scheduleLayout() }
+            .sink { [weak self] surface in
+                guard let self else { return }
+                self.applyCaptureVisibility(allowed: self.studioMode.showCommandBarInCapture, surface: surface)
+                self.scheduleLayout()
+            }
+            .store(in: &subscriptions)
+
+        // The answer for Apple Speech changed anywhere (Settings revoked or granted it, another card answered it): the
+        // card on show asked about the old state. Synchronous, so a click in the same turn finds no card.
+        settings.$appleSpeechConsent
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in self?.cancelAppleSpeechConsent() }
             .store(in: &subscriptions)
 
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
             NotificationCenter.default.publisher(for: name, object: panel)
                 .sink { [weak self] _ in
                     MainActor.assumeIsolated {
+                        self?.keyboardMoved()
                         // While fading out the bar keeps its look (the keyboard already went back).
                         guard let self, !self.isHiding, self.model.panelIsKey != self.panel.isKeyWindow else { return }
                         self.model.panelIsKey = self.panel.isKeyWindow
@@ -215,13 +293,29 @@ final class CommandPanelController: PanelPresenting {
     var panelSharingTypeForTesting: NSWindow.SharingType { panel.sharingType }
 
     func setPresentationMode(_ active: Bool) {
-        applyCaptureVisibility(allowed: studioMode.showCommandBarInCapture)
+        applyCaptureVisibility(allowed: studioMode.showCommandBarInCapture, studioActive: active || studioMode.isActive)
     }
 
-    private func applyCaptureVisibility(allowed: Bool) {
-        let target: NSWindow.SharingType = allowed ? .readOnly : .none
+    /// Decision cards (action confirmation, Apple Speech consent) are never exposed in capture,
+    /// even when the user enabled capturing the command bar for a stream or recording.
+    private func hidesPanelFromCaptureForDecision(surface: CommandBarSurface? = nil) -> Bool {
+        hasPendingConfirmation || model.confirmation != nil || (surface ?? model.surface) == .confirming
+    }
+
+    private func applyCaptureVisibility(allowed: Bool, studioActive: Bool? = nil, surface: CommandBarSurface? = nil) {
+        let target: NSWindow.SharingType = (allowed && !hidesPanelFromCaptureForDecision(surface: surface)) ? .readOnly : .none
         if panel.sharingType != target {
             panel.sharingType = target
+        }
+        updateConfirmationCaptureIndicator(allowed: allowed, studioActive: studioActive)
+    }
+
+    private func updateConfirmationCaptureIndicator(allowed: Bool? = nil, studioActive: Bool? = nil) {
+        let effectiveAllowed = allowed ?? studioMode.showCommandBarInCapture
+        let effectiveActive = studioActive ?? studioMode.isActive
+        let showsPrivate = (confirmContinuation != nil || confirmToken != nil) && (effectiveActive || effectiveAllowed)
+        if model.confirmationPrivateInCapture != showsPrivate {
+            model.confirmationPrivateInCapture = showsPrivate
         }
     }
 
@@ -255,6 +349,7 @@ final class CommandPanelController: PanelPresenting {
 
         panel.onEscape = { [weak self] in self?.handleEscape() }
         panel.onReturn = { [weak self] in self?.handleReturn() }
+        panel.onClickWithoutKeyboard = { [weak self] in self?.willTakeKeyboard() }
         panel.onToggleVoice = { [weak self] in self?.toggleVoiceFromKeyboard() }
         panel.onNewConversation = { [weak self] in self?.requestNewConversation() }
         panel.onSettings = { [weak self] in self?.model.onSettings() }
@@ -265,8 +360,10 @@ final class CommandPanelController: PanelPresenting {
         model.onEscape = { [weak self] in self?.handleEscape() }
         model.onStop = { [weak self] in
             guard let self else { return }
-            // Stopping answers a pending confirmation with no (the task ends either way).
+            // Stopping answers a pending confirmation with no (the task ends either way), and withdraws the Apple Speech
+            // card (nothing saved: the answer stays undecided).
             self.resolveConfirmation(false, restoreFocus: false)
+            self.cancelAppleSpeechConsent()
             self.delegate?.panelRequestedStop()
         }
         model.onToggleVoice = { [weak self] in self?.delegate?.panelToggledVoice() }
@@ -277,7 +374,8 @@ final class CommandPanelController: PanelPresenting {
         model.onOpenAISetup = { [weak self] in self?.delegate?.panelRequestedAISetup() }
         model.onOpenAISetupTarget = { [weak self] target in self?.delegate?.panelRequestedAISetup(target: target) }
         model.onRetry = { [weak self] in
-            guard let self, let instruction = self.model.retryInstruction else { return }
+            // While a picked model is checked the error, its instruction and the field stay as they are.
+            guard let self, !self.isCheckingModel, let instruction = self.model.retryInstruction else { return }
             self.model.errorDismissed = true
             self.delegate?.panelSubmitted(instruction)
             self.resignKeyFocus()
@@ -288,14 +386,29 @@ final class CommandPanelController: PanelPresenting {
             self.setModel(self.settings.barModelID)
             self.refocusAfterMenu()
         }
+        model.onCancelModelSelection = { [weak self] in self?.cancelModelCheck() }
         model.onSelectEffort = { [weak self] level in
             guard let self else { return }
+            // Not while a picked model is checked, a task or pause runs or a clip is under way: the pill stays as it was.
+            guard !self.isCheckingModel, !self.model.phase.isBusy, self.model.clipStatus == nil,
+                  self.settings.activationBusyProblem() == nil else {
+                self.refreshEffort()
+                self.refocusAfterMenu()
+                return
+            }
             // Stored at once: a task sent right after reads this level, with no debounce in between.
             self.settings.setReasoningEffort(level, for: self.model.modelID)
             self.refreshEffort()
             self.refocusAfterMenu()
         }
-        model.onConfirm = { [weak self] approved in self?.resolveConfirmation(approved) }
+        model.onConfirm = { [weak self] approved in
+            guard let self, let id = self.confirmToken else { return }
+            self.answerConfirmation(id, approved: approved)
+        }
+        model.onConfirmAnswer = { [weak self] id, approved in
+            self?.answerConfirmation(id, approved: approved)
+        }
+        model.onAppleSpeechAnswer = { [weak self] id, choice in self?.answerAppleSpeechConsent(id, choice: choice) }
         model.onContentHeightChange = { [weak self] height in self?.contentHeightChanged(height) }
         // The X only hides the bar: a running task keeps going.
         model.onMinimize = { [weak self] in self?.hide() }
@@ -320,7 +433,10 @@ final class CommandPanelController: PanelPresenting {
             }
         }
         model.onTextEdited = { [weak self] in
-            guard let self, self.model.surface == .error, !self.model.input.isEmpty else { return }
+            guard let self else { return }
+            // Edited by the user (even back to the same words): the field is theirs now.
+            self.restoredForPreviousConnection = nil
+            guard self.model.surface == .error, !self.model.input.isEmpty else { return }
             self.model.errorDismissed = true
         }
     }
@@ -329,12 +445,19 @@ final class CommandPanelController: PanelPresenting {
 
     var isVisible: Bool { panel.isVisible && !isHiding }
 
-    /// A confirmation is waiting for an answer (the shortcut then focuses the bar instead of hiding it).
-    var hasPendingConfirmation: Bool { confirmContinuation != nil }
+    /// A confirmation or the Apple Speech card is waiting for an answer (the shortcut then focuses the bar
+    /// instead of hiding it, and nothing hides it by itself).
+    var hasPendingConfirmation: Bool {
+        confirmContinuation != nil || confirmToken != nil || model.appleSpeechRequestID != nil
+    }
+
+    /// The card asking whether the voice may go to Apple Speech is waiting (R6).
+    var hasPendingAppleSpeechConsent: Bool { model.appleSpeechRequestID != nil }
 
     func show() {
         if isVisible { return }
         presentationGeneration += 1
+        refreshModelSections()
         let wasOnScreen = panel.isVisible
         isHiding = false
         // Shown again mid-fade: the key state was frozen for the fade.
@@ -376,6 +499,7 @@ final class CommandPanelController: PanelPresenting {
         model.showsEffortDial = false
         clearNewThreadNotice()
         resolveConfirmation(false, restoreFocus: false)
+        cancelAppleSpeechConsent()
         // Hiding ends listening and a clip being recorded; a clip already sent keeps going and its
         // description brings the bar back.
         if model.isListening || model.clipStatus?.isCapturing == true {
@@ -385,6 +509,7 @@ final class CommandPanelController: PanelPresenting {
         isHiding = true
         if isSnapshotMode {
             model.panelIsKey = false
+            lostKeyboard()
         } else if panel.isKeyWindow {
             // Give the keyboard back now, not after the fade: keys typed meanwhile belong to the user's
             // app, never to the fading field (a Return there would submit the draft).
@@ -421,13 +546,14 @@ final class CommandPanelController: PanelPresenting {
     /// Hides the panel if it has keyboard focus; otherwise shows it (if needed) and focuses it. A pending
     /// confirmation is never hidden this way (hiding would decline it): the bar is focused instead.
     func toggle() {
-        if confirmContinuation == nil && isVisible && isKey { hide() } else { focusInput() }
+        if !hasPendingConfirmation && isVisible && isKey { hide() } else { focusInput() }
     }
 
     /// Whether the bar has the keyboard (simulated in snapshot mode, which never takes it).
     private var isKey: Bool { isSnapshotMode ? model.panelIsKey : panel.isKeyWindow }
 
     func focusInput() {
+        if !isKey { willTakeKeyboard() }
         show()
         // The user opened it: it no longer hides by itself when Finished collapses.
         model.autoShown = false
@@ -444,6 +570,32 @@ final class CommandPanelController: PanelPresenting {
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated { _ = self?.focusField() }
             }
+        }
+    }
+
+    private func willTakeKeyboard() {
+        toldAboutKeyboard = true
+        onWillTakeKeyboard()
+        // A click doesn't always give the bar the keyboard (`becomesKeyOnlyIfNeeded`), and then nothing says it was lost.
+        keyboardCheck?.cancel()
+        keyboardCheck = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard let self, !self.isKey else { return }
+            self.lostKeyboard()
+        }
+    }
+
+    private func lostKeyboard() {
+        toldAboutKeyboard = false
+        onLostKeyboard()
+    }
+
+    /// The bar got the keyboard or lost it. Got it on a way that wasn't announced: late, but better than an older place.
+    private func keyboardMoved() {
+        if !panel.isKeyWindow {
+            lostKeyboard()
+        } else if !toldAboutKeyboard {
+            willTakeKeyboard()
         }
     }
 
@@ -466,6 +618,7 @@ final class CommandPanelController: PanelPresenting {
     func resignKeyFocus() {
         if isSnapshotMode {
             model.panelIsKey = false
+            lostKeyboard()
             return
         }
         if panel.isKeyWindow, panel.isVisible {
@@ -502,9 +655,45 @@ final class CommandPanelController: PanelPresenting {
         if value != nil { clearSettlingTranscript() }
     }
 
+    /// Rebuilds the model menu from local state (`modelMenuSections`: CLI files only, no process, no request,
+    /// no activation); assigns only a menu that changed.
+    private func refreshModelSections() {
+        let sections = settings.modelMenuSections(keys: keys, codexStatus: { [codexAccounts] in codexAccounts.snapshot.status })
+        if model.modelSections != sections { model.modelSections = sections }
+    }
+
     func setModel(_ modelID: String) {
         if model.modelID != modelID { model.modelID = modelID }
         refreshEffort()
+    }
+
+    // MARK: - Model check
+
+    /// A picked model is still being checked: nothing is sent, Try Again waits, Escape gives the check up. Reads the
+    /// settings too, so a Return in the same run loop turn as the pick waits even before the bar was told.
+    var isCheckingModel: Bool { model.checkingModelID != nil || settings.checkingModelID != nil }
+
+    /// While a picked model is checked nothing goes out: `text` (typed, dictated or a transcript) stays in the field
+    /// instead, unless a newer draft is there. Returns false, changing nothing, when no model is being checked.
+    @discardableResult
+    func holdDraftWhileCheckingModel(_ text: String) -> Bool {
+        guard isCheckingModel else { return false }
+        preserveDraftIfEmpty(text)
+        return true
+    }
+
+    private func modelCheckChanged(_ id: String?) {
+        guard model.checkingModelID != id else { return }
+        model.checkingModelID = id
+        // "Checking…", Cancel and then the model or a repair hint change the toolbar and the card, in a conversation too.
+        scheduleLayout()
+    }
+
+    private func cancelModelCheck() {
+        settings.cancelModelSelection()
+        modelCheckChanged(settings.checkingModelID)
+        setModel(settings.barModelID)
+        refocusAfterMenu()
     }
 
     /// The level pill's options and value for the model the bar shows.
@@ -549,11 +738,14 @@ final class CommandPanelController: PanelPresenting {
         let title = value == nil ? nil : actionTitle.flatMap {
             $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
         }
+        let changed = model.setupHint != value || model.setupHintActionTitle != title
         if model.setupHint != value { model.setupHint = value }
         if model.setupHintActionTitle != title { model.setupHintActionTitle = title }
         let hintKey = title == nil ? nil : actionHintKey
         if model.setupHintActionHintKey != hintKey { model.setupHintActionHintKey = hintKey }
         model.onSetupHintAction = title == nil ? nil : action
+        // A repair hint can come or go without a change of surface (in a conversation, after a model check).
+        if changed { scheduleLayout() }
     }
 
     func preserveDraftIfEmpty(_ text: String) {
@@ -562,8 +754,27 @@ final class CommandPanelController: PanelPresenting {
         skipNextReturnResign = true
         if model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             model.input = trimmed
+            // Kept for setup (AI skipped, a missing key) or a check: they stay until the user sends them again.
+            restoredForPreviousConnection = nil
         }
     }
+
+    /// Words a connection that is gone never got (`AgentUI.agentInstructionNotSent`) go back into an empty field, for
+    /// the user to send on their own; a newer draft wins. Until the user edits them, the next change of connection
+    /// (`connectionChanged`) takes them away again: they are never offered to yet another account.
+    func instructionNotSent(_ instruction: String) {
+        let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        model.input = trimmed
+        restoredForPreviousConnection = trimmed
+        restoredConnection = currentConnection()
+    }
+
+    /// The connection a task would be held with now, as the agent reads it.
+    private func currentConnection() -> ConnectionIdentity? {
+        settings.agentSettings(keys: keys, codexAccounts: codexAccounts).connection
+    }
+
 
     /// Words the recognizer committed. Idle: they show dimmed until the task starts. Busy: they steer the
     /// task, so they join the conversation as a follow-up.
@@ -730,21 +941,43 @@ final class CommandPanelController: PanelPresenting {
     }
 
     func agentConfirm(_ question: String) async -> Bool {
+        if Task.isCancelled { return false }
         // A newer confirmation supersedes (declines) any pending one and inherits its focus state.
         let wasKey = confirmContinuation != nil ? wasKeyBeforeConfirm : (isVisible && isKey)
         resolveConfirmation(false, restoreFocus: false)
+        // One card at a time: the question replaces the Apple Speech card (withdrawn, nothing saved).
+        cancelAppleSpeechConsent()
         let token = UUID()
+        let shownAt = uptime()
         confirmToken = token
         wasKeyBeforeConfirm = wasKey
-        confirmShownUptime = ProcessInfo.processInfo.systemUptime
+        confirmShownUptime = shownAt
+        model.confirmationID = token
+        if model.confirmationAttemptRefused { model.confirmationAttemptRefused = false }
         model.confirmation = question
+        // Hide from screen recording / streaming BEFORE showing the decision card on screen.
+        applyCaptureVisibility(allowed: studioMode.showCommandBarInCapture)
         // Never grab the keyboard to ask: keys the user meant for another app (a Return included)
-        // would land on the card. It is answered with a click, or Return / Escape once the user
-        // has focused the panel themselves.
+        // would land on the card. It is answered with a deliberate click/Space, or a fresh Return / Escape
+        // once the user has focused the panel themselves.
         if wasKey { focusInput() } else { show() }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
+                guard !Task.isCancelled, confirmToken == token else {
+                    if confirmToken == token {
+                        resolveConfirmation(false, restoreFocus: false)
+                    }
+                    continuation.resume(returning: false)
+                    return
+                }
                 confirmContinuation = continuation
+                let timeout = max(0, confirmationTimeout)
+                let sleep = sleepForConfirmationTimeout
+                confirmTimeoutTask = Task { @MainActor [weak self] in
+                    do { try await sleep(timeout) } catch { return }
+                    guard let self, self.confirmToken == token else { return }
+                    self.expireConfirmation(id: token)
+                }
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -767,6 +1000,19 @@ final class CommandPanelController: PanelPresenting {
         clearSettlingTranscript()
         showNewThreadNotice()
         refocusAfterMenu()
+    }
+
+    /// The connection behind the conversation is gone (another account or server): nothing said there stays on show
+    /// or is offered again, only `unsent` words that never reached it. The user's draft, words kept for setup and the
+    /// notes stay; words the previous change put back (`instructionNotSent`) and nobody edited since go.
+    func connectionChanged(unsent: String?) {
+        resolveConfirmation(false, restoreFocus: false)
+        if let restored = restoredForPreviousConnection {
+            restoredForPreviousConnection = nil
+            if model.input == restored { model.input = "" }
+        }
+        clearConversation()
+        if let unsent { model.append(.user, unsent) }
     }
 
     private func requestNewConversation() {
@@ -836,7 +1082,9 @@ final class CommandPanelController: PanelPresenting {
             while true {
                 do { try await Task.sleep(for: .seconds(tick)) } catch { return }
                 guard let self else { return }
-                if self.model.isListening || self.model.historyExpanded || self.model.showsEffortDial { elapsed = 0 }
+                // A bar that came back by itself never hides a pending decision card under the user's eyes.
+                if self.model.isListening || self.model.historyExpanded || self.model.showsEffortDial
+                    || self.hasPendingConfirmation { elapsed = 0 }
                 else if !(self.model.isHovered || self.model.panelIsKey) { elapsed += tick }
                 // Reading time for what is on show: the error's message, otherwise the final reply.
                 let shown = self.model.surface == .error ? self.model.newestError?.text : self.model.latestReply?.text
@@ -857,7 +1105,14 @@ final class CommandPanelController: PanelPresenting {
 
     private func handleReturn() {
         let text = model.input.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The Apple Speech card has no field: Return never allows, declines or sends; the draft and history stay.
+        if model.appleSpeechRequestID != nil { return }
         if confirmContinuation != nil {
+            let rawEvent = currentInputEvent()
+            if let rawEvent, UISyntheticInputFilter.isSynthetic(rawEvent) {
+                if !model.confirmationAttemptRefused { model.confirmationAttemptRefused = true }
+                return
+            }
             guard text.isEmpty else {
                 // Typed words answer the card as a steer, never as a yes: decline it, then send them.
                 model.input = ""
@@ -867,18 +1122,50 @@ final class CommandPanelController: PanelPresenting {
                 resignKeyFocus()
                 return
             }
-            // Only an empty field approves (whitespace is just cleared), and not with a Return
-            // that was already on its way when the card appeared.
+            // Only an empty field approves (whitespace is just cleared).
             guard model.input.isEmpty else {
                 model.input = ""
                 return
             }
-            guard ProcessInfo.processInfo.systemUptime - confirmShownUptime >= Self.confirmReturnDelay else { return }
+            let now = uptime()
+            if let shownAt = confirmShownUptime,
+               ActionConfirmationInput.isExpired(shownAt: shownAt, now: now, timeout: confirmationTimeout) {
+                if let token = confirmToken { expireConfirmation(id: token) } else { resolveConfirmation(false) }
+                return
+            }
+            guard isVisible,
+                  isKey,
+                  model.surface == .confirming,
+                  model.appleSpeechRequestID == nil,
+                  let shownAt = confirmShownUptime,
+                  ActionConfirmationInput.admitsReturn(
+                      rawEvent.map(ActionConfirmationInput.init(event:)),
+                      shownAt: shownAt,
+                      now: now,
+                      minimumAge: Self.confirmReturnDelay,
+                      timeout: confirmationTimeout
+                  ) else {
+                if !model.confirmationAttemptRefused { model.confirmationAttemptRefused = true }
+                return
+            }
             resolveConfirmation(true)
             return
         }
+        // A picked model is still being checked: Return and Send keep the words in the field (and the keyboard).
+        guard !isCheckingModel else { return }
         guard !text.isEmpty else { return }
+        // Words put back for the user and not edited since, while the key, account or server changed again: they never
+        // go to that one (the agent would only learn of the change once the task started). They go, as with
+        // `connectionChanged`, and the bar says why.
+        if let restored = restoredForPreviousConnection, model.input == restored,
+           !ConnectionIdentity.continues(restoredConnection, currentConnection()) {
+            restoredForPreviousConnection = nil
+            model.input = ""
+            model.append(.error, L10n.tr("agent.error.connection_changed"))
+            return
+        }
         skipNextReturnResign = false
+        restoredForPreviousConnection = nil
         model.input = ""
         // A steer joins the conversation right away (the agent reads it at its next step).
         if model.phase.isBusy { model.append(.user, text, isSteer: true) }
@@ -896,9 +1183,22 @@ final class CommandPanelController: PanelPresenting {
     /// 1 s stop a busy task (the first shows "Esc again to stop"); clears the field; dismisses an error; on an
     /// idle bar, hides it.
     private func handleEscape() {
+        if let rawEvent = currentInputEvent(), UISyntheticInputFilter.isSynthetic(rawEvent) {
+            return
+        }
         if model.showsEffortDial && !hasPendingConfirmation {
             model.showsEffortDial = false
             refocusAfterMenu()
+            return
+        }
+        // The Apple Speech card closes without an answer: nothing is saved, it asks again at the next attempt.
+        if model.appleSpeechRequestID != nil {
+            cancelAppleSpeechConsent()
+            return
+        }
+        // A confirmation is answered first; otherwise Escape gives up the model check and nothing else (the field stays).
+        if confirmContinuation == nil, isCheckingModel {
+            cancelModelCheck()
             return
         }
         if confirmContinuation == nil, model.isListening || model.clipStatus != nil {
@@ -909,7 +1209,7 @@ final class CommandPanelController: PanelPresenting {
             model.historyExpanded = false
             return
         }
-        let result = escapeArming.handlePress(at: ProcessInfo.processInfo.systemUptime,
+        let result = escapeArming.handlePress(at: uptime(),
                                               confirming: confirmContinuation != nil,
                                               busy: model.phase.isBusy,
                                               hasInput: !model.input.isEmpty,
@@ -969,16 +1269,158 @@ final class CommandPanelController: PanelPresenting {
         toggleVoiceFromKeyboard()
     }
 
+    /// Answers the confirmation card matching `id`.
+    /// - An answer for a previous or withdrawn card changes nothing.
+    /// - Declining always works immediately unless driven by synthetic agent input.
+    /// - Approving requires the current visible card, within its 60 s reading window, and conscious human input
+    ///   (fresh click, fresh Space, or VoiceOver press after `confirmReturnDelay`). An expired card resolves as declined.
+    private func answerConfirmation(_ id: UUID, approved: Bool) {
+        guard confirmContinuation != nil, confirmToken == id else { return }
+        let rawEvent = currentInputEvent()
+        if let rawEvent, UISyntheticInputFilter.isSynthetic(rawEvent) {
+            if approved, !model.confirmationAttemptRefused { model.confirmationAttemptRefused = true }
+            return
+        }
+        guard approved else {
+            resolveConfirmation(false)
+            return
+        }
+        let now = uptime()
+        if let shownAt = confirmShownUptime,
+           ActionConfirmationInput.isExpired(shownAt: shownAt, now: now, timeout: confirmationTimeout) {
+            expireConfirmation(id: id)
+            return
+        }
+        guard isVisible,
+              model.surface == .confirming,
+              model.appleSpeechRequestID == nil,
+              let shownAt = confirmShownUptime,
+              ActionConfirmationInput.admitsButton(
+                  rawEvent.map(ActionConfirmationInput.init(event:)),
+                  shownAt: shownAt,
+                  now: now,
+                  voiceOver: isVoiceOverRunning(),
+                  minimumAge: Self.confirmReturnDelay,
+                  timeout: confirmationTimeout
+              ) else {
+            if !model.confirmationAttemptRefused { model.confirmationAttemptRefused = true }
+            return
+        }
+        resolveConfirmation(true)
+    }
+
+    private func expireConfirmation(id: UUID) {
+        guard confirmToken == id else { return }
+        resolveConfirmation(false)
+    }
+
     /// Resumes the pending `agentConfirm`. With `restoreFocus`, hands the keyboard back to the
     /// frontmost app after an approval (the agent acts there next), or after a decline if the
     /// panel only became key to answer.
     private func resolveConfirmation(_ approved: Bool, restoreFocus: Bool = true) {
-        guard let continuation = confirmContinuation else { return }
+        confirmTimeoutTask?.cancel()
+        confirmTimeoutTask = nil
+        let continuation = confirmContinuation
         confirmContinuation = nil
         confirmToken = nil
-        model.confirmation = nil
+        confirmShownUptime = nil
+        if model.confirmationID != nil { model.confirmationID = nil }
+        if model.confirmationAttemptRefused { model.confirmationAttemptRefused = false }
+        if model.confirmation != nil { model.confirmation = nil }
+        applyCaptureVisibility(allowed: studioMode.showCommandBarInCapture)
+        guard let continuation else { return }
         continuation.resume(returning: approved)
         if restoreFocus && (approved || !wasKeyBeforeConfirm) { resignKeyFocus() }
+    }
+
+    // MARK: - Apple Speech consent (R6)
+
+    /// Asks whether the voice may go to Apple Speech, on the card in the confirmation's place (classic and hybrid bar),
+    /// without taking the keyboard. The app calls it before the first attempt that could send audio off this Mac, with
+    /// nothing listening yet; this never starts or resumes listening. Only a deliberate press on one of the card's
+    /// buttons saves an answer (`answerAppleSpeechConsent`).
+    ///
+    /// One card at a time, and this one never pushes another aside: while a confirmation waits, nothing
+    /// is asked (that card keeps its answer, and nothing is approved or declined by this call). A card that already asks
+    /// keeps its id and its timing (a repeated shortcut doesn't make it newer).
+    /// - Parameter afterDenial: the user asked to decide again (Settings, the bar's own hint) after declining. Without it
+    ///   a saved `.denied` is final: the attempt gets no card.
+    /// - Returns: the card's id; nil when nothing is asked: already `.granted`, `.denied` without `afterDenial`, or
+    ///   another card waits.
+    @discardableResult
+    func requestAppleSpeechConsent(afterDenial: Bool = false) -> UUID? {
+        switch settings.appleSpeechConsent {
+        case .granted:
+            cancelAppleSpeechConsent()
+            return nil
+        case .denied where !afterDenial:
+            return nil
+        case .denied, .undecided:
+            break
+        }
+        if let id = model.appleSpeechRequestID { return id }
+        guard confirmContinuation == nil else { return nil }
+        let wasKey = isVisible && isKey
+        let id = UUID()
+        appleSpeechShownUptime = uptime()
+        if model.appleSpeechAttemptRefused { model.appleSpeechAttemptRefused = false }
+        model.appleSpeechRequestID = id
+        applyCaptureVisibility(allowed: studioMode.showCommandBarInCapture)
+        if wasKey { focusInput() } else { show() }
+        return id
+    }
+
+    /// Withdraws the Apple Speech card, if any, saving nothing (the answer stays as it was). Escape, Stop, hiding the bar,
+    /// another card and any change of the answer elsewhere do it too.
+    func cancelAppleSpeechConsent() {
+        appleSpeechShownUptime = nil
+        if model.appleSpeechAttemptRefused { model.appleSpeechAttemptRefused = false }
+        if model.appleSpeechRequestID != nil { model.appleSpeechRequestID = nil }
+        applyCaptureVisibility(allowed: studioMode.showCommandBarInCapture)
+    }
+
+    private func admitsDeliberateInput(cardShownAt: TimeInterval?) -> Bool {
+        DeliberateDecisionInput.admits(currentInputEvent().map(DeliberateDecisionInput.init(event:)),
+                                       shownAt: cardShownAt, now: uptime(), voiceOver: isVoiceOverRunning(),
+                                       minimumAge: Self.confirmReturnDelay)
+    }
+
+    /// The card's buttons. An answer for another (earlier, withdrawn) card changes nothing. Every answer saves a setting,
+    /// so each needs the card on screen and a deliberate press (`admitsDeliberateInput`); any other press keeps the card
+    /// up and saves nothing. No answer listens, repeats an earlier instruction, sends the draft or starts a task.
+    private func answerAppleSpeechConsent(_ id: UUID, choice: AppleSpeechChoice) {
+        guard model.appleSpeechRequestID == id else { return }
+        guard isVisible, model.surface == .confirming, confirmContinuation == nil,
+              admitsDeliberateInput(cardShownAt: appleSpeechShownUptime) else {
+            if !model.appleSpeechAttemptRefused { model.appleSpeechAttemptRefused = true }
+            return
+        }
+        cancelAppleSpeechConsent()
+        switch choice {
+        case .allow:
+            settings.setAppleSpeechConsent(.granted)
+            // Settings without preferences (a draft) save nothing: then there is nothing to tell.
+            guard settings.appleSpeechConsent == .granted else { return }
+            showAppleSpeechAllowedHint()
+        case .type:
+            settings.setAppleSpeechConsent(.denied)
+            // The user chose typing: the caret goes to the end of the kept draft.
+            focusInput()
+        case .localOnly:
+            settings.setAppleSpeechConsent(.denied)
+            onUseLocalSpeech()
+        }
+    }
+
+    /// After "Zezwól": the attempt that asked is not resumed, so the user starts a new one. Shown like local feedback (a
+    /// headline while a task runs); the draft stays.
+    private func showAppleSpeechAllowedHint() {
+        let text = L10n.tr("speech.consent.allowed_hint")
+        if model.phase.isBusy {
+            agentActivity(text)
+        } else {
+            showResult(text, outcome: .local, autoShown: false)
+        }
     }
 
     // MARK: - Hover
@@ -1173,6 +1615,12 @@ final class CommandPanelController: PanelPresenting {
         return "window \(panel.frame) visible \(layoutVisibleFrame()) surface \(model.surface) contentHeight \(contentHeight) sheet \(model.hasDetails) key \(model.panelIsKey)"
     }
 
+    /// Tests: no layout pass is waiting (none scheduled, no delayed shrink) and the window is as wide as its surface,
+    /// so its frame is the one the content settled on. Read-only.
+    var debugLayoutSettled: Bool {
+        !layoutScheduled && shrinkTask == nil && abs(panel.frame.width - model.width) < 0.5
+    }
+
     func debugSetHovered(_ hovered: Bool) {
         model.isHovered = hovered
     }
@@ -1192,7 +1640,9 @@ final class CommandPanelController: PanelPresenting {
         panel.performKeyEquivalent(with: event)
     }
 
+    /// Types `text` as the user would (it is theirs from then on).
     func debugSetInput(_ text: String) {
+        restoredForPreviousConnection = nil
         model.input = text
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated { _ = self?.focusField() }
@@ -1202,6 +1652,7 @@ final class CommandPanelController: PanelPresenting {
     /// Back to a fresh, idle, resting bar.
     func debugReset() {
         resolveConfirmation(false, restoreFocus: false)
+        cancelAppleSpeechConsent()
         collapseTask?.cancel()
         collapseTask = nil
         clearSettlingTranscript()
@@ -1209,6 +1660,7 @@ final class CommandPanelController: PanelPresenting {
         setListening(false)
         setLiveTranscript(nil)
         setSetupHint(nil)
+        restoredForPreviousConnection = nil
         model.input = ""
         model.phase = .idle
         model.activity = nil
@@ -1225,6 +1677,7 @@ final class CommandPanelController: PanelPresenting {
         model.taskStartedAt = nil
         model.taskDragged = false
         model.anchor = .center
+        modelCheckChanged(settings.checkingModelID)
     }
 }
 
@@ -1315,6 +1768,8 @@ private final class CommandPanelWindow: NSPanel {
     var onToggleVoice: (() -> Void)?
     var onNewConversation: (() -> Void)?
     var onSettings: (() -> Void)?
+    /// A click of the user that is about to give the bar the keyboard.
+    var onClickWithoutKeyboard: (() -> Void)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -1337,6 +1792,7 @@ private final class CommandPanelWindow: NSPanel {
     /// instruction into it, submit it as a steer, stop the task or answer a confirmation).
     override func sendEvent(_ event: NSEvent) {
         if UISyntheticInputFilter.isSynthetic(event) { return }
+        if event.type == .leftMouseDown, !isKeyWindow { onClickWithoutKeyboard?() }
         super.sendEvent(event)
     }
 

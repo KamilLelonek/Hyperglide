@@ -100,4 +100,30 @@ final class KeyboardTargetTests: XCTestCase {
         XCTAssertTrue(KeyboardTarget.systemPromptMessage(front: "CoreServicesUIAgent").hasSuffix("look again"))
         XCTAssertTrue(KeyboardTarget.systemPromptMessage(front: nil).hasPrefix("keys not sent"))
     }
+
+    // MARK: - Live app match after confirmation wait
+
+    func testLiveAppMatchChecksPIDBundleAndOwnProcess() {
+        XCTAssertEqual(KeyboardTarget.liveAppMatch(expectedPID: 42, expectedBundle: "com.apple.Mail",
+                                                   frontPID: 42, frontBundle: "com.apple.mail", ownPID: own),
+                       .match)
+        XCTAssertEqual(KeyboardTarget.liveAppMatch(expectedPID: 42, expectedBundle: "com.apple.mail",
+                                                   frontPID: 77, frontBundle: "com.apple.mail", ownPID: own),
+                       .changed)
+        XCTAssertEqual(KeyboardTarget.liveAppMatch(expectedPID: 42, expectedBundle: "com.apple.mail",
+                                                   frontPID: 42, frontBundle: "com.apple.Terminal", ownPID: own),
+                       .changed)
+        XCTAssertEqual(KeyboardTarget.liveAppMatch(expectedPID: 42, expectedBundle: "com.apple.mail",
+                                                   frontPID: own, frontBundle: "app.hyperglide", ownPID: own),
+                       .unverifiable)
+        XCTAssertEqual(KeyboardTarget.liveAppMatch(expectedPID: 42, expectedBundle: "com.apple.mail",
+                                                   frontPID: nil, frontBundle: nil, ownPID: own),
+                       .unverifiable)
+        XCTAssertEqual(KeyboardTarget.liveAppMatch(expectedPID: 42, expectedBundle: "com.apple.mail",
+                                                   frontPID: 42, frontBundle: nil, ownPID: own),
+                       .unverifiable)
+        XCTAssertEqual(KeyboardTarget.liveAppMatch(expectedPID: 42, expectedBundle: nil,
+                                                   frontPID: 42, frontBundle: nil, ownPID: own),
+                       .match)
+    }
 }

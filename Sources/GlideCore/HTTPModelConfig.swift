@@ -68,6 +68,8 @@ public struct HTTPModelConfig: Sendable, Equatable {
     /// Extra HTTP headers for every model request (e.g. OpenRouter's `HTTP-Referer` / `X-Title`). They can't
     /// replace the authentication or content headers.
     public var extraHeaders: [String: String]
+    /// The `ModelPreset.id` that created this config, when created through a preset.
+    public var presetID: String?
     public var maxTokens: Int
     /// Sampling temperature; nil = the server's default. Claude 5.5 models reject non-default values.
     public var temperature: Double?
@@ -104,7 +106,7 @@ public struct HTTPModelConfig: Sendable, Equatable {
                 promptCaching: Bool? = nil, ollamaKeepAlive: String = "30m", ollamaContextLength: Int = 16384,
                 requestTimeout: TimeInterval = 60, compactOlderScreens: Bool? = nil, historyTokenBudget: Int? = nil,
                 apiKeyHeader: APIKeyHeader? = nil, reasoningEffort: String? = nil, sendsImages: Bool = true,
-                extraHeaders: [String: String] = [:]) {
+                extraHeaders: [String: String] = [:], presetID: String? = nil) {
         self.backend = backend
         self.baseURL = baseURL
         self.model = model
@@ -115,6 +117,7 @@ public struct HTTPModelConfig: Sendable, Equatable {
         self.reasoningEffort = reasoningEffort
         self.sendsImages = sendsImages
         self.extraHeaders = extraHeaders
+        self.presetID = presetID
         self.maxTokens = maxTokens
         self.temperature = temperature
         self.promptCaching = promptCaching ?? Self.defaultPromptCaching(backend: backend, baseURL: baseURL)
@@ -152,6 +155,21 @@ public struct HTTPModelConfig: Sendable, Equatable {
     public static func isAnthropicHost(_ url: URL) -> Bool {
         let host = normalizedHost(url)
         return host == "anthropic.com" || host.hasSuffix(".anthropic.com")
+    }
+
+    /// True only for the built-in Anthropic API preset pointing at an Anthropic host (not OpenRouter or custom endpoints).
+    public var isAnthropicPreset: Bool {
+        backend == .anthropicAPI && presetID == ModelPreset.anthropic.id && Self.isAnthropicHost(baseURL)
+    }
+
+    /// Exact Anthropic Opus 5.6 model id eligible for permanent retention fallback to Opus 5.5.
+    /// Does not match lookalikes such as `claude-opus-5-60` or `other-opus-5-6-preview`.
+    /// (Thinking heuristics in `HTTPModelWire.noThinkingSettings` stay unchanged from ticket 33.)
+    public static func isOpus56Model(_ model: String) -> Bool {
+        let normalized = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: ".", with: "-")
+        return normalized == "claude-opus-5-6"
     }
 
     /// The URL's host lowercased, without the trailing dot(s) of a fully qualified name
@@ -466,7 +484,7 @@ public struct ModelPreset: Sendable, Equatable, Identifiable {
     public static let anthropic = ModelPreset(
         id: "anthropic", title: "Anthropic API", backend: .anthropicAPI,
         baseURL: URL(string: "https://api.anthropic.com")!,
-        defaultModel: "claude-haiku-5-5", models: ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"],
+        defaultModel: "claude-haiku-5-5", models: ["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"],
         needsAPIKey: true, keyHelpURL: URL(string: "https://platform.claude.com/settings/keys"), apiKeyHeader: .xAPIKey,
         setupNote: "Create an API key in the Claude Console (billed per token, separate from a Claude subscription).")
 
@@ -500,17 +518,17 @@ public struct ModelPreset: Sendable, Equatable, Identifiable {
         needsAPIKey: false, keyHelpURL: nil, allowsCustomBaseURL: true,
         setupNote: "Enter the base URL (Hyperglide adds /chat/completions), the model name and, if the server needs one, the key.")
 
-    /// OpenCode's free models through the OpenCode app (opencode.ai), which Glide runs in the background.
-    /// The model is an OpenCode model id: "deepseek-v4.1-flash-free" (OpenCode's own provider) or
-    /// "<provider>/<model>" for any provider signed in to OpenCode ("github-copilot/gpt-5.4-mini").
+    /// Models through the OpenCode CLI (opencode.ai), which Hyperglide runs in the background.
+    /// Providers and accounts are managed in OpenCode outside Hyperglide; model ids are e.g.
+    /// "deepseek-v4.1-flash-free" or "<provider>/<model>" ("github-copilot/gpt-5.4-mini").
     public static let opencode = ModelPreset(
-        id: "opencode", title: "OpenCode (free models)", backend: .openCode,
+        id: "opencode", title: "OpenCode (CLI)", backend: .openCode,
         baseURL: URL(string: "http://127.0.0.1")!,
         defaultModel: "deepseek-v4.1-flash-free",
         models: ["deepseek-v4.1-flash-free", "mimo-v2.6-flash-free", "nemotron-3.5-super-vl-free", "hy4-flash-free"],
         needsAPIKey: false, keyHelpURL: URL(string: "https://opencode.ai/download"),
         textOnlyModels: ["deepseek-v4.1-flash-free", "hy4-flash-free"],
-        setupNote: "Install OpenCode from opencode.ai; its free models need no account or key. Hyperglide runs it in the background. Any model OpenCode can use works too, like github-copilot/<model>.")
+        setupNote: "Install the OpenCode CLI from opencode.ai and manage providers and accounts in OpenCode, outside Hyperglide. Model access and any charges depend on your OpenCode provider.")
 
     /// OpenAI models through the Codex CLI and the ChatGPT account it is signed in with (`codex login`).
     /// Glide runs `codex app-server` per request with every tool, MCP server, plugin and hook switched off,
@@ -550,6 +568,27 @@ public struct ModelPreset: Sendable, Equatable, Identifiable {
         return "\(host):\(url.port.map(String.init) ?? "")"
     }
 
+    /// The name in `listed` (a model list this preset's server sent) under which it serves `model`; nil when the
+    /// list doesn't have it. Ollama reads a name without a tag as `name:latest`, takes the tag only from the last
+    /// path segment (so a registry with a port, `registry.local:5000/team/model`, still has no tag) and ignores
+    /// case. Every other server (LM Studio) takes the id exactly as listed.
+    public func listedModel(matching model: String, in listed: [String]) -> String? {
+        let wanted = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !wanted.isEmpty else { return nil }
+        guard backend == .ollama else {
+            return listed.first { $0.trimmingCharacters(in: .whitespacesAndNewlines) == wanted }
+        }
+        let key = Self.ollamaModelKey(wanted)
+        return listed.first { Self.ollamaModelKey($0) == key }
+    }
+
+    /// An Ollama model name as Ollama compares it: lowercased, with `:latest` added when its last segment has no tag.
+    public static func ollamaModelKey(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lastSegment = trimmed.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? trimmed
+        return lastSegment.contains(":") ? trimmed : trimmed + ":latest"
+    }
+
     /// True when `model` is one of `textOnlyModels` (case-insensitive).
     public func isTextOnly(model: String) -> Bool {
         let id = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -567,7 +606,7 @@ public struct ModelPreset: Sendable, Equatable, Identifiable {
                                apiKeyHeader: apiKeyHeader,
                                reasoningEffort: ReasoningEffortLadder.start(model: model, configured: reasoningEffort,
                                                                             baseURL: baseURL ?? self.baseURL),
-                               sendsImages: !isTextOnly(model: model), extraHeaders: extraHeaders)
+                               sendsImages: !isTextOnly(model: model), extraHeaders: extraHeaders, presetID: id)
     }
 }
 
@@ -672,12 +711,16 @@ public struct ModelConnectionTest: Sendable, Equatable {
     public var totalMs: Int?
     /// A short summary for the user, or the same actionable error message a failed turn would show.
     public var message: String
+    /// Classified error reason when known (e.g. `.dataRetentionRequired` for Opus 5.6 on Anthropic).
+    public var reason: HTTPModelErrors.Reason?
 
-    public init(ok: Bool, firstTokenMs: Int?, totalMs: Int?, message: String) {
+    public init(ok: Bool, firstTokenMs: Int?, totalMs: Int?, message: String,
+                reason: HTTPModelErrors.Reason? = nil) {
         self.ok = ok
         self.firstTokenMs = firstTokenMs
         self.totalMs = totalMs
         self.message = message
+        self.reason = reason
     }
 }
 
@@ -692,9 +735,13 @@ public enum HTTPModelSessionError: Error, LocalizedError, Equatable, Sendable {
     case insecureBaseURL(provider: String)
     /// `.claudeCode` was passed to the HTTP backend.
     case unsupportedBackend
+    /// The key or the address isn't the one the running conversation was started with: nothing more may be sent.
+    case connectionChanged
 
     public var errorDescription: String? {
         switch self {
+        case .connectionChanged:
+            return ConnectionIdentity.changedMessage
         case .notConfigured:
             return L10n.tr("http.error.not_configured")
         case let .missingAPIKey(provider):

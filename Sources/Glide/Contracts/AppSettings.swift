@@ -74,7 +74,7 @@ struct ModelChoice: Identifiable, Hashable {
         if let preset = apiPreset(for: id) {
             let model = apiModel(for: id)
             let cost = preset.backend == .openCode
-                ? (model.hasSuffix("-free") ? L10n.tr("model.cost.free_opencode") : L10n.tr("model.cost.opencode"))
+                ? L10n.tr("model.cost.opencode")
                 : preset.id == ModelChoice.codexPresetID ? L10n.tr("model.cost.codex")
                 : preset.isLocal ? L10n.tr("model.cost.local") : L10n.tr("model.cost.api_key")
             let modelName = model.isEmpty ? L10n.tr("model.none_chosen") : model
@@ -149,11 +149,14 @@ struct ModelChoice: Identifiable, Hashable {
     }
 }
 
-/// A titled group of models in the command bar's menu: Claude Code, then each usable API provider.
+/// A titled group of models in the command bar's menu: Claude Code, then each provider on the list of connections.
 struct ModelMenuSection: Identifiable, Equatable {
     let id: String
+    /// The provider's name, with "Used earlier, unchecked" for one only remembered from 0.5.1.
     let title: String
     let choices: [ModelChoice]
+    /// Why the provider is listed (`AppSettings.connectionEvidence`).
+    var evidence: ProviderEvidence? = nil
 }
 
 /// A reasoning level ("low", "xhigh", …) as the command bar and Settings show it.
@@ -260,6 +263,13 @@ enum AIActivationState: String, Equatable, Sendable {
     case activated
 }
 
+/// Whether the user agreed that their voice may go to Apple Speech, a recipient that can send audio off this Mac (R6).
+/// Only an explicit choice counts: the microphone or Speech Recognition permission, the speech engine, the language and
+/// AI activation never imply it.
+enum AppleSpeechConsent: String, Sendable, Equatable {
+    case undecided, granted, denied
+}
+
 /// User preferences, persisted in UserDefaults. Read and written on the main actor.
 @MainActor
 final class AppSettings: ObservableObject {
@@ -273,6 +283,7 @@ final class AppSettings: ObservableObject {
     @Published var model: String {
         didSet {
             defaults?.set(model, forKey: Keys.model)
+            markAnthropic55To56MigrationDoneIfLegacyChoice(modelID: model)
             rememberModel(model)
         }
     }
@@ -290,7 +301,33 @@ final class AppSettings: ObservableObject {
     @Published var providerImageModes: [String: String] { didSet { defaults?.set(providerImageModes, forKey: Keys.imageModes) } }
     /// The last model used with each provider, so switching providers back and forth keeps the choice.
     /// "claude" holds the last Claude Code model.
-    @Published private(set) var providerModels: [String: String] { didSet { defaults?.set(providerModels, forKey: Keys.providerModels) } }
+    @Published private(set) var providerModels: [String: String] {
+        didSet {
+            // The first change after the list of connections started keeps the providers remembered before it
+            // (`previouslyUsedProviders`): a model recorded later, by browsing or by a draft, is no evidence.
+            if defaults?.object(forKey: ProviderListKeys.usedBefore) == nil {
+                defaults?.set(oldValue.keys.sorted(), forKey: ProviderListKeys.usedBefore)
+            }
+            defaults?.set(providerModels, forKey: Keys.providerModels)
+        }
+    }
+    /// Providers hidden from the list of connections and both bars' model menus. Never the active one: activating
+    /// or saving a provider shows it again. Hiding keeps its key, address, models and session; the full catalog
+    /// still offers it.
+    @Published private(set) var hiddenProviders: Set<String> {
+        didSet { defaults?.set(hiddenProviders.sorted(), forKey: ProviderListKeys.hidden) }
+    }
+    /// Providers the user saved or activated (`markProviderSaved`), not only looked at.
+    @Published private(set) var savedProviders: Set<String> {
+        didSet { defaults?.set(savedProviders.sorted(), forKey: ProviderListKeys.saved) }
+    }
+    /// Providers with a model remembered before the list of connections started (0.5.1): used earlier, unchecked.
+    /// Fixed once read: what `providerModels` records afterwards doesn't add to it.
+    let previouslyUsedProviders: Set<String>
+    /// Whether a provider's CLI (`claude`, `codex`, `opencode`) is installed, judged by files only, never by running
+    /// a command. Only the app's own preferences (`UserDefaults.standard`) look at this Mac; other settings (tests,
+    /// drafts, snapshots) find nothing until given a check of their own.
+    var cliInstallCheck: @MainActor (String) -> Bool
     /// Claude Code's `--effort` (all Claude models share it).
     @Published var effort: String { didSet { defaults?.set(effort, forKey: Keys.effort) } }
     /// The reasoning level picked for each Codex model (model id → level); missing = `CodexReasoningCatalog.defaultLevel`.
@@ -321,7 +358,8 @@ final class AppSettings: ObservableObject {
     /// The speech engine is independent of the model that receives the instruction.
     @Published var voiceAccuracy: VoiceAccuracy { didSet { defaults?.set(voiceAccuracy.rawValue, forKey: Keys.voiceAccuracy) } }
     /// A held shortcut uses the on-device model alone: no Apple Speech, no live words. On unless the user said
-    /// otherwise; until they choose, a model that isn't ready falls back to Apple (see `localPushToTalkWasChosen`).
+    /// otherwise (see `localPushToTalkWasChosen`). Apple Speech, as the fallback for a model that isn't ready or as the
+    /// chosen engine, is a recipient of the voice: it needs `appleSpeechConsent`, never this setting (R6).
     @Published var localPushToTalk: Bool {
         didSet {
             defaults?.set(localPushToTalk, forKey: Keys.localPushToTalk)
@@ -330,10 +368,18 @@ final class AppSettings: ObservableObject {
     }
     /// The user set `localPushToTalk` themselves. Having chosen "bez Apple", they are never handed to Apple.
     private(set) var localPushToTalkWasChosen: Bool
+    /// The user's answer for Apple Speech as a recipient of their voice (R6). Only an exact saved "granted" grants;
+    /// a missing, unreadable or unknown value is `.undecided`. Changed only through `setAppleSpeechConsent`.
+    @Published private(set) var appleSpeechConsent: AppleSpeechConsent
     @Published var commandAliases: [CommandAlias] {
         didSet {
             if let data = try? JSONEncoder().encode(commandAliases) { defaults?.set(data, forKey: Keys.commandAliases) }
         }
+    }
+    /// Built-in commands the user turned off, each with all its phrasings (`CommandFamily`). Never holds one that can't be
+    /// turned off. Changed only through `setDisabledCommands`; Settings goes through `disableCommand` and `enableCommand`.
+    @Published private(set) var disabledCommands: Set<CommandFamily> {
+        didSet { defaults?.set(disabledCommands.map(\.rawValue).sorted(), forKey: CommandKeys.disabled) }
     }
     @Published var speakReplies: Bool { didSet { defaults?.set(speakReplies, forKey: Keys.speak) } }
     /// Opens Glide; held, push-to-talk. Change it through `ShortcutCenter` so a taken shortcut is never saved.
@@ -355,7 +401,23 @@ final class AppSettings: ObservableObject {
     @Published var pauseOnUserInput: Bool { didSet { defaults?.set(pauseOnUserInput, forKey: Keys.pauseOnInput) } }
     /// Simple requests ("open Safari", "new tab") run at once, without a model turn.
     @Published var instantCommands: Bool { didSet { defaults?.set(instantCommands, forKey: Keys.instantCommands) } }
-    @Published var hasCompletedOnboarding: Bool { didSet { defaults?.set(hasCompletedOnboarding, forKey: Keys.onboarded) } }
+    /// “Model rozpoznaje komendy, których nie znam”: a request for the Shelf that the grammar doesn't know goes to the
+    /// active model with a list of the entries (spec 2026-12-22, D1 and D2). Off: that list is never sent. On by default.
+    @Published var modelInterpretsCommands: Bool {
+        didSet { defaults?.set(modelInterpretsCommands, forKey: InterpretationKeys.enabled) }
+    }
+    /// The user was told, once, that captions of screenshots may go to the model. Nothing is sent before that.
+    private(set) var hasSeenInterpretationNotice: Bool
+    /// Ask for confirmation before every external change (clicks, typing, shortcuts, app/file actions),
+    /// not only risky ones (issue 11, story 17). Saved per profile; off by default.
+    @Published var confirmEveryChange: Bool {
+        didSet { defaults?.set(confirmEveryChange, forKey: ConfirmationKeys.confirmEveryChange) }
+    }
+    @Published var hasCompletedOnboarding: Bool {
+        didSet {
+            defaults?.set(hasCompletedOnboarding, forKey: Keys.onboarded)
+        }
+    }
     @Published var interfaceLanguage: InterfaceLanguage {
         didSet {
             guard let defaults else { return }
@@ -371,10 +433,18 @@ final class AppSettings: ObservableObject {
     init(defaults: UserDefaults? = .standard, preferredLanguages: [String] = Locale.preferredLanguages) {
         self.defaults = defaults
         self.preferredLanguages = preferredLanguages
+        if let defaults {
+            Self.migrateAnthropicModels55To56IfNeeded(defaults: defaults)
+        }
         model = defaults?.string(forKey: Keys.model) ?? "sonnet"
         providerBaseURLs = defaults?.dictionary(forKey: Keys.baseURLs) as? [String: String] ?? [:]
         providerImageModes = defaults?.dictionary(forKey: Keys.imageModes) as? [String: String] ?? [:]
-        providerModels = defaults?.dictionary(forKey: Keys.providerModels) as? [String: String] ?? [:]
+        let remembered = defaults?.dictionary(forKey: Keys.providerModels) as? [String: String] ?? [:]
+        providerModels = remembered
+        previouslyUsedProviders = Set(defaults?.stringArray(forKey: ProviderListKeys.usedBefore) ?? Array(remembered.keys))
+        hiddenProviders = Set(defaults?.stringArray(forKey: ProviderListKeys.hidden) ?? [])
+        savedProviders = Set(defaults?.stringArray(forKey: ProviderListKeys.saved) ?? [])
+        cliInstallCheck = defaults === UserDefaults.standard ? { AppSettings.cliLooksInstalled($0) } : { _ in false }
         effort = defaults?.string(forKey: Keys.effort) ?? "low"
         codexEfforts = defaults?.dictionary(forKey: Keys.codexEfforts) as? [String: String] ?? [:]
         mouseSpeed = MouseSpeed(rawValue: defaults?.string(forKey: Keys.mouseSpeed) ?? "") ?? .fast
@@ -396,8 +466,22 @@ final class AppSettings: ObservableObject {
         voiceAccuracy = VoiceAccuracy(rawValue: defaults?.string(forKey: Keys.voiceAccuracy) ?? "") ?? .parakeetV3
         localPushToTalkWasChosen = defaults?.object(forKey: Keys.localPushToTalk) != nil
         localPushToTalk = localPushToTalkWasChosen ? (defaults?.bool(forKey: Keys.localPushToTalk) ?? true) : true
-        commandAliases = defaults?.data(forKey: Keys.commandAliases)
-            .flatMap { try? JSONDecoder().decode([CommandAlias].self, from: $0) } ?? []
+        // Read without writing. A string only: a number or a flag saved under the key is no answer.
+        appleSpeechConsent = (defaults?.object(forKey: SpeechConsentKeys.appleSpeech) as? String)
+            .flatMap(AppleSpeechConsent.init(rawValue:)) ?? .undecided
+        // Two saved phrases with one id (edited or damaged preferences) would pass for one in every check that leaves
+        // "the phrase itself" out. Each later one gets its own id here, in memory: nothing is lost and nothing is written.
+        var seenAliasIDs = Set<UUID>()
+        commandAliases = (defaults?.data(forKey: Keys.commandAliases)
+            .flatMap { try? JSONDecoder().decode([CommandAlias].self, from: $0) } ?? []).map { alias in
+                guard !seenAliasIDs.insert(alias.id).inserted else { return alias }
+                var copy = alias
+                repeat { copy.id = UUID() } while !seenAliasIDs.insert(copy.id).inserted
+                return copy
+            }
+        // Nothing saved (an older version): every command is on. A name this version doesn't know is left out.
+        disabledCommands = Set((defaults?.stringArray(forKey: CommandKeys.disabled) ?? [])
+            .compactMap(CommandFamily.init(rawValue:)).filter(\.canBeDisabled))
         speakReplies = defaults?.bool(forKey: Keys.speak) ?? false
         /// A shortcut that can be off: "" = off, nothing saved (or not readable) = its default.
         func optionalHotKey(_ key: String, default preset: HotKeyCombo) -> HotKeyCombo? {
@@ -416,6 +500,9 @@ final class AppSettings: ObservableObject {
         dismissOnMouseMove = defaults?.object(forKey: Keys.dismissOnMouseMove) as? Bool ?? true
         pauseOnUserInput = defaults?.object(forKey: Keys.pauseOnInput) as? Bool ?? true
         instantCommands = defaults?.object(forKey: Keys.instantCommands) as? Bool ?? true
+        modelInterpretsCommands = defaults?.object(forKey: InterpretationKeys.enabled) as? Bool ?? true
+        hasSeenInterpretationNotice = defaults?.bool(forKey: InterpretationKeys.noticeSeen) ?? false
+        confirmEveryChange = defaults.map(Self.migrateLegacyWorkModeIfNeeded(defaults:)) ?? false
         hasCompletedOnboarding = defaults?.bool(forKey: Keys.onboarded) ?? false
         aiActivationState = defaults.map(Self.resolveInitialAIActivation(defaults:)) ?? .unconfigured
         let savedLanguage = InterfaceLanguage(rawValue: defaults?.string(forKey: Keys.interfaceLanguage) ?? "") ?? .system
@@ -428,15 +515,47 @@ final class AppSettings: ObservableObject {
     /// Creates an isolated in-memory draft copy that never writes a UserDefaults domain to disk.
     static func makeInMemoryDraft(copying source: AppSettings) -> AppSettings {
         let draft = AppSettings(defaults: nil, preferredLanguages: source.preferredLanguages)
-        draft.model = source.model
-        draft.providerBaseURLs = source.providerBaseURLs
-        draft.providerImageModes = source.providerImageModes
-        draft.providerModels = source.providerModels
-        draft.effort = source.effort
-        draft.codexEfforts = source.codexEfforts
-        draft.customInstructions = source.customInstructions
-        draft.claudePath = source.claudePath
+        draft.restoreInMemoryDraft(from: source)
         return draft
+    }
+
+    /// Puts an in-memory draft (`makeInMemoryDraft`) back to `source`'s values in place: the drafted fields become
+    /// exactly `source`'s, the remembered models and reasoning levels included (also when `source` has none).
+    /// With `selectingProvider` the draft's model is the one `selectProvider` would pick for that provider from
+    /// `source`'s remembered models, set once, without recording a remembered model `source` doesn't have. Only
+    /// fields that differ are assigned. Refuses (false, nothing changed) on settings backed by real preferences.
+    @discardableResult
+    func restoreInMemoryDraft(from source: AppSettings, selectingProvider providerID: String? = nil) -> Bool {
+        guard defaults == nil else {
+            assertionFailure("restoreInMemoryDraft is only for in-memory drafts")
+            return false
+        }
+        var targetModel = source.model
+        if let providerID, providerID != source.providerID,
+           let selected = Self.model(selecting: providerID, remembered: source.providerModels) {
+            targetModel = selected
+        }
+        if model != targetModel { model = targetModel }
+        if providerBaseURLs != source.providerBaseURLs { providerBaseURLs = source.providerBaseURLs }
+        if providerImageModes != source.providerImageModes { providerImageModes = source.providerImageModes }
+        // After the model: setting it records a remembered model, which this puts back to `source`'s.
+        if providerModels != source.providerModels { providerModels = source.providerModels }
+        if effort != source.effort { effort = source.effort }
+        if codexEfforts != source.codexEfforts { codexEfforts = source.codexEfforts }
+        if customInstructions != source.customInstructions { customInstructions = source.customInstructions }
+        if claudePath != source.claudePath { claudePath = source.claudePath }
+        if confirmEveryChange != source.confirmEveryChange { confirmEveryChange = source.confirmEveryChange }
+        return true
+    }
+
+    /// The model `selectProvider(id)` picks from `remembered`; nil for an unknown or Claude Code-backed preset.
+    private static func model(selecting id: String, remembered: [String: String]) -> String? {
+        if id == claudeProviderID {
+            let last = remembered[claudeProviderID] ?? ""
+            return ModelChoice.claude.contains { $0.id == last } ? last : "sonnet"
+        }
+        guard let preset = ModelPreset.preset(id: id), preset.backend != .claudeCode else { return nil }
+        return ModelChoice.apiID(preset: preset, model: remembered[id] ?? preset.defaultModel)
     }
 
     /// The speech locale: the chosen one, else the system's.
@@ -579,6 +698,146 @@ final class AppSettings: ObservableObject {
                       aiActivated: isAIActivated)
     }
 
+    // MARK: Anthropic 5.5 -> 5.6 migration
+
+    /// Legacy Anthropic API model ids upgraded once to 5.6 (Haiku stays 5.5; OpenRouter and Claude CLI are untouched).
+    nonisolated static let anthropicModel55To56: [String: String] = [
+        "claude-sonnet-5-5": "claude-sonnet-5-6",
+        "claude-opus-5-5": "claude-opus-5-6",
+    ]
+
+    /// One-time migration of saved Anthropic API selections (`model` and `providerModels["anthropic"]`)
+    /// from Sonnet/Opus 5.5 to 5.6. Runs only while the migration flag is unset, and writes nothing
+    /// (not even the flag) when no Anthropic 5.5 selection is stored, so clean launches keep preferences untouched.
+    /// Once a user has migrated or later explicitly selects an Anthropic 5.5 model, the flag prevents overwriting it.
+    @discardableResult
+    nonisolated static func migrateAnthropicModels55To56IfNeeded(defaults: UserDefaults) -> Bool {
+        guard !defaults.bool(forKey: AnthropicModelMigrationKeys.migrated55To56) else { return false }
+        var migrated = false
+        let anthropicPrefix = ModelPreset.anthropic.id + "/"
+        if let savedModel = defaults.string(forKey: Keys.model) {
+            let trimmed = savedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix(anthropicPrefix) {
+                let rawModel = String(trimmed.dropFirst(anthropicPrefix.count))
+                if let replacement = anthropicModel55To56[rawModel] {
+                    defaults.set(anthropicPrefix + replacement, forKey: Keys.model)
+                    migrated = true
+                }
+            }
+        }
+        if var remembered = defaults.dictionary(forKey: Keys.providerModels) as? [String: String],
+           let savedAnthropic = remembered[ModelPreset.anthropic.id] {
+            let trimmed = savedAnthropic.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let replacement = anthropicModel55To56[trimmed] {
+                remembered[ModelPreset.anthropic.id] = replacement
+                defaults.set(remembered, forKey: Keys.providerModels)
+                migrated = true
+            }
+        }
+        if migrated {
+            defaults.set(true, forKey: AnthropicModelMigrationKeys.migrated55To56)
+        }
+        return migrated
+    }
+
+    private func markAnthropic55To56MigrationDoneIfLegacyChoice(modelID: String) {
+        let trimmed = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = ModelPreset.anthropic.id + "/"
+        guard trimmed.hasPrefix(prefix) else { return }
+        let rawModel = String(trimmed.dropFirst(prefix.count))
+        if Self.anthropicModel55To56[rawModel] != nil {
+            defaults?.set(true, forKey: AnthropicModelMigrationKeys.migrated55To56)
+        }
+    }
+
+    // MARK: Anthropic Opus 5.6 data-retention fallback
+
+    /// Model id saved for the built-in Anthropic preset when Opus 5.6 is rejected for lacking 30-day data retention.
+    nonisolated static let anthropicOpus55FallbackModel = "claude-opus-5-5"
+    nonisolated static let anthropicOpus55FallbackModelID = ModelPreset.anthropic.id + "/" + anthropicOpus55FallbackModel
+
+    /// Shared fallback entry point for an Anthropic Opus 5.6 data-retention refusal (used by agent tasks,
+    /// future interpretation turns in ticket 41, and model-selection checks). Applies only to the built-in
+    /// Anthropic preset (`anthropic` on an Anthropic host) with an Opus 5.6 model; OpenRouter and custom
+    /// endpoints are left untouched. Returns the localized message to display, or nil when not applicable.
+    @discardableResult
+    func handleAnthropicDataRetentionRefusal(for config: HTTPModelConfig) -> String? {
+        guard config.isAnthropicPreset, HTTPModelConfig.isOpus56Model(config.model) else { return nil }
+        return applyAnthropicOpus55Fallback(modelID: ModelChoice.apiID(preset: .anthropic, model: config.model))
+    }
+
+    /// Shared fallback entry point when only the Hyperglide model id (e.g. `"anthropic/claude-opus-5-6"`) is known.
+    /// Persists `claude-opus-5-5` and marks `migration.anthropicModels55To56.v060` done so restart never migrates
+    /// back to 5.6. Returns:
+    /// - `dataRetentionSwitchedMessage` if the active model was switched to Opus 5.5,
+    /// - `dataRetentionRememberedMessage` if only the saved Anthropic choice was updated (active model unchanged),
+    /// - `dataRetentionMessage` if neither matched (e.g. user already moved to another Anthropic model),
+    /// - `nil` if outside the built-in Anthropic Opus 5.6 scope.
+    @discardableResult
+    func applyAnthropicOpus55Fallback(modelID: String) -> String? {
+        let trimmed = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let preset = ModelChoice.apiPreset(for: trimmed),
+              preset.id == ModelPreset.anthropic.id,
+              HTTPModelConfig.isAnthropicHost(baseURL(for: preset)) else { return nil }
+        let rawModel = ModelChoice.apiModel(for: trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard HTTPModelConfig.isOpus56Model(rawModel) else { return nil }
+
+        if model.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
+            defaults?.set(true, forKey: AnthropicModelMigrationKeys.migrated55To56)
+            model = Self.anthropicOpus55FallbackModelID
+            return HTTPModelErrors.dataRetentionSwitchedMessage
+        } else if providerModels[ModelPreset.anthropic.id]?.trimmingCharacters(in: .whitespacesAndNewlines) == rawModel {
+            defaults?.set(true, forKey: AnthropicModelMigrationKeys.migrated55To56)
+            setRememberedModel(Self.anthropicOpus55FallbackModel, for: ModelPreset.anthropic.id)
+            return HTTPModelErrors.dataRetentionRememberedMessage
+        }
+        return HTTPModelErrors.dataRetentionMessage
+    }
+
+    // MARK: Legacy workMode migration
+
+    // Existing guidance-only and interrupted profiles must not silently acquire unattended control.
+    nonisolated static func migrateLegacyWorkModeIfNeeded(defaults: UserDefaults) -> Bool {
+        let saved = defaults.object(forKey: ConfirmationKeys.confirmEveryChange) as? Bool ?? false
+        guard !defaults.bool(forKey: ConfirmationKeys.migratedLegacyWorkMode) else { return saved }
+        if let oldMode = defaults.object(forKey: LegacyWorkModeKeys.workMode) {
+            if oldMode as? String == LegacyWorkModeKeys.doForMeRawValue { return saved }
+        } else {
+            guard defaults.object(forKey: Keys.onboarded) as? Bool == false else { return saved }
+        }
+        defaults.set(true, forKey: ConfirmationKeys.confirmEveryChange)
+        defaults.set(true, forKey: ConfirmationKeys.migratedLegacyWorkMode)
+        return true
+    }
+
+    // MARK: Built-in commands turned off
+
+    /// Saves which built-in commands are off. A command that must stay available (`canBeDisabled`) is left out.
+    func setDisabledCommands(_ families: Set<CommandFamily>) {
+        let allowed = families.filter(\.canBeDisabled)
+        if disabledCommands != allowed { disabledCommands = allowed }
+    }
+
+    // MARK: Interpretation of requests for the Shelf
+
+    func markInterpretationNoticeSeen() {
+        hasSeenInterpretationNotice = true
+        defaults?.set(true, forKey: InterpretationKeys.noticeSeen)
+    }
+
+    // MARK: Apple Speech consent (R6)
+
+    /// Saves the user's answer for Apple Speech and publishes it at once, on the main actor, only when it changed:
+    /// whoever ends a speech session on revocation (`.denied`) subscribes to `$appleSpeechConsent`. Refused, changing
+    /// nothing, on settings without preferences (in-memory drafts of the AI provider center and onboarding): a draft
+    /// never grants or revokes.
+    func setAppleSpeechConsent(_ consent: AppleSpeechConsent) {
+        guard let defaults else { return }
+        defaults.set(consent.rawValue, forKey: SpeechConsentKeys.appleSpeech)
+        guard appleSpeechConsent != consent else { return }
+        appleSpeechConsent = consent
+    }
+
     // MARK: AI activation & 0.5.1 migration
 
     var isAIActivated: Bool { aiActivationState == .activated }
@@ -597,7 +856,14 @@ final class AppSettings: ObservableObject {
         hasCompletedOnboarding && missingRequiredPermissions && canCompleteOnboarding
     }
 
-    func activateAI(model newModel: String? = nil) {
+    /// Activates AI with `newModel` (or the current model). The provider becomes a saved connection, shown again
+    /// if it was hidden, also when the model doesn't change. False, changing nothing, while `activationBusyProblem`
+    /// refuses; callers that write a key or an address first ask it before that.
+    @discardableResult
+    func activateAI(model newModel: String? = nil) -> Bool {
+        guard activationBusyProblem() == nil else { return false }
+        // A newer decision: a quick choice still checked ends without an answer (its own activation comes after it ended).
+        if checkingModelID != nil { cancelModelSelection() }
         if let newModel {
             let trimmed = newModel.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty, model != trimmed {
@@ -610,15 +876,27 @@ final class AppSettings: ObservableObject {
             defaults?.set(aiActivationState.rawValue, forKey: ActivationKeys.aiActivationState)
             defaults?.set(true, forKey: ActivationKeys.aiMigrationDone)
         }
+        if !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { markProviderSaved(providerID) }
+        onModelActivated()
+        return true
     }
 
-    func skipAI() {
+    /// Called after every activation (`activateAI`: a quick choice, a command, Settings, onboarding), also of the
+    /// model already active: what an older check said against it no longer stands. Set by the app delegate.
+    var onModelActivated: @MainActor () -> Void = {}
+
+    /// Skips AI for now. False, changing nothing, while the activation is busy (`activationBusyProblem`).
+    @discardableResult
+    func skipAI() -> Bool {
+        guard activationBusyProblem() == nil else { return false }
+        if checkingModelID != nil { cancelModelSelection() } // As in `activateAI`: the newer decision wins.
         if aiActivationState != .skipped {
             aiActivationState = .skipped
         } else {
             defaults?.set(aiActivationState.rawValue, forKey: ActivationKeys.aiActivationState)
             defaults?.set(true, forKey: ActivationKeys.aiMigrationDone)
         }
+        return true
     }
 
     func resetAIActivation() {
@@ -668,6 +946,150 @@ final class AppSettings: ObservableObject {
         return resolved
     }
 
+    // MARK: One activation rule & quick model selection
+
+    /// Whether a task, a pause, a held clip or a clip analysis runs now (set by the app delegate). While it is true
+    /// no model is activated and AI isn't skipped; another, inactive connection can still be saved. Separate from
+    /// `isConnectionInUse`, which guards one service's key and address.
+    var isActivationBusy: @MainActor () -> Bool = { false }
+
+    /// The one activation rule, asked by every path before its first write (a key included) and again after any wait:
+    /// why the active model can't change now, localized, or nil.
+    func activationBusyProblem() -> String? {
+        isActivationBusy() ? L10n.tr("local_cmd.busy_task") : nil
+    }
+
+    /// The model a quick choice (`requestModelSelection`) is checking now; nil when none is. The active model's label
+    /// stays until the check confirms the choice.
+    @Published private(set) var checkingModelID: String?
+
+    /// Grows with every quick choice and cancel: only the newest request may write or answer. A caller that keeps
+    /// the value of its own request cancels only that one, never a newer choice made elsewhere.
+    private(set) var modelSelectionGeneration: UInt64 = 0
+
+    /// The readiness check a quick choice waits for; nil = `modelReadinessProblem(forModel:keys:services:)`. For tests.
+    var modelReadinessCheck: (@MainActor (String, APIKeyStore) async throws -> String?)?
+    /// What the check and the marks of a quick choice read outside Glide's state (Codex's account, OpenCode's sign-in).
+    var modelReadinessServices: ModelReadinessServices = .live
+
+    private(set) var modelSelectionTask: Task<Void, Never>?
+    /// The waiting choice's owner, told once when it ends without an answer (`cancelModelSelection`, a newer request).
+    private var modelSelectionOnCancel: (@MainActor () -> Void)?
+
+    /// What a quick choice must still find when it starts and after its check: the activation, the active connection
+    /// and the target, each as `ModelReadinessTarget` (configuration, address, key and its revision, account), and
+    /// whether the target is hidden.
+    private struct ModelSelectionMark {
+        let activation: AIActivationState
+        let active: ModelReadinessTarget
+        let target: ModelReadinessTarget
+        let targetHidden: Bool
+
+        /// The account rules of `ModelReadinessTarget.accountContinues`: a first confirmation is no change, nor is a
+        /// sign-out of the service being left, nor (`failed`) the target's sign-out the check saw. An OpenCode sign-in
+        /// that stays unreadable is no change either: leaving such a service stays possible; activating it is refused.
+        func stillMatches(_ later: ModelSelectionMark, failed: Bool) -> Bool {
+            func kept(_ before: ModelReadinessTarget, _ after: ModelReadinessTarget, failed: Bool) -> Bool {
+                guard before.configurationMatches(after) else { return false }
+                return before.accountContinues(to: after, failed: failed)
+                    || (before.openCodeSignIn == .unknown && after.openCodeSignIn == .unknown)
+            }
+            return activation == later.activation && targetHidden == later.targetHidden
+                && kept(active, later.active, failed: true) && kept(target, later.target, failed: failed)
+        }
+    }
+
+    private func modelSelectionMark(_ modelID: String, keys: APIKeyStore) -> ModelSelectionMark {
+        let target = readinessTarget(for: modelID, keys: keys, services: modelReadinessServices)
+        return ModelSelectionMark(activation: aiActivationState,
+                                  active: readinessTarget(for: model, keys: keys, services: modelReadinessServices),
+                                  target: target, targetHidden: hiddenProviders.contains(target.providerID))
+    }
+
+    /// A task, a pause or a clip, or a connection a task holds.
+    private func modelSelectionRefusal(targetProviderID: String) -> String? {
+        if let busy = activationBusyProblem() { return busy }
+        return isConnectionInUse(providerID) || isConnectionInUse(targetProviderID) ? L10n.tr("provider.key.in_use") : nil
+    }
+
+    /// `modelSelectionRefusal`, or a change of the active connection or the target since the click (`failed`: the
+    /// check said not ready, so the sign-out it saw is its answer, not a change).
+    private func modelSelectionStop(_ modelID: String, keys: APIKeyStore, since mark: ModelSelectionMark,
+                                    failed: Bool = false) -> String? {
+        if let refusal = modelSelectionRefusal(targetProviderID: mark.target.providerID) { return refusal }
+        let now = modelSelectionMark(modelID, keys: keys)
+        return mark.stillMatches(now, failed: failed) ? nil : L10n.tr("provider.detail.changed_elsewhere")
+    }
+
+    /// A quick model choice (both bars, voice and local commands, a clip's button): checks `id` with
+    /// `modelReadinessProblem`, then activates it if nothing changed since the click. One answer on the main actor:
+    /// nil once the model is active, else a localized reason (at once when refused before any wait). A newer request or
+    /// `cancelModelSelection` ends this one without an answer, calling its `onCancel` once, at once. A refusal changes
+    /// nothing, Astra's clip consent included.
+    func requestModelSelection(_ id: String, keys: APIKeyStore, onCancel: (@MainActor () -> Void)? = nil,
+                               completion: @escaping @MainActor (String?) -> Void) {
+        cancelModelSelection()
+        let modelID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mark = modelSelectionMark(modelID, keys: keys)
+        if let refusal = modelSelectionRefusal(targetProviderID: mark.target.providerID) { return completion(refusal) }
+        guard !modelID.isEmpty else { return completion(L10n.tr("model.none_chosen")) }
+        let generation = modelSelectionGeneration
+        let check = modelReadinessCheck
+        checkingModelID = modelID
+        modelSelectionOnCancel = onCancel
+        modelSelectionTask = Task { @MainActor [weak self] in
+            // Changed between the click and this start: nothing is asked of the changed service.
+            guard let self, self.modelSelectionGeneration == generation else { return }
+            if let stop = self.modelSelectionStop(modelID, keys: keys, since: mark) {
+                self.finishModelSelection()
+                return completion(stop)
+            }
+            let problem: String?
+            do {
+                if let check {
+                    problem = try await check(modelID, keys)
+                } else {
+                    problem = try await self.modelReadinessProblem(forModel: modelID, keys: keys,
+                                                                   services: self.modelReadinessServices)
+                }
+            } catch {
+                // Cancelled from inside while still the newest request: ends unconfirmed.
+                guard self.modelSelectionGeneration == generation, !Task.isCancelled else { return }
+                self.finishModelSelection()
+                return completion(L10n.tr("codex.status.not_checked"))
+            }
+            guard self.modelSelectionGeneration == generation, !Task.isCancelled else { return }
+            self.finishModelSelection()
+            // Before the answer and before "already active": the same id activated elsewhere with another address,
+            // key or account is a change too.
+            if let stop = self.modelSelectionStop(modelID, keys: keys, since: mark, failed: problem != nil) {
+                return completion(stop)
+            }
+            if let problem { return completion(problem) }
+            // Never activated on an OpenCode sign-in that can't be looked at, whatever the check said.
+            if mark.target.openCodeSignIn == .unknown { return completion(L10n.tr("provider.opencode.account_unverified")) }
+            // The model already active too: its activation confirms the check (`onModelActivated`).
+            completion(self.activateAI(model: modelID) ? nil : (self.activationBusyProblem() ?? L10n.tr("local_cmd.busy_task")))
+        }
+    }
+
+    /// Ends the quick choice being checked, without an answer and without changing anything.
+    func cancelModelSelection() {
+        modelSelectionGeneration &+= 1
+        modelSelectionTask?.cancel()
+        modelSelectionTask = nil
+        if checkingModelID != nil { checkingModelID = nil }
+        let onCancel = modelSelectionOnCancel
+        modelSelectionOnCancel = nil
+        onCancel?()
+    }
+
+    private func finishModelSelection() {
+        modelSelectionTask = nil
+        modelSelectionOnCancel = nil
+        if checkingModelID != nil { checkingModelID = nil }
+    }
+
     // MARK: Providers
 
     /// The id the provider picker uses for Claude Code.
@@ -679,11 +1101,8 @@ final class AppSettings: ObservableObject {
     /// Switches to a provider, restoring the model last used with it (else its default model).
     func selectProvider(_ id: String) {
         guard id != providerID else { return }
-        if id == Self.claudeProviderID {
-            let last = providerModels[Self.claudeProviderID] ?? ""
-            model = ModelChoice.claude.contains { $0.id == last } ? last : "sonnet"
-        } else if let preset = ModelPreset.preset(id: id), preset.backend != .claudeCode {
-            model = ModelChoice.apiID(preset: preset, model: providerModels[id] ?? preset.defaultModel)
+        if let selected = Self.model(selecting: id, remembered: providerModels) {
+            model = selected
         }
     }
 
@@ -696,6 +1115,9 @@ final class AppSettings: ObservableObject {
     func setRememberedModel(_ modelName: String, for providerID: String) {
         let trimmed = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if providerID == ModelPreset.anthropic.id, Self.anthropicModel55To56[trimmed] != nil {
+            defaults?.set(true, forKey: AnthropicModelMigrationKeys.migrated55To56)
+        }
         if providerModels[providerID] != trimmed {
             providerModels[providerID] = trimmed
         }
@@ -704,21 +1126,73 @@ final class AppSettings: ObservableObject {
     /// Whether a model of this provider was ever selected.
     func hasUsed(_ preset: ModelPreset) -> Bool { providerModels[preset.id] != nil }
 
-    /// The base URL the user entered for a preset that allows one; nil = the preset's own.
+    // MARK: List of connections
+
+    /// Claude Code or a preset Glide runs through its own backend: what the list of connections can hold.
+    static func isKnownProvider(_ id: String) -> Bool {
+        id == claudeProviderID || ModelPreset.preset(id: id).map { $0.backend != .claudeCode } == true
+    }
+
+    /// Whether AI runs on this provider now: such a provider is never hidden.
+    func isActiveProvider(_ id: String) -> Bool { isAIActivated && providerID == id }
+
+    /// Hides an inactive provider from the list of connections and both bars, until it is restored, saved or
+    /// activated. Keys, addresses, models and sessions stay. False, changing nothing, for an unknown provider,
+    /// the active one and one a running task uses.
+    @discardableResult
+    func hideProvider(_ id: String) -> Bool {
+        guard Self.isKnownProvider(id), !isActiveProvider(id), !isConnectionInUse(id) else { return false }
+        if !hiddenProviders.contains(id) { hiddenProviders.insert(id) }
+        return true
+    }
+
+    /// Whether the provider is hidden (`hideProvider`); never the active one.
+    func isProviderHidden(_ id: String) -> Bool { hiddenProviders.contains(id) && !isActiveProvider(id) }
+
+    /// Records that the user saved or activated the provider's configuration, and shows it again if hidden.
+    /// Not for browsing, a draft's model, a failed check or a discarded draft.
+    func markProviderSaved(_ id: String) {
+        guard Self.isKnownProvider(id) else { return }
+        if !savedProviders.contains(id) { savedProviders.insert(id) }
+        if hiddenProviders.contains(id) { hiddenProviders.remove(id) }
+    }
+
+    /// Shows a hidden provider again, without activating it or recording a save.
+    func restoreProvider(_ id: String) {
+        if hiddenProviders.contains(id) { hiddenProviders.remove(id) }
+    }
+
+    /// Fires (on the main actor, after the new value is stored) when what the list of connections and the bars'
+    /// menus show may change without a model or key change: hiding, saving, remembered models and Claude Code's path.
+    var providerListChanges: AnyPublisher<Void, Never> {
+        Publishers.MergeMany(
+            $hiddenProviders.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $savedProviders.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $providerModels.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $claudePath.dropFirst().map { _ in () }.eraseToAnyPublisher()
+        )
+        .receive(on: DispatchQueue.main)
+        .eraseToAnyPublisher()
+    }
+
+    /// The base URL the user entered for a preset that allows one; nil = the preset's own. Read with
+    /// `parseStoredBaseURL`, so an address saved before the stricter `parseBaseURL` keeps its server.
     func customBaseURL(for preset: ModelPreset) -> URL? {
         guard preset.allowsCustomBaseURL else { return nil }
-        return Self.parseBaseURL(providerBaseURLs[preset.id] ?? "")
+        return Self.parseStoredBaseURL(providerBaseURLs[preset.id] ?? "")
     }
 
     /// Whether a running task uses the provider's connection: its address can't change until the task ends.
     var isConnectionInUse: @MainActor (String) -> Bool = { _ in false }
 
-    /// Stores (or, when empty, clears) the base URL of a preset. Returns false, changing nothing, while a
-    /// running task uses the provider.
+    /// Stores (or, when empty, clears) the base URL of a preset. Returns false, changing nothing, for a new
+    /// address `parseBaseURL` refuses (a user name, password, query or fragment, or not http(s)) and while a
+    /// running task uses the provider. The address already stored is accepted as it is, never rewritten.
     @discardableResult
     func setBaseURL(_ text: String, for preset: ModelPreset) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (providerBaseURLs[preset.id] ?? "") != trimmed else { return true }
+        guard trimmed.isEmpty || Self.parseBaseURL(trimmed) != nil else { return false }
         guard !isConnectionInUse(preset.id) else { return false }
         if trimmed.isEmpty { providerBaseURLs.removeValue(forKey: preset.id) } else { providerBaseURLs[preset.id] = trimmed }
         return true
@@ -794,10 +1268,26 @@ final class AppSettings: ObservableObject {
         return nil
     }
 
-    /// Accepts "host:port/path" too: adds http:// for this Mac, the local network (the hosts
-    /// `isLocalNetwork` accepts) and bare host names ("macmini:11434"), where self-hosted servers speak
-    /// plain http, and https:// otherwise. nil if not http(s).
+    /// A base URL as typed: what the UI validates, `commitIssue` checks before the key is written and
+    /// `setBaseURL` requires. Like `parseStoredBaseURL`, but nil when the address carries anything beyond
+    /// scheme, host, port and path: a user name or password, a query or a fragment (even an empty one). Those
+    /// may hold a secret that would sit in the preferences and in logs, and an API base URL never needs them:
+    /// requests are built by appending to the address (`HTTPModelWire`), so a query or fragment there would
+    /// end up in front of the API path instead of reaching the server as a query.
     nonisolated static func parseBaseURL(_ text: String) -> URL? {
+        guard let url = parseStoredBaseURL(text),
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.percentEncodedUser == nil, parts.percentEncodedPassword == nil,
+              parts.percentEncodedQuery == nil, parts.percentEncodedFragment == nil else { return nil }
+        return url
+    }
+
+    /// How a saved base URL is read. Accepts "host:port/path" too: adds http:// for this Mac, the local
+    /// network (the hosts `isLocalNetwork` accepts) and bare host names ("macmini:11434"), where self-hosted
+    /// servers speak plain http, and https:// otherwise. nil if not http(s). Unlike `parseBaseURL` it keeps
+    /// credentials, a query and a fragment, so an address saved before that check still goes to its server
+    /// (no fallback to the preset's URL, no rewrite). Only for reading `providerBaseURLs`.
+    nonisolated static func parseStoredBaseURL(_ text: String) -> URL? {
         var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         if !trimmed.contains("://") {
@@ -865,9 +1355,52 @@ final class AppSettings: ObservableObject {
         static let interfaceLanguage = "interfaceLanguage"
     }
 
+    /// Keys of the list of connections (0.6.0), outside `Keys` like `ActivationKeys`.
+    private enum ProviderListKeys {
+        static let hidden = "providerList.hidden"
+        static let saved = "providerList.saved"
+        static let usedBefore = "providerList.usedBefore"
+    }
+
     /// Keys added in 0.6.0, kept outside `Keys` so pre-rename key parity checks remain exact.
     private enum ActivationKeys {
         static let aiActivationState = "aiActivationState"
         static let aiMigrationDone = "migration.aiActivationState.v060"
+    }
+
+    /// Retired preference key from the removed "Show Me / Do It For Me" mode split, read once for safety migration.
+    private enum LegacyWorkModeKeys {
+        static let workMode = "workMode"
+        static let doForMeRawValue = "doForMe"
+    }
+
+    /// Keys of speech recipients' consent (0.6.0 stable), outside `Keys` like `ActivationKeys`. Never rename them.
+    private enum SpeechConsentKeys {
+        /// The answer for Apple Speech, an `AppleSpeechConsent` raw value.
+        static let appleSpeech = "appleSpeechConsent"
+    }
+
+    /// Key of the built-in commands turned off (0.6.0 stable), outside `Keys` like `SpeechConsentKeys`. Never rename it.
+    private enum CommandKeys {
+        /// A sorted list of `CommandFamily` raw values.
+        static let disabled = "disabledBuiltinCommands"
+    }
+
+    /// Keys of the interpretation of requests for the Shelf (0.6.0 stable), outside `Keys` like `SpeechConsentKeys`. Never
+    /// rename them.
+    private enum InterpretationKeys {
+        static let enabled = "modelInterpretsCommands"
+        static let noticeSeen = "notice.shelfInterpretation.v060"
+    }
+
+    /// Keys of action confirmation preferences (0.6.0 stable), outside `Keys` like `SpeechConsentKeys`. Never rename them.
+    private enum ConfirmationKeys {
+        static let confirmEveryChange = "confirmEveryChange"
+        static let migratedLegacyWorkMode = "migration.legacyWorkModeToConfirmEveryChange.v060"
+    }
+
+    /// Keys of one-time Anthropic model migrations (0.6.0 stable), outside `Keys` so pre-rename key parity checks remain exact.
+    private enum AnthropicModelMigrationKeys {
+        static let migrated55To56 = "migration.anthropicModels55To56.v060"
     }
 }

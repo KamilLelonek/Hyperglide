@@ -1,19 +1,25 @@
 import SwiftUI
 import GlideCore
 
-/// What the API key field says about the saved key, and what can be done about it. Never holds the key.
+/// What the API key field says about the saved or staged key, and what can be done about it. Never holds the key.
 struct APIKeyFieldDisplay: Equatable {
     enum Action: Equatable {
         case tryAgain
         /// Allow the saved key for the address entered now.
         case allowAddress
         case remove
+        /// Clear the typed draft key without touching the Keychain.
+        case clearDraft
+        /// Withdraw a staged removal or address consent without touching the Keychain.
+        case undoDecision
 
         var title: String {
             switch self {
             case .tryAgain: return L10n.tr("provider.key.try_again")
             case .allowAddress: return L10n.tr("provider.key.allow")
             case .remove: return L10n.tr("provider.ui.remove_key")
+            case .clearDraft: return L10n.tr("provider.key.clear_draft")
+            case .undoDecision: return L10n.tr("provider.key.undo")
             }
         }
     }
@@ -23,13 +29,43 @@ struct APIKeyFieldDisplay: Equatable {
     let symbol: String
     let tone: SettingsBadgeTone
     let actions: [Action]
-    /// Shows the fixed mask: there is a key, whatever its length.
+    /// Shows the fixed mask: there is a saved key, whatever its length. Never shown for a draft key.
     let showsMask: Bool
     let acceptsKey: Bool
 
     /// - Parameter address: where requests go now; nil until one is entered.
-    init(status: APIKeyStatus, presetID: String, address: KeyBinding?, requiresKey: Bool) {
+    init(status: APIKeyStatus, presetID: String, address: KeyBinding?, requiresKey: Bool,
+         stagedDecision: StagedKeyDecision? = nil, hasKeyDraft: Bool = false) {
         let target = address?.address ?? ""
+        if status != .environment, hasKeyDraft {
+            title = L10n.tr("provider.key.draft")
+            if address == nil {
+                detail = L10n.tr("provider.key.no_address")
+                (symbol, tone) = ("exclamationmark.triangle.fill", .warning)
+            } else {
+                let detailKey = if case .otherAddress = status { "provider.key.draft.replace_detail" } else { "provider.key.draft.detail" }
+                detail = L10n.format(detailKey, target)
+                (symbol, tone) = ("pencil.circle.fill", .accent)
+            }
+            (actions, showsMask, acceptsKey) = ([.clearDraft], false, true)
+            return
+        }
+        if status != .environment, case .remove = stagedDecision, status != .absent {
+            title = L10n.tr("provider.key.remove_staged")
+            detail = L10n.tr("provider.key.remove_staged.detail")
+            (symbol, tone, actions, showsMask, acceptsKey) = ("trash", .accent, [.undoDecision], false, address != nil)
+            return
+        }
+        if case let .allowAddress(saved, consentedTarget) = stagedDecision,
+           case let .otherAddress(current) = status,
+           address == consentedTarget, current == saved {
+            title = L10n.tr("provider.key.allow_staged")
+            detail = L10n.format("provider.key.allow_staged.detail",
+                                 saved?.address ?? L10n.tr("provider.key.allow.unknown"),
+                                 consentedTarget.address)
+            (symbol, tone, actions, showsMask, acceptsKey) = ("checkmark.shield.fill", .accent, [.undoDecision, .remove], true, true)
+            return
+        }
         switch status {
         case .environment:
             title = L10n.format("provider.ui.env_key", APIKeyStore.environmentVariable(for: presetID))
@@ -93,20 +129,28 @@ struct APIKeyFieldView: View {
     let compact: Bool
     @ObservedObject var keys: APIKeyStore
     @ObservedObject var state: UIProviderSetupState
-    /// Stores the address being typed before a key is saved for it; false when it can't be.
-    let commitAddress: @MainActor () -> Bool
-    /// The address as stored, after `commitAddress`.
-    let currentAddress: @MainActor () -> URL?
-    let onChanged: @MainActor () -> Void
+    /// Kept for source compatibility with `UIProviderSetup`; key changes stage in `state` until Save.
+    var commitAddress: @MainActor () -> Bool = { true }
+    var currentAddress: @MainActor () -> URL? = { nil }
+    var onChanged: @MainActor () -> Void = {}
 
     /// The pair of addresses a confirmation is about. The consent covers nothing else.
     private struct AddressChange {
+        let presetID: String
+        let credentialRevision: UInt64
         let saved: KeyBinding?
         let address: URL
         let target: KeyBinding
     }
 
+    /// The key removal confirmation snapshot.
+    private struct RemovalTarget {
+        let presetID: String
+        let credentialRevision: UInt64
+    }
+
     @State private var confirmsRemoval = false
+    @State private var removalTarget: RemovalTarget?
     @State private var confirmsAddress = false
     @State private var addressChange: AddressChange?
     @ObservedObject private var l10n = AppLocalization.shared
@@ -115,7 +159,10 @@ struct APIKeyFieldView: View {
 
     private var display: APIKeyFieldDisplay {
         APIKeyFieldDisplay(status: status, presetID: preset.id,
-                           address: address.flatMap { KeyBinding(provider: preset.id, url: $0) }, requiresKey: requiresKey)
+                           address: address.flatMap { KeyBinding(provider: preset.id, url: $0) },
+                           requiresKey: requiresKey,
+                           stagedDecision: state.stagedKeyDecision,
+                           hasKeyDraft: !draftIsEmpty)
     }
 
     private var draftIsEmpty: Bool { state.keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -148,6 +195,7 @@ struct APIKeyFieldView: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(l10n.format("provider.a11y.repair_needed", problem))
             }
             if let url = preset.keyHelpURL {
                 Link(l10n.tr("provider.ui.get_key"), destination: url)
@@ -168,10 +216,11 @@ struct APIKeyFieldView: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(l10n.tr("provider.ui.api_key"))
         .confirmationDialog(l10n.format("provider.key.remove.title", preset.localizedTitle),
-                            isPresented: $confirmsRemoval, titleVisibility: .visible) {
-            Button(l10n.tr("provider.ui.remove_key"), role: .destructive) { finish(keys.remove(preset.id)) }
-            Button(l10n.tr("provider.key.cancel"), role: .cancel) {}
-        } message: {
+                            isPresented: $confirmsRemoval, titleVisibility: .visible,
+                            presenting: removalTarget) { target in
+            Button(l10n.tr("provider.ui.remove_key"), role: .destructive) { stageRemoval(target) }
+            Button(l10n.tr("provider.key.cancel"), role: .cancel) { removalTarget = nil }
+        } message: { _ in
             Text(l10n.tr("provider.key.remove.message"))
         }
         .confirmationDialog(l10n.tr("provider.key.allow.title"), isPresented: $confirmsAddress,
@@ -210,16 +259,17 @@ struct APIKeyFieldView: View {
             .lineLimit(wraps ? nil : 1)
             .fixedSize(horizontal: !wraps, vertical: true)
             .accessibilityElement(children: .combine)
+            .accessibilityValue(display.tone == .warning ? l10n.tr("provider.a11y.needs_repair") : "")
         }
     }
 
     private func actionButtons(_ display: APIKeyFieldDisplay) -> some View {
         ForEach(Array(display.actions.enumerated()), id: \.offset) { _, action in
             Group {
-                if action == .remove {
-                    Button(action.title) { perform(action) }.buttonStyle(.bordered)
-                } else {
+                if action == .allowAddress || action == .tryAgain {
                     Button(action.title) { perform(action) }.buttonStyle(.borderedProminent).tint(Color.uiAccent)
+                } else {
+                    Button(action.title) { perform(action) }.buttonStyle(.bordered)
                 }
             }
             .controlSize(.small)
@@ -228,23 +278,12 @@ struct APIKeyFieldView: View {
     }
 
     private func field(_ display: APIKeyFieldDisplay) -> some View {
-        HStack(spacing: 8) {
-            SecureField(l10n.tr("provider.ui.api_key"), text: $state.keyDraft, prompt: Text(placeholder(display)))
-                .labelsHidden()
-                .multilineTextAlignment(.leading)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit(save)
-                .accessibilityHint(display.detail)
-            Group {
-                if draftIsEmpty {
-                    Button(l10n.tr("provider.ui.save"), action: save).buttonStyle(.bordered)
-                } else {
-                    Button(l10n.tr("provider.ui.save"), action: save).buttonStyle(.borderedProminent).tint(Color.uiAccent)
-                }
-            }
-            .disabled(draftIsEmpty || !display.acceptsKey)
-        }
-        .disabled(!display.acceptsKey && draftIsEmpty)
+        SecureField(l10n.tr("provider.ui.api_key"), text: $state.keyDraft, prompt: Text(placeholder(display)))
+            .labelsHidden()
+            .multilineTextAlignment(.leading)
+            .textFieldStyle(.roundedBorder)
+            .accessibilityHint(display.detail)
+            .disabled(!display.acceptsKey)
     }
 
     private func placeholder(_ display: APIKeyFieldDisplay) -> String {
@@ -257,35 +296,56 @@ struct APIKeyFieldView: View {
         case .tryAgain:
             state.keyChange = nil
             keys.retry(preset.id)
+            onChanged()
             announce()
         case .remove:
+            removalTarget = RemovalTarget(presetID: preset.id,
+                                          credentialRevision: keys.credentialRevision(for: preset.id))
             confirmsRemoval = true
         case .allowAddress:
             guard case let .otherAddress(saved) = status, let address,
                   let target = KeyBinding(provider: preset.id, url: address) else { return }
-            addressChange = AddressChange(saved: saved, address: address, target: target)
+            addressChange = AddressChange(presetID: preset.id,
+                                          credentialRevision: keys.credentialRevision(for: preset.id),
+                                          saved: saved, address: address, target: target)
             confirmsAddress = true
+        case .clearDraft:
+            state.keyDraft = ""
+            state.keyChange = nil
+            announce()
+        case .undoDecision:
+            state.clearStagedKeyDecision()
+            state.keyChange = nil
+            announce()
         }
+    }
+
+    private func stageRemoval(_ target: RemovalTarget) {
+        removalTarget = nil
+        guard target.presetID == preset.id,
+              state.presetID == preset.id,
+              keys.credentialRevision(for: preset.id) == target.credentialRevision,
+              status != .absent else {
+            state.keyChange = .changedMeanwhile
+            announce()
+            return
+        }
+        state.stageKeyRemoval()
+        announce()
     }
 
     private func allow(_ change: AddressChange) {
-        guard currentAddress().flatMap({ KeyBinding(provider: preset.id, url: $0) }) == change.target else {
-            return finish(.changedMeanwhile)
+        addressChange = nil
+        guard change.presetID == preset.id,
+              state.presetID == preset.id,
+              keys.credentialRevision(for: preset.id) == change.credentialRevision,
+              commitAddress(),
+              currentAddress().flatMap({ KeyBinding(provider: preset.id, url: $0) }) == change.target,
+              state.stageAddressConsent(saved: change.saved, for: change.address) else {
+            state.keyChange = .changedMeanwhile
+            announce()
+            return
         }
-        finish(keys.allow(change.address, for: preset.id, insteadOf: change.saved))
-    }
-
-    private func save() {
-        guard !draftIsEmpty else { return }
-        guard commitAddress() else { return }
-        let outcome = keys.save(state.keyDraft, for: preset.id, address: currentAddress())
-        if outcome == .done { state.keyDraft = "" }
-        finish(outcome)
-    }
-
-    private func finish(_ outcome: APIKeyChange) {
-        state.keyChange = outcome
-        if outcome == .done { onChanged() }
         announce()
     }
 

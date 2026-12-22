@@ -66,8 +66,21 @@ public enum CodexLogin {
                     limits: CodexLoginLimits, isSessionInUse: @escaping @Sendable () async -> Bool = { false },
                     openBrowser: @escaping @Sendable (URL) async -> Bool,
                     browserOpened: @escaping @Sendable () -> Void = {}) async throws -> CodexLoginOutcome {
-        guard try await claimLogin(tracker, limits: limits) else { return .failed(.alreadyRunning) }
-        defer { tracker.endLogin() }
+        guard let owner = try await claimLogin(tracker, limits: limits) else { return .failed(.alreadyRunning) }
+        defer { tracker.endLogin(owner) }
+        // The handler runs inside `cancel()`: a retry that starts right after it finds this attempt closing.
+        return try await withTaskCancellationHandler {
+            try await signIn(replacing: replacing, launcher: launcher, tracker: tracker, limits: limits,
+                             isSessionInUse: isSessionInUse, openBrowser: openBrowser, browserOpened: browserOpened)
+        } onCancel: {
+            tracker.loginCancelled(owner)
+        }
+    }
+
+    private static func signIn(replacing: CodexAccountStatus?, launcher: CodexLauncher, tracker: CodexAccountTracker,
+                               limits: CodexLoginLimits, isSessionInUse: @escaping @Sendable () async -> Bool,
+                               openBrowser: @escaping @Sendable (URL) async -> Bool,
+                               browserOpened: @escaping @Sendable () -> Void) async throws -> CodexLoginOutcome {
         if tracker.hasActiveTurn { return .failed(.sessionInUse) }
         if await isSessionInUse() { return .failed(.sessionInUse) }
         try Task.checkCancellation()
@@ -100,15 +113,16 @@ public enum CodexLogin {
         }
     }
 
-    /// One sign-in at a time. An attempt that was just cancelled gets the time it needs to close, so a retry
-    /// right after a cancellation works.
-    private static func claimLogin(_ tracker: CodexAccountTracker, limits: CodexLoginLimits) async throws -> Bool {
+    /// One sign-in at a time: the claim's owner, or nil while another attempt runs. Only an attempt that was
+    /// cancelled and closes is waited for, so a retry right after a cancellation works; one that still runs
+    /// turns this one down at once, also when it ends meanwhile.
+    private static func claimLogin(_ tracker: CodexAccountTracker, limits: CodexLoginLimits) async throws -> UInt64? {
         let deadline = ContinuousClock.now + limits.closing + .milliseconds(250)
-        while !tracker.beginLogin() {
-            guard ContinuousClock.now < deadline else { return false }
+        while true {
+            if let owner = tracker.beginLogin() { return owner }
+            guard tracker.isLoginClosing, ContinuousClock.now < deadline else { return nil }
             try await Task.sleep(for: .milliseconds(25))
         }
-        return true
     }
 }
 
@@ -183,7 +197,11 @@ private final class CodexLoginAttempt: @unchecked Sendable {
         if let early = finished[id] {
             succeeded = early
         } else {
-            guard await openBrowser(url) else { return .failed(.browserNotOpened) }
+            let opened = await openBrowser(url)
+            // Cancelled while the page was opening: the sign-in is withdrawn, so neither the page nor a failure
+            // to show it is announced.
+            try Task.checkCancellation()
+            guard opened else { return .failed(.browserNotOpened) }
             browserOpened()
             do {
                 succeeded = try await waitForCompletion(of: id)

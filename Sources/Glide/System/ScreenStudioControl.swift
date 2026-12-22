@@ -20,14 +20,19 @@ struct ScreenStudioRecordingState: Equatable, Sendable {
     var elapsedMs: Int?
     var markerCount: Int
     var isCaptureOpen: Bool
+    /// The recording's own identifier, only when `recording_get_state` sends one as `recordingId`. Screen Studio
+    /// 4.2.1 as modelled in the tests sends none; nothing is derived from phase, time or markers instead.
+    var recordingID: String?
     /// Display bounds in global display points (top-left origin, y down, as CGDisplayBounds).
     var displays: [CGRect]
 
-    init(phase: Phase, elapsedMs: Int? = nil, markerCount: Int = 0, isCaptureOpen: Bool = false, displays: [CGRect] = []) {
+    init(phase: Phase, elapsedMs: Int? = nil, markerCount: Int = 0, isCaptureOpen: Bool = false,
+         recordingID: String? = nil, displays: [CGRect] = []) {
         self.phase = phase
         self.elapsedMs = elapsedMs
         self.markerCount = markerCount
         self.isCaptureOpen = isCaptureOpen
+        self.recordingID = recordingID
         self.displays = displays
     }
 
@@ -44,6 +49,11 @@ struct ScreenStudioRecordingState: Equatable, Sendable {
         elapsedMs = (object["elapsedMs"] as? NSNumber)?.intValue
         markerCount = (object["markerCount"] as? NSNumber)?.intValue ?? 0
         isCaptureOpen = object["isCaptureOpen"] as? Bool ?? false
+        switch object["recordingId"] {
+        case let id as String where !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty: recordingID = id
+        case let id as NSNumber where CFGetTypeID(id) != CFBooleanGetTypeID(): recordingID = id.stringValue
+        default: recordingID = nil
+        }
         let devices = object["devices"] as? [String: Any]
         displays = (devices?["displays"] as? [[String: Any]] ?? []).compactMap { display in
             guard let bounds = display["bounds"] as? [String: Any],
@@ -110,6 +120,7 @@ final class ScreenStudioWorkspaceLauncher: ScreenStudioAppLauncher {
         do {
             _ = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
         } catch {
+            try Task.checkCancellation()
             throw ScreenStudioError.launchFailed(error.localizedDescription)
         }
     }
@@ -140,6 +151,17 @@ struct ScreenStudioTimeouts: Equatable, Sendable {
 /// never repeated on a timeout or a dropped connection. Nothing is ever discarded: recording_cancel and
 /// recording_restart are not callable. Screen Studio is launched (NSWorkspace) only for `.start` and
 /// `.openControls`. Confirmation before starting and hiding Glide's panel are the caller's job.
+///
+/// Confirming every change (`approve` given): `.pause`, `.resume`, `.marker` and `.finish` ask once the recording
+/// is known, then read the state again and act only on the same recording (same `recordingId`) in a phase that
+/// still fits. Without an identifier, before or after the question, nothing is asked or done
+/// (`risk.consent.stopped_unverifiable`); another recording or phase after the question stops the command
+/// (`risk.consent.stopped_changed`). `.openControls` asks before Screen Studio is launched or the capture opened.
+/// `.start` (its own confirmation) and `.status` (read only) never ask. Without `approve` nothing changes.
+///
+/// Cancelling the awaiting task (Stop, a mode change) throws `CancellationError`: no read, launch or control
+/// tool follows, the gate is released, nothing done is undone and no Stop is sent. A control tool cancelled
+/// in flight: see `ScreenStudioMCPClient`.
 @MainActor
 final class ScreenStudioControl {
     var onRecordingStatus: ((Bool) -> Void)?
@@ -158,18 +180,21 @@ final class ScreenStudioControl {
         self.timeouts = timeouts
     }
 
+    /// Asks the user once; returns on yes, throws on no (or Stop). The caller builds the question.
+    typealias Approval = @MainActor () async throws -> Void
+
     /// Runs `command` and returns Polish feedback for the user. Errors are `ScreenStudioError` with a
-    /// Polish `localizedDescription`.
-    func perform(_ command: ScreenStudioCommand) async throws -> String {
+    /// Polish `localizedDescription`. `approve`: see "Confirming every change" above.
+    func perform(_ command: ScreenStudioCommand, approve: Approval? = nil) async throws -> String {
         try await exclusive {
             switch command {
             case .start: return try await self.startRecording(source: .displayUnderCursor, devices: .picked)
-            case .pause: return try await self.pause()
-            case .resume: return try await self.resume()
-            case .marker: return try await self.addMarker()
-            case .finish: return try await self.finish()
+            case .pause: return try await self.pause(approve: approve)
+            case .resume: return try await self.resume(approve: approve)
+            case .marker: return try await self.addMarker(approve: approve)
+            case .finish: return try await self.finish(approve: approve)
             case .status: return try await self.status()
-            case .openControls: return try await self.openControls()
+            case .openControls: return try await self.openControls(approve: approve)
             }
         }
     }
@@ -226,19 +251,20 @@ final class ScreenStudioControl {
         }
     }
 
-    private func pause() async throws -> String {
-        let state = try await readState(launchIfNeeded: false)
+    private func pause(approve: Approval?) async throws -> String {
+        var state = try await readState(launchIfNeeded: false)
         switch state.phase {
         case .recording: break
         case .paused: return L10n.format("ss.msg.already_paused", Self.clock(state.elapsedMs))
         case .idle: throw ScreenStudioError.invalidState(L10n.tr("ss.msg.nothing_to_pause"))
         case .other(let name): throw Self.busyState(name)
         }
+        if let approve { state = try await confirmSameRecording(state, phases: [.recording], approve: approve) }
         _ = try await client.callTool("recording_pause", action: L10n.tr("ss.action.pause"), timeout: timeouts.control)
         return L10n.format("ss.msg.paused", Self.clock(state.elapsedMs))
     }
 
-    private func resume() async throws -> String {
+    private func resume(approve: Approval?) async throws -> String {
         let state = try await readState(launchIfNeeded: false)
         switch state.phase {
         case .paused: break
@@ -246,29 +272,32 @@ final class ScreenStudioControl {
         case .idle: throw ScreenStudioError.invalidState(L10n.tr("ss.msg.nothing_to_resume"))
         case .other(let name): throw Self.busyState(name)
         }
+        if let approve { _ = try await confirmSameRecording(state, phases: [.paused], approve: approve) }
         _ = try await client.callTool("recording_resume", action: L10n.tr("ss.action.resume"), timeout: timeouts.control)
         return L10n.tr("ss.msg.resumed")
     }
 
-    private func addMarker() async throws -> String {
-        let state = try await readState(launchIfNeeded: false)
+    private func addMarker(approve: Approval?) async throws -> String {
+        var state = try await readState(launchIfNeeded: false)
         switch state.phase {
         case .recording: break
         case .paused: throw ScreenStudioError.invalidState(L10n.tr("ss.msg.marker_paused"))
         case .idle: throw ScreenStudioError.invalidState(L10n.tr("ss.msg.marker_idle"))
         case .other(let name): throw Self.busyState(name)
         }
+        if let approve { state = try await confirmSameRecording(state, phases: [.recording], approve: approve) }
         _ = try await client.callTool("recording_add_marker", action: L10n.tr("ss.action.marker"), timeout: timeouts.control)
         return L10n.format("ss.msg.marker_added", String(state.markerCount + 1), Self.clock(state.elapsedMs))
     }
 
-    private func finish() async throws -> String {
-        let state = try await readState(launchIfNeeded: false)
+    private func finish(approve: Approval?) async throws -> String {
+        var state = try await readState(launchIfNeeded: false)
         switch state.phase {
         case .recording, .paused: break
         case .idle: throw ScreenStudioError.invalidState(L10n.tr("ss.msg.nothing_to_finish"))
         case .other(let name): throw Self.busyState(name)
         }
+        if let approve { state = try await confirmSameRecording(state, phases: [.recording, .paused], approve: approve) }
         let result = try await client.callTool("recording_finish", action: L10n.tr("ss.action.finish"), timeout: timeouts.finish)
         guard let path = Self.projectPath(in: result) else {
             return L10n.tr("ss.msg.finished_no_project")
@@ -297,21 +326,54 @@ final class ScreenStudioControl {
         }
     }
 
-    private func openControls() async throws -> String {
-        let state = try await readState(launchIfNeeded: true, activate: true)
-        switch state.phase {
-        case .idle: break
-        case .recording, .paused:
-            throw ScreenStudioError.invalidState(L10n.format("ss.msg.open_controls_busy", Self.clock(state.elapsedMs)))
-        case .other(let name): throw Self.busyState(name)
+    private func openControls(approve: Approval?) async throws -> String {
+        if let approve {
+            // Ask before anything happens: a running Screen Studio is read first (no launch), so a busy
+            // recording is refused without a question; a closed one is launched only after the yes.
+            do {
+                try Self.checkOpenControls(try await readState(launchIfNeeded: false))
+            } catch ScreenStudioError.appNotRunning {}
+            try await approve()
+            try Task.checkCancellation()
         }
+        let state = try await readState(launchIfNeeded: true, activate: true)
+        try Self.checkOpenControls(state)
         _ = try await client.callTool("recording_open_capture", action: L10n.tr("ss.action.open_controls"), timeout: timeouts.control)
         return L10n.tr("ss.msg.open_controls_done")
     }
 
+    private static func checkOpenControls(_ state: ScreenStudioRecordingState) throws {
+        switch state.phase {
+        case .idle: return
+        case .recording, .paused:
+            throw ScreenStudioError.invalidState(L10n.format("ss.msg.open_controls_busy", Self.clock(state.elapsedMs)))
+        case .other(let name): throw Self.busyState(name)
+        }
+    }
+
     // MARK: Steps
 
+    /// Confirming every change: asks once for the recording in `state`, then reads the state again and returns it
+    /// only when it is the same recording (same non-empty `recordingId`) in one of `phases`. A recording without an
+    /// identifier is never asked about. Nothing is retried.
+    private func confirmSameRecording(_ state: ScreenStudioRecordingState, phases: [ScreenStudioRecordingState.Phase],
+                                      approve: Approval) async throws -> ScreenStudioRecordingState {
+        guard let approvedID = state.recordingID else { throw Self.consentStopped(.unverifiable) }
+        try await approve()
+        try Task.checkCancellation()
+        let current = try await readState(launchIfNeeded: false)
+        try Task.checkCancellation()
+        guard let currentID = current.recordingID else { throw Self.consentStopped(.unverifiable) }
+        guard currentID == approvedID, phases.contains(current.phase) else { throw Self.consentStopped(.changed) }
+        return current
+    }
+
+    private static func consentStopped(_ reason: ConsentStopReason) -> ScreenStudioError {
+        .invalidState(reason.safeMessage)
+    }
+
     private func exclusive(_ body: () async throws -> String) async throws -> String {
+        try Task.checkCancellation()
         guard !isBusy else { throw ScreenStudioError.busy }
         isBusy = true
         defer { isBusy = false }
@@ -324,6 +386,7 @@ final class ScreenStudioControl {
             return try await fetchState()
         } catch let error as ScreenStudioTransportError {
             client.resetSession()
+            try Task.checkCancellation() // no launch after cancellation
             guard error == .unreachable || error == .timedOut else { throw Self.mapReadError(error) }
             guard launcher.isInstalled else { throw ScreenStudioError.notInstalled }
             if launcher.isRunning { throw ScreenStudioError.mcpUnavailable }
@@ -347,6 +410,7 @@ final class ScreenStudioControl {
     private func waitForServer() async throws {
         let deadline = Date().addingTimeInterval(timeouts.launchWait)
         while true {
+            try Task.checkCancellation()
             do {
                 try await client.connect(timeout: min(timeouts.connect, max(0.05, deadline.timeIntervalSinceNow)))
                 return

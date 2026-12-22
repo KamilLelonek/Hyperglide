@@ -1,6 +1,6 @@
 import Combine
 import XCTest
-import GlideCore
+@testable import GlideCore
 @testable import Glide
 
 @MainActor
@@ -249,5 +249,133 @@ final class AstraClipPolicyTests: XCTestCase {
         XCTAssertEqual(analyzed.count, 1)
         XCTAssertEqual(analyzed.first?.0, AstraClipPolicy.prompt)
         _ = cancels
+    }
+
+    // MARK: The Codex account a clip is bound to at its press
+
+    private let accountA: [String: Any] = ["account": ["type": "chatgpt", "email": "a@example.com", "planType": "plus"]]
+    private let accountB: [String: Any] = ["account": ["type": "chatgpt", "email": "b@example.com", "planType": "plus"]]
+
+    func testAClipCarriesTheAccountConfirmedAtItsPressAndTheSettingsCheck() async throws {
+        let (settings, cleanup) = makeSettings()
+        defer { cleanup() }
+        settings.model = AppSettings.astraClipModelID
+        settings.astraClipConsent = true
+        let tracker = CodexAccountTracker()
+        tracker.confirmed(CodexAccountIdentity(accountRead: accountA), refreshed: false)
+        let atPress = try XCTUnwrap(CodexMedia.accountBinding(tracker.snapshot))
+        var sentWith: [CodexMedia.AccountBinding] = []
+        let bind = AstraClipPolicy.bindAnalysis(settings: settings, account: { tracker.snapshot }) { account, _, _, _ in
+            await MainActor.run { sentWith.append(account) }
+            return "opis"
+        }
+
+        let analyze = try bind()
+        // Another account signs in while the key is held: the clip still names the press's account, which
+        // CodexMedia then finds changed and refuses (CodexMediaTests).
+        tracker.confirmed(CodexAccountIdentity(accountRead: accountB), refreshed: false)
+        let text = try await analyze("p", [Data([1])], Data([2]))
+        XCTAssertEqual(text, "opis")
+        XCTAssertEqual(sentWith, [atPress])
+        XCTAssertNotEqual(CodexMedia.accountBinding(tracker.snapshot), atPress)
+
+        // Consent and the other clip settings are still checked at the moment of sending, as before.
+        let next = try bind()
+        settings.astraClipConsent = false
+        let blocker = try XCTUnwrap(settings.astraClipBlocker)
+        do {
+            _ = try await next("p", [Data([1])], Data([2]))
+            XCTFail("must not send")
+        } catch {
+            XCTAssertEqual(error as? AstraClipPolicy.Blocked, AstraClipPolicy.Blocked(message: blocker))
+        }
+        XCTAssertEqual(sentWith.count, 1, "nothing left the Mac")
+        XCTAssertTrue(settings.astraClipConsent == false, "the check reads consent, it never changes it")
+    }
+
+    func testWithoutAConfirmedAccountThePressIsRefusedInTheSettingsWords() throws {
+        let (settings, cleanup) = makeSettings()
+        defer { cleanup() }
+        settings.model = AppSettings.astraClipModelID
+        settings.astraClipConsent = true
+        let tracker = CodexAccountTracker()
+        var sent = 0
+        let bind = AstraClipPolicy.bindAnalysis(settings: settings, account: { tracker.snapshot }) { _, _, _, _ in
+            await MainActor.run { sent += 1 }
+            return "opis"
+        }
+        func refusal() -> String? {
+            do {
+                _ = try bind()
+                return nil
+            } catch {
+                return (error as? AstraClipPolicy.Blocked)?.message
+            }
+        }
+
+        let notChecked = CodexAccountDisplay.notChecked
+        XCTAssertEqual(refusal(), notChecked.title + ". " + notChecked.detail, "nothing read yet")
+
+        tracker.record(.notSignedIn, sessionConfirmed: false)
+        let signedOut = CodexAccountDisplay.status(.signedOut)
+        XCTAssertEqual(refusal(), signedOut.title + ". " + signedOut.detail)
+
+        tracker.record(.notChatGPTAccount("apiKey"), sessionConfirmed: false)
+        let apiKey = CodexAccountDisplay.status(.apiKey)
+        XCTAssertEqual(refusal(), apiKey.title + ". " + apiKey.detail)
+
+        tracker.confirmed(nil, refreshed: false)
+        XCTAssertEqual(refusal(), L10n.tr("provider.account.changed_during_check"), "a ChatGPT account Codex can't name")
+
+        tracker.confirmed(CodexAccountIdentity(accountRead: accountA), refreshed: false)
+        XCTAssertNil(refusal(), "confirmed and named")
+        tracker.endAccount()
+        let ended = try XCTUnwrap(refusal(), "an ended sign-in")
+        XCTAssertEqual(ended, notChecked.title + ". " + notChecked.detail)
+        XCTAssertEqual(sent, 0)
+        XCTAssertFalse(ended.contains("codex login"), "no Terminal command")
+    }
+
+    /// The controller wired the way AppDelegate is to wire it: with no confirmed account a press records
+    /// nothing, shows the reason and holds no connection.
+    func testControllerWithoutAConfirmedAccountRecordsNothing() async throws {
+        let (settings, cleanup) = makeSettings()
+        defer { cleanup() }
+        settings.model = AppSettings.astraClipModelID
+        settings.astraClipConsent = true
+        let tracker = CodexAccountTracker()
+        var starts = 0
+        var sent = 0
+        var errors: [String] = []
+        let controller = AstraClipController(
+            isEnabled: true, prompt: AstraClipPolicy.prompt,
+            startCapture: { starts += 1 },
+            finishCapture: { (frames: [Data([0xFF, 0xD8, 0xFF])], audioWAV: Data("RIFF".utf8)) },
+            cancelCapture: {},
+            bindAnalysis: AstraClipPolicy.bindAnalysis(settings: settings, account: { tracker.snapshot }) { _, _, _, _ in
+                await MainActor.run { sent += 1 }
+                return "opis"
+            },
+            onError: { errors.append(AstraClipPolicy.errorText($0)) })
+
+        controller.shortcutPressed()
+        for _ in 0..<50 { await Task.yield() }
+        XCTAssertEqual(starts, 0)
+        XCTAssertEqual(controller.status, .idle)
+        XCTAssertFalse(controller.isConnectionInUse)
+        XCTAssertEqual(errors, ["Astra: " + AstraClipPolicy.accountRefusal(tracker.snapshot)])
+        controller.shortcutReleased()
+
+        tracker.confirmed(CodexAccountIdentity(accountRead: accountA), refreshed: false)
+        controller.shortcutPressed()
+        for _ in 0..<50 where controller.status != .recording { await Task.yield() }
+        XCTAssertEqual(controller.status, .recording)
+        XCTAssertTrue(controller.isConnectionInUse)
+        controller.shortcutReleased()
+        for _ in 0..<200 where sent == 0 || controller.isConnectionInUse { await Task.yield() }
+        XCTAssertEqual(starts, 1)
+        XCTAssertEqual(sent, 1)
+        XCTAssertFalse(controller.isConnectionInUse)
+        XCTAssertEqual(errors.count, 1)
     }
 }

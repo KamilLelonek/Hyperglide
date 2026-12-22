@@ -91,4 +91,33 @@ enum AstraClipPolicy {
             return try await analyze(prompt, frames, audioWAV)
         }
     }
+
+    /// What a clip that is sent to Codex is bound to at its press (`AstraClipController.BindAnalysis`): the
+    /// Codex account confirmed at that moment (`CodexMedia.accountBinding`, read from `account` without any
+    /// request), passed to `analyze` with the clip, behind the settings check of `guardedAnalyze`. No confirmed
+    /// account refuses the press with `Blocked` (`accountRefusal`): nothing is captured.
+    static func bindAnalysis(
+        settings: AppSettings,
+        account: @escaping @MainActor () -> CodexAccountTracker.Snapshot = { CodexAccountTracker.shared.snapshot },
+        analyze: @escaping (_ account: CodexMedia.AccountBinding, _ prompt: String, _ frames: [Data],
+                            _ audioWAV: Data) async throws -> String
+    ) -> AstraClipController.BindAnalysis {
+        {
+            let snapshot = account()
+            guard let binding = CodexMedia.accountBinding(snapshot) else {
+                throw Blocked(message: accountRefusal(snapshot))
+            }
+            return guardedAnalyze(settings: settings) { prompt, frames, audioWAV in
+                try await analyze(binding, prompt, frames, audioWAV)
+            }
+        }
+    }
+
+    /// Why a clip can't be bound to Codex's account under `snapshot`, in the words the AI settings use for the
+    /// account. A ChatGPT account Codex couldn't name may be another one: the readiness check's sentence.
+    static func accountRefusal(_ snapshot: CodexAccountTracker.Snapshot) -> String {
+        if snapshot.status == .chatGPT { return L10n.tr("provider.account.changed_during_check") }
+        let display = snapshot.status.map { CodexAccountDisplay.status($0) } ?? .notChecked
+        return display.title + ". " + display.detail
+    }
 }

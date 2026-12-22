@@ -1,6 +1,32 @@
 import CoreGraphics
 import Foundation
 
+public extension KeyCombo {
+    /// Whether this key inserts a character (a letter, digit, sign or space, also with Shift or Option).
+    var typesCharacter: Bool {
+        !modifiers.contains(.command) && !modifiers.contains(.control) && (key.count == 1 || key == "space")
+    }
+
+    /// Whether this shortcut inserts stored text: ⌘V with any other modifiers, or ⌃Y (macOS "yank").
+    var pastes: Bool {
+        (key == "v" && modifiers.contains(.command)) || (key == "y" && modifiers == [.control])
+    }
+
+    /// Whether this key puts text into the focused field.
+    var entersText: Bool { typesCharacter || pastes }
+
+    /// Tab or ⇧Tab: the next key may go to another field.
+    var tabsToAnotherField: Bool {
+        key == "tab" && !modifiers.contains(.command) && !modifiers.contains(.control)
+    }
+
+    /// The character of a key that can move the focus: a Tab, or a Return (a two-step sign-in).
+    var focusMovingKey: String? {
+        if tabsToAnotherField { return "\t" }
+        return key == "return" || key == "keypadenter" ? "\n" : nil
+    }
+}
+
 /// Key names → macOS virtual key codes (ANSI/US layout), and modifier parsing.
 ///
 /// Letter/punctuation codes are layout-dependent; the actuation layer may translate

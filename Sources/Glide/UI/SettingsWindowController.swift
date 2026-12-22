@@ -24,16 +24,18 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     /// `autosavesFrame: false` (debug snapshots) leaves the user's saved window frame alone.
     /// `shortcuts` registers changed shortcuts; nil (snapshots) accepts them without registering anything.
-    init(settings: AppSettings, claudeStatus: @escaping () async -> ClaudeStatus, permissions: PermissionsProviding,
+    /// `claudeCheck` checks Claude Code at the path edited (`""` = found automatically) and wins over `claudeStatus`,
+    /// which doesn't look at the path (test doubles).
+    init(settings: AppSettings, claudeStatus: @escaping () async -> ClaudeStatus = { ClaudeStatus() },
+         claudeCheck: ((String) async -> ClaudeStatus)? = nil, permissions: PermissionsProviding,
          shortcuts: ShortcutCenter? = nil, loginItem: LoginItemController? = nil,
          keys: APIKeyStore? = nil,
          codexStatusProvider: (@MainActor () -> CodexAccountStatus?)? = nil,
-         codexInstalledProvider: (@MainActor () -> Bool)? = nil,
          makeProviderState: (@MainActor () -> UIProviderSetupState)? = nil,
          onLicenses: @escaping () -> Void = {}, autosavesFrame: Bool = true) {
         self.autosavesFrame = autosavesFrame
         permissionMonitor = UIPermissionMonitor(permissions: permissions)
-        let claude = UIClaudeStatusModel(fetch: claudeStatus)
+        let claude = claudeCheck.map { UIClaudeStatusModel(check: $0) } ?? UIClaudeStatusModel(fetch: claudeStatus)
         self.claudeStatus = claude
         self.audioDevices = AudioInputDeviceCatalog()
         let activeShortcuts = shortcuts ?? ShortcutCenter(settings: settings, registrar: InertHotKeyRegistrar())
@@ -41,16 +43,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let activeLoginItem = loginItem ?? LoginItemController(service: InertLoginItemService())
         self.loginItem = activeLoginItem
         let resolvedKeys = keys ?? .shared
-        let resolvedCodexStatus = codexStatusProvider ?? { CodexAccountTracker.shared.snapshot.status }
-        let resolvedCodexInstalled = codexInstalledProvider ?? { AppSettings.codexLooksInstalled() }
         let providerState = makeProviderState?() ?? UIProviderSetupState()
+        // nil = the center's own default: the Codex tracker's status. Whether a CLI is installed is
+        // `settings.cliInstallCheck`, as for both bars (isolated settings find no program).
         let center = AIProviderCenterState(
             liveSettings: settings,
             keys: resolvedKeys,
             claude: claude,
             providerState: providerState,
-            codexStatusProvider: resolvedCodexStatus,
-            codexInstalledProvider: resolvedCodexInstalled
+            codexStatusProvider: codexStatusProvider
         )
         self.aiCenter = center
         window = UIEditableWindow(
@@ -62,8 +63,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         center.onCloseWindow = { [weak self] in self?.performWindowClose() }
         center.onSwitchSection = { [weak self] section in
-            guard let self else { return }
-            self.navigation.select(section, canceling: self.shortcuts)
+            self?.switchToSection(section)
         }
 
         window.title = SettingsBrand.wordmark
@@ -93,17 +93,29 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     /// Switches the active Settings section (guarding unsaved AI drafts and canceling shortcut recording).
     func selectSection(_ section: SettingsSection) {
-        _ = aiCenter.requestSectionSwitch(to: section, currentlyInAI: navigation.selectedSection == .ai) { target in
-            navigation.select(target, canceling: shortcuts)
+        let previous = navigation.selectedSection
+        _ = aiCenter.requestSectionSwitch(to: section, currentlyInAI: previous == .ai) { target in
+            switchToSection(target)
         }
     }
 
-    /// Navigates to the AI section on a specific target without showing/activating the window.
+    /// Navigates to the AI section on a specific target without showing/activating the window. Unsaved changes of
+    /// the provider being edited are asked about first, also when the bar asks for that same provider again.
     func navigateToAI(_ target: SettingsAITarget = .overview) {
         if navigation.selectedSection != .ai {
-            navigation.select(.ai, canceling: shortcuts)
+            switchToSection(.ai)
         }
         aiCenter.requestNavigation(to: target)
+    }
+
+    private func switchToSection(_ target: SettingsSection) {
+        if target != navigation.selectedSection {
+            aiCenter.cancelOwnedModelSelection()
+        }
+        navigation.select(target, canceling: shortcuts)
+        if target == .ai {
+            recheckClaudeIfNeeded(onlyWhenUnchecked: true)
+        }
     }
 
     /// Opens the AI section on a specific target (hub, expanded catalog, connections, or a specific provider)
@@ -154,7 +166,22 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         permissionMonitor.setActive(true)
         audioDevices.startObserving()
         loginItem.refresh()
-        if !claudeStatus.isChecking { claudeStatus.recheck() }
+        recheckClaudeIfNeeded(onlyWhenUnchecked: false)
+    }
+
+    private var isShowingClaudePath: Bool {
+        guard navigation.selectedSection == .ai else { return false }
+        if let inspected = aiCenter.inspectedProviderID {
+            return inspected == AppSettings.claudeProviderID
+        }
+        return aiCenter.liveSettings.usesClaudeCode
+    }
+
+    /// Only a check nobody asked for: it runs for the saved path, never for one just typed (`recheck()`).
+    private func recheckClaudeIfNeeded(onlyWhenUnchecked: Bool) {
+        guard isShowingClaudePath, !claudeStatus.isChecking else { return }
+        if onlyWhenUnchecked && claudeStatus.currentStatus != nil { return }
+        claudeStatus.recheck()
     }
 
     /// An autosaved frame from the old, smaller window would open cramped: grow it to at least the minimum.
@@ -300,6 +327,12 @@ struct SettingsView: View {
     /// Below this width the sidebar narrows and rows stack their text.
     static let compactWidth: CGFloat = 760
     private var isCompactWidth: Bool { containerWidth < Self.compactWidth }
+    private var sidebarSaveMode: SettingsSidebarSaveMode {
+        guard navigation.selectedSection == .ai, aiCenter.inspectedProviderID != nil else {
+            return .autosave
+        }
+        return aiCenter.hasUnsavedChanges ? .unsavedChanges : .manualSave
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -309,7 +342,8 @@ struct SettingsView: View {
                 permissions: permissions,
                 shortcuts: shortcuts,
                 compact: isCompactWidth,
-                onSelectSection: onSelectSection,
+                saveMode: sidebarSaveMode,
+                onSelectSection: switchSection,
                 onLicenses: onLicenses,
                 onDone: onDone
             )
@@ -323,6 +357,17 @@ struct SettingsView: View {
             if abs(containerWidth - width) > 1 {
                 containerWidth = width
             }
+        }
+    }
+
+    private func switchSection(_ section: SettingsSection) {
+        if let onSelectSection {
+            onSelectSection(section)
+        } else {
+            if section != navigation.selectedSection {
+                aiCenter.cancelOwnedModelSelection()
+            }
+            navigation.select(section, canceling: shortcuts)
         }
     }
 
@@ -369,7 +414,12 @@ struct SettingsView: View {
             SettingsAstraClipsSectionView(
                 settings: settings,
                 shortcuts: shortcuts,
-                onOpenShortcuts: { navigation.select(.shortcuts, canceling: shortcuts) }
+                aiCenter: aiCenter,
+                onOpenShortcuts: { switchSection(.shortcuts) },
+                onOpenCodex: {
+                    switchSection(.ai)
+                    aiCenter.requestNavigation(to: .provider(ModelChoice.codexPresetID))
+                }
             )
         case .behavior:
             SettingsBehaviorSectionView(settings: settings, loginItem: loginItem)
@@ -401,7 +451,8 @@ struct SettingsView: View {
     }
 }
 
-/// Path, version and sign-in state of the local Claude Code CLI, with a Re-check button.
+/// Path, version and sign-in state of the local Claude Code CLI at the path edited, with a Re-check button. A result
+/// for another path isn't shown: a path just typed reads "Not checked" until Re-check.
 struct UIClaudeStatusRows: View {
     @ObservedObject var claude: UIClaudeStatusModel
     @ObservedObject private var l10n = AppLocalization.shared
@@ -411,13 +462,21 @@ struct UIClaudeStatusRows: View {
             HStack(spacing: 8) {
                 if claude.isChecking {
                     ProgressView().controlSize(.small)
+                        .accessibilityHidden(true)
                 }
                 Text(summary).foregroundStyle(claude.isReady ? .primary : .secondary)
-                Button(l10n.tr("settings.claude.recheck")) { claude.recheck() }
+                Button(l10n.tr("settings.claude.recheck")) { claude.recheckAsked() }
                     .disabled(claude.isChecking)
+                    .accessibilityHint(claude.needsAskedCheck ? l10n.tr("settings.claude.path_needs_check") : "")
             }
         }
-        if let status = claude.status {
+        if claude.needsAskedCheck {
+            Text(l10n.tr("settings.claude.path_needs_check"))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if let status = claude.currentStatus {
             LabeledContent(l10n.tr("settings.claude.path")) {
                 Text(status.cliPath ?? l10n.tr("settings.claude.not_found"))
                     .font(.system(size: 11.5, design: .monospaced))
@@ -425,7 +484,7 @@ struct UIClaudeStatusRows: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-            if let version = status.version {
+            if let version = UIClaudeStatusModel.displayVersion(status) {
                 LabeledContent(l10n.tr("settings.claude.version"), value: version)
             }
             if let detail = status.detail, !detail.isEmpty, !claude.isReady {
@@ -439,14 +498,11 @@ struct UIClaudeStatusRows: View {
     }
 
     private var summary: String {
-        guard let status = claude.status else {
+        guard let status = claude.currentStatus else {
             return claude.isChecking ? l10n.tr("settings.claude.checking") : l10n.tr("settings.claude.not_checked")
         }
         guard status.isInstalled else { return l10n.tr("settings.claude.not_installed") }
         guard status.loggedIn else { return l10n.tr("settings.claude.not_signed_in") }
-        if let method = status.authMethod, !method.isEmpty, method != "none" {
-            return l10n.format("settings.claude.signed_in_method", method)
-        }
-        return l10n.tr("settings.claude.signed_in")
+        return UIClaudeStatusModel.signInSummary(status)
     }
 }

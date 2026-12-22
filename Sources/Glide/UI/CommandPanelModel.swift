@@ -256,6 +256,213 @@ extension CommandBarAnchor {
     static let defaultsKey = "CommandBarAnchor"
 }
 
+/// What pressed a decision control (Apple Speech consent or action confirmation button): only the operator's own click,
+/// or Space on a focused button, a while after the card came up. Never Return or Enter (empty field or not), a held key,
+/// voice or the agent's own input. VoiceOver presses through accessibility, with no event of its own: with VoiceOver on,
+/// a press with no event, a system event or an older click counts once the card has been up a while, and so does a fresh
+/// ⌃⌥Space (VoiceOver's own press key). A key (Return, Enter, any other) or a repeat never counts. In doubt: no.
+struct DeliberateDecisionInput: Equatable {
+    enum Kind: Equatable {
+        case click
+        /// Space without ⌘, ⌃ or ⌥ (the native way to press a focused button).
+        case space
+        /// ⌃⌥Space: VoiceOver's press, only while VoiceOver runs (otherwise it is the push-to-talk chord).
+        case voiceOverSpace
+        /// Any other key, Return and Enter included.
+        case key
+        /// Not a key or a left click (a pointer move, a system event).
+        case other
+    }
+
+    var kind: Kind
+    /// Seconds since boot, like `ProcessInfo.systemUptime`.
+    var timestamp: TimeInterval
+    var isRepeat = false
+    var isSynthetic = false
+
+    init(kind: Kind, timestamp: TimeInterval, isRepeat: Bool = false, isSynthetic: Bool = false) {
+        self.kind = kind
+        self.timestamp = timestamp
+        self.isRepeat = isRepeat
+        self.isSynthetic = isSynthetic
+    }
+
+    init(event: NSEvent) {
+        timestamp = event.timestamp
+        isSynthetic = event.cgEvent?.getIntegerValueField(.eventSourceUserData) == SyntheticInput.eventTag
+        switch event.type {
+        case .leftMouseDown, .leftMouseUp:
+            kind = .click
+        case .keyDown, .keyUp:
+            let modifiers = event.modifierFlags.intersection([.command, .control, .option])
+            if event.keyCode != 49 {
+                kind = .key
+            } else if modifiers.isEmpty {
+                kind = .space
+            } else {
+                kind = modifiers == [.control, .option] ? .voiceOverSpace : .key
+            }
+            isRepeat = event.isARepeat
+        case .flagsChanged:
+            kind = .key
+        default:
+            kind = .other
+        }
+    }
+
+    /// - Parameters:
+    ///   - shownAt: when the decision card came up; nil for an always-present Settings button.
+    ///   - minimumAge: a press sooner than this after the card came up was already on its way.
+    static func admits(_ input: DeliberateDecisionInput?, shownAt: TimeInterval?, now: TimeInterval,
+                       voiceOver: Bool, minimumAge: TimeInterval) -> Bool {
+        if let shownAt, now - shownAt < minimumAge { return false }
+        guard let input else { return voiceOver }
+        if input.isSynthetic || input.isRepeat { return false }
+        let age = now - input.timestamp
+        guard age >= 0 else { return false }
+        // The press is happening now (`NSApp.currentEvent` can be any older event), and not before or as the card came up.
+        let pressedNow = age <= minimumAge && (shownAt.map { input.timestamp >= $0 + minimumAge } ?? true)
+        switch input.kind {
+        case .key: return false
+        case .voiceOverSpace: return voiceOver && pressedNow
+        case .other: return voiceOver
+        case .click, .space:
+            if pressedNow { return true }
+            // With VoiceOver an older click or Space is only the last thing AppKit saw, unless it came in around or after
+            // the card came up: then it is a stray.
+            return voiceOver && age > minimumAge && (shownAt.map { input.timestamp < $0 - minimumAge } ?? true)
+        }
+    }
+}
+
+/// The three answers of the card asking whether the voice may go to Apple Speech (R6). Each needs a deliberate press on
+/// its own button (`DeliberateDecisionInput.admits`): never Return, a repeat, Hyperglide's own input or voice alone.
+enum AppleSpeechChoice: Equatable {
+    /// Saves `.granted`. Nothing listens, runs again or goes to the model: the user starts a new attempt.
+    case allow
+    /// Saves `.denied` and puts the caret in the field; the draft stays.
+    case type
+    /// Saves `.denied` and hands over to the on-Mac model (`CommandPanelController.onUseLocalSpeech`), never a download.
+    case localOnly
+}
+
+/// What answered an action-confirmation card (issue 11): only the operator's conscious input on the current card,
+/// after it has been on screen long enough to read (`minimumAge`) and before its reading window (`timeout`) expires.
+///
+/// - Button (`admitsButton`): fresh left click, fresh non-repeat unmodified Space on a focused button, or VoiceOver's
+///   accessibility press once the card has settled. Never Return/Enter, a repeat, Hyperglide's own synthetic input,
+///   a stale/early event, or an answer after expiry.
+/// - Keyboard Return (`admitsReturn`): only when the card is key and the steer field is empty, and only for a fresh,
+///   non-repeat, unmodified Return or keypad Enter (`keyDown`) pressed after `shownAt + minimumAge` and before expiry.
+///   Never a previously pressed or held Return, never stale, never `nil`, never synthetic.
+struct ActionConfirmationInput: Equatable {
+    enum Kind: Equatable {
+        case click
+        /// Space without ⌘, ⌃ or ⌥ (native press on a focused button).
+        case space
+        /// ⌃⌥Space: VoiceOver's press key, only while VoiceOver runs.
+        case voiceOverSpace
+        /// Unmodified Return (36) or keypad Enter (76) keyDown.
+        case returnKey
+        /// Any other key, modified Return/Space, Return keyUp, or flagsChanged.
+        case otherKey
+        /// Not a key or a left click.
+        case other
+    }
+
+    var kind: Kind
+    /// Seconds since boot, like `ProcessInfo.systemUptime`.
+    var timestamp: TimeInterval
+    var isRepeat = false
+    var isSynthetic = false
+
+    init(kind: Kind, timestamp: TimeInterval, isRepeat: Bool = false, isSynthetic: Bool = false) {
+        self.kind = kind
+        self.timestamp = timestamp
+        self.isRepeat = isRepeat
+        self.isSynthetic = isSynthetic
+    }
+
+    init(event: NSEvent) {
+        timestamp = event.timestamp
+        isSynthetic = event.cgEvent?.getIntegerValueField(.eventSourceUserData) == SyntheticInput.eventTag
+        switch event.type {
+        case .leftMouseDown, .leftMouseUp:
+            kind = .click
+        case .keyDown:
+            let returnModifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            let spaceModifiers = event.modifierFlags.intersection([.command, .control, .option])
+            isRepeat = event.isARepeat
+            if event.keyCode == 36 || event.keyCode == 76 {
+                kind = returnModifiers.isEmpty ? .returnKey : .otherKey
+            } else if event.keyCode == 49 {
+                if spaceModifiers.isEmpty {
+                    kind = .space
+                } else {
+                    kind = spaceModifiers == [.control, .option] ? .voiceOverSpace : .otherKey
+                }
+            } else {
+                kind = .otherKey
+            }
+        case .keyUp:
+            let spaceModifiers = event.modifierFlags.intersection([.command, .control, .option])
+            isRepeat = event.isARepeat
+            if event.keyCode == 49 {
+                if spaceModifiers.isEmpty {
+                    kind = .space
+                } else {
+                    kind = spaceModifiers == [.control, .option] ? .voiceOverSpace : .otherKey
+                }
+            } else {
+                kind = .otherKey
+            }
+        case .flagsChanged:
+            kind = .otherKey
+        default:
+            kind = .other
+        }
+    }
+
+    /// True once the reading window (`timeout`) has elapsed; expiry is always a decline.
+    static func isExpired(shownAt: TimeInterval, now: TimeInterval, timeout: TimeInterval) -> Bool {
+        now - shownAt >= timeout
+    }
+
+    /// Whether `input` may approve the current confirmation card via its Continue button.
+    static func admitsButton(_ input: ActionConfirmationInput?, shownAt: TimeInterval, now: TimeInterval,
+                             voiceOver: Bool, minimumAge: TimeInterval, timeout: TimeInterval) -> Bool {
+        guard now >= shownAt, !isExpired(shownAt: shownAt, now: now, timeout: timeout) else { return false }
+        let mapped = input.map { item -> DeliberateDecisionInput in
+            let kind: DeliberateDecisionInput.Kind
+            switch item.kind {
+            case .click: kind = .click
+            case .space: kind = .space
+            case .voiceOverSpace: kind = .voiceOverSpace
+            case .returnKey, .otherKey: kind = .key
+            case .other: kind = .other
+            }
+            return DeliberateDecisionInput(kind: kind, timestamp: item.timestamp,
+                                           isRepeat: item.isRepeat, isSynthetic: item.isSynthetic)
+        }
+        return DeliberateDecisionInput.admits(mapped, shownAt: shownAt, now: now,
+                                              voiceOver: voiceOver, minimumAge: minimumAge)
+    }
+
+    /// Whether `input` may approve the current confirmation card via keyboard Return/Enter (panel key, empty field).
+    static func admitsReturn(_ input: ActionConfirmationInput?, shownAt: TimeInterval, now: TimeInterval,
+                             minimumAge: TimeInterval, timeout: TimeInterval) -> Bool {
+        guard now >= shownAt,
+              now - shownAt >= minimumAge,
+              !isExpired(shownAt: shownAt, now: now, timeout: timeout),
+              let input,
+              input.kind == .returnKey,
+              !input.isSynthetic,
+              !input.isRepeat else { return false }
+        let age = now - input.timestamp
+        return age >= 0 && age <= minimumAge && input.timestamp >= shownAt + minimumAge
+    }
+}
+
 // MARK: - Model
 
 /// State behind the command panel's SwiftUI content. Owned and driven by `CommandPanelController`.
@@ -300,6 +507,12 @@ final class CommandPanelModel: ObservableObject {
     @Published var activity: String?
     /// The pending confirmation question, if any.
     @Published var confirmation: String? { didSet { refreshSurface() } }
+    /// Identity of the active confirmation card: an answer for an older or withdrawn card is ignored.
+    @Published var confirmationID: UUID?
+    /// The last approval attempt on the confirmation card was not conscious human input: the card stays and says so.
+    @Published var confirmationAttemptRefused = false
+    /// The confirmation card is actively shielded from screen capture while streaming/presentation mode is on.
+    @Published var confirmationPrivateInCapture = false
     /// The panel has keyboard focus, so Return / Escape reach it (the confirm card shows those keys only then).
     @Published var panelIsKey = false { didSet { refreshSurface() } }
     @Published var metrics: TurnMetrics?
@@ -309,6 +522,9 @@ final class CommandPanelModel: ObservableObject {
     @Published var setupHintActionHintKey: String?
     var onSetupHintAction: (() -> Void)?
     @Published var modelID: String
+    /// The model picked from a bar that is still being checked (mirrors `AppSettings.checkingModelID`); nil
+    /// otherwise. Meanwhile nothing is sent, Try Again waits and the pill keeps the previous model.
+    @Published var checkingModelID: String?
 
     /// The pointer has rested on the bar (minimize X shows in the glyph column).
     @Published var isHovered = false
@@ -340,6 +556,17 @@ final class CommandPanelModel: ObservableObject {
     @Published var maxWidth: CGFloat = .greatestFiniteMagnitude
     @Published private(set) var surface: CommandBarSurface = .resting
 
+    // MARK: Apple Speech consent (R6)
+
+    /// The card asking whether the voice may go to Apple Speech, before the first attempt that could send it off this
+    /// Mac (or when the user asked again after declining). It takes the confirmation's place (the `.confirming`
+    /// surface), one card at a time. Each request has its own id: an answer with another one is late.
+    @Published var appleSpeechRequestID: UUID? { didSet { refreshSurface() } }
+    /// The last press on one of the card's buttons was not a deliberate click or key: the card stays and may say so.
+    @Published var appleSpeechAttemptRefused = false
+    /// The card's three buttons only, with the card's `appleSpeechRequestID`. Never Return, never `onConfirm`.
+    var onAppleSpeechAnswer: (UUID, AppleSpeechChoice) -> Void = { _, _ in }
+
     /// A stop was requested during the current task (it ends as Stopped, not Done).
     var stopRequested = false
     /// The bar appeared by itself while minimized; it hides again when Finished collapses.
@@ -356,8 +583,12 @@ final class CommandPanelModel: ObservableObject {
     var onOpenAISetup: () -> Void = {}
     var onOpenAISetupTarget: (SettingsAITarget) -> Void = { _ in }
     var onSelectModel: (String) -> Void = { _ in }
+    /// Gives up the model being checked (`checkingModelID`): the previous model and the draft stay.
+    var onCancelModelSelection: () -> Void = {}
     var onSelectEffort: (String) -> Void = { _ in }
     var onConfirm: (Bool) -> Void = { _ in }
+    /// The confirmation card's buttons, bound to the rendered `confirmationID`.
+    var onConfirmAnswer: (UUID, Bool) -> Void = { _, _ in }
     var onRetry: () -> Void = {}
     var onContentHeightChange: (CGFloat) -> Void = { _ in }
     var onMinimize: () -> Void = {}
@@ -590,7 +821,7 @@ final class CommandPanelModel: ObservableObject {
 
     private func refreshSurface() {
         let next = CommandBarSurface.resolve(.init(
-            confirming: confirmation != nil,
+            confirming: confirmation != nil || appleSpeechRequestID != nil,
             listening: isListening,
             settling: settlingTranscript != nil,
             busy: phase.isBusy,
