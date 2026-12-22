@@ -6,6 +6,12 @@ All notable changes to Hyperglide, and to Glide before the fork took its own nam
 
 This version is being delivered as a series of Preview builds for testing.
 
+### Next Preview
+
+#### Fixed
+
+- **Microphone on a locked Mac:** Continuous listening and a held shortcut now stop when the screen locks, the display turns off or another user's session comes to the front. Before, only sleep stopped them.
+
 ### Preview 6 - 2026-12-22 (build 27)
 
 #### Added
